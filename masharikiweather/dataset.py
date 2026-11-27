@@ -4,6 +4,7 @@ import gc
 import inspect
 import logging
 import os
+import re
 import shutil
 import warnings
 from dataclasses import dataclass
@@ -29,12 +30,16 @@ from .extract.apis.base import (
     SpatialBoundingBox,
     allocate_worker_budget,
     clamp_max_workers,
+    enforce_wgs84_crs,
     estimate_extraction,
+    find_spatial_dimensions,
     is_eastern_africa_country,
     parse_spatial_bbox,
+    slice_bbox_lon_aware,
 )
 from .extract.apis.resilience import (
     append_to_zarr,
+    atomic_write_file,
     compute_missing_zarr_windows,
     inspect_zarr_coverage,
 )
@@ -1671,14 +1676,46 @@ class MasharikiWeatherDataset:
         out = pd.Series(mean_missing, name="missing_perc", dtype="float32")
         return out.reindex(self.parameters)
 
+    @staticmethod
+    def _match_topo_variables(
+        available_vars: Sequence[str],
+        requested: Union[str, Sequence[str]],
+    ) -> List[str]:
+        """
+        Case-insensitively match requested topography variable names and their
+        cyclical ``_sin`` / ``_cos`` encodings against ``available_vars``.
+
+        Mathematical docstring:
+            Input: available_vars of length C_avail, requested of length C_req.
+            Output: Ordered subset of available_vars matching requested names or
+                    ``{name}_sin`` / ``{name}_cos`` case-insensitively.
+        """
+        req_list = [requested] if isinstance(requested, str) else list(requested)
+        req_lower = {str(r).strip().lower() for r in req_list}
+        trig_lower = {f"{r}_sin" for r in req_lower} | {f"{r}_cos" for r in req_lower}
+        matched: List[str] = []
+        for var_name in available_vars:
+            if var_name in ("spatial_ref", "crs"):
+                continue
+            v_low = var_name.lower()
+            if v_low in req_lower or v_low in trig_lower:
+                matched.append(var_name)
+        return matched
+
     @property
     def available_topography(self) -> Set[str]:
         """
         Set of available static topographic descriptor variable names.
         """
         if self._topo_ds is not None:
-            raw_vars = set(self._topo_ds.data_vars)
-            clean_vars = {v for v in raw_vars if not v.endswith("_sin") and not v.endswith("_cos")}
+            raw_vars = {
+                v for v in self._topo_ds.data_vars
+                if v not in ("spatial_ref", "crs")
+            }
+            clean_vars = {
+                v for v in raw_vars
+                if not v.lower().endswith("_sin") and not v.lower().endswith("_cos")
+            }
             return clean_vars | self.AVAILABLE_TOPOGRAPHY_VARS
         return set(self.AVAILABLE_TOPOGRAPHY_VARS)
 
@@ -1695,7 +1732,7 @@ class MasharikiWeatherDataset:
     def get_topography_data(
         self,
         variables: Optional[Union[str, Sequence[str]]] = None,
-        bbox: Optional[Sequence[float]] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
     ) -> xr.Dataset:
         """
         Retrieve gridded topographic fields filtered by variable name(s) and bounding box.
@@ -1703,13 +1740,15 @@ class MasharikiWeatherDataset:
         Mathematical docstring:
             Input:
                 variables: Optional sequence of variable names or 'all'.
-                bbox: Optional [min_lon, min_lat, max_lon, max_lat] in EPSG:4326.
+                bbox: Optional SpatialBoundingBox, preset string, dict, or
+                    [lat_min, lon_min, lat_max, lon_max] sequence in EPSG:4326
+                    (positional 4-tuples emit DeprecationWarning).
             Output:
-                xr.Dataset with shape (lat, lon) for each selected variable.
+                xr.Dataset with shape (latitude, longitude) for each selected variable.
 
         Args:
             variables: Variable name or sequence of names. If None or 'all', returns all available.
-            bbox: Bounding box [min_lon, min_lat, max_lon, max_lat].
+            bbox: SpatialBoundingBox, preset string, or [lat_min, lon_min, lat_max, lon_max].
 
         Returns:
             xr.Dataset: The requested gridded topography slice.
@@ -1719,27 +1758,21 @@ class MasharikiWeatherDataset:
             raise FileNotFoundError("Could not load topography data from local cache or remote Hugging Face.")
 
         if variables is not None and variables != "all":
-            if isinstance(variables, str):
-                variables = [variables]
-            var_candidates = set(variables)
-            expanded_vars = []
-            for v in ds.data_vars:
-                if v in var_candidates or v.lower() in {c.lower() for c in var_candidates}:
-                    expanded_vars.append(v)
-                elif any(v.startswith(c) and (v.endswith("_sin") or v.endswith("_cos")) for c in var_candidates):
-                    expanded_vars.append(v)
+            expanded_vars = self._match_topo_variables(list(ds.data_vars), variables)
             if not expanded_vars:
                 raise ValueError(f"None of the requested variables {variables} are in available topography.")
             ds = ds[expanded_vars]
 
         if bbox is not None:
-            min_lon, min_lat, max_lon, max_lat = bbox
-            lat_dim = "lat" if "lat" in ds.coords else "latitude"
-            lon_dim = "lon" if "lon" in ds.coords else "longitude"
-            lat_vals = ds[lat_dim].values
-            lat_slice = slice(max_lat, min_lat) if lat_vals[0] > lat_vals[-1] else slice(min_lat, max_lat)
-            lon_slice = slice(min_lon, max_lon)
-            ds = ds.sel({lat_dim: lat_slice, lon_dim: lon_slice})
+            parsed_bbox = parse_spatial_bbox(bbox)
+            if parsed_bbox is not None:
+                lat_dim, lon_dim = find_spatial_dimensions(ds)
+                ds = slice_bbox_lon_aware(
+                    ds,
+                    parsed_bbox,
+                    lat_dim=lat_dim or "latitude",
+                    lon_dim=lon_dim or "longitude",
+                )
 
         return ds
 
@@ -1976,12 +2009,13 @@ class MasharikiWeatherDataset:
 
     def _open_zipped_zarr(self, rel_path: str, lazy: bool = True) -> Optional[xr.Dataset]:
         """
-        Open a zipped Zarr dataset from Hugging Face or local path.
+        Open a zipped Zarr dataset from Hugging Face or local path, ensuring
+        underlying fsspec / file handles are closed cleanly on error or close.
         """
         # 1. Prioritize Local Zipped Archives if available (Offline Mode)
         local_path_1 = f"{self.root_dir}/{rel_path.replace('data/', '')}"
         local_path_2 = f"{self.root_dir}/{rel_path}"
-        
+
         local_zip = None
         if os.path.exists(local_path_1):
             local_zip = local_path_1
@@ -1990,53 +2024,140 @@ class MasharikiWeatherDataset:
         elif os.path.exists(rel_path):
             local_zip = rel_path
 
+        def _attach_close_hook(ds_obj: xr.Dataset, *handles: Any) -> xr.Dataset:
+            prev_close = getattr(ds_obj, "_close", None)
+
+            def _close_all() -> None:
+                try:
+                    if callable(prev_close):
+                        prev_close()
+                finally:
+                    for h in handles:
+                        if h is not None:
+                            try:
+                                if hasattr(h, "close"):
+                                    h.close()
+                                fs_obj = getattr(h, "fs", None)
+                                if fs_obj is not None and hasattr(fs_obj, "close"):
+                                    fs_obj.close()
+                            except Exception:
+                                pass
+
+            if hasattr(ds_obj, "set_close"):
+                ds_obj.set_close(_close_all)
+            return ds_obj
+
+        def _open_zarr_mapper(mapper: Any, chunks_arg: Any) -> xr.Dataset:
+            for open_kw in (
+                {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
+                {"chunks": chunks_arg, "consolidated": True, "decode_timedelta": False, "zarr_format": 2},
+                {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 2},
+            ):
+                try:
+                    return xr.open_zarr(mapper, **open_kw)
+                except Exception:
+                    continue
+            return xr.open_zarr(mapper, chunks=chunks_arg, decode_timedelta=False)
+
         if local_zip:
             zip_uri = f"zip://::{Path(local_zip).resolve().as_uri()}"
             zip_mapper = fsspec.get_mapper(zip_uri)
             chunks = {} if lazy else None
+            ds = None
             try:
-                ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=3)
+                ds = _open_zarr_mapper(zip_mapper, chunks)
+                if not lazy:
+                    ds = ds.load()
+                std_ds = self._standardize_coordinates(ds)
+                if not lazy:
+                    _attach_close_hook(ds, zip_mapper)
+                    ds.close()
+                    return std_ds
+                return _attach_close_hook(std_ds, zip_mapper)
             except Exception:
-                try:
-                    ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=True, decode_timedelta=False, zarr_format=2)
-                except Exception:
+                if ds is not None:
                     try:
-                        ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=2)
+                        ds.close()
                     except Exception:
-                        ds = xr.open_zarr(zip_mapper, chunks=chunks, decode_timedelta=False)
-            return self._standardize_coordinates(ds)
+                        pass
+                try:
+                    fs_obj = getattr(zip_mapper, "fs", None)
+                    if fs_obj is not None and hasattr(fs_obj, "close"):
+                        fs_obj.close()
+                except Exception:
+                    pass
+                raise
 
         # 2. Fallback to Hugging Face Remote Streaming if enabled
         if not getattr(self, "use_hf", False) or self.fs is None:
             return None
 
         full_path = f"hf://datasets/{self.repo_id}/{rel_path}"
+        remote_file = None
+        zip_mapper = None
+        ds = None
         try:
             if not self.fs.exists(full_path):
                 logger.warning("Remote dataset not found: %s", full_path)
                 return None
-                
+
             remote_file = self.fs.open(full_path)
             zip_mapper = fsspec.get_mapper("zip://", fo=remote_file)
             chunks = {} if lazy else None
-            
-            try:
-                ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=True, decode_timedelta=False, zarr_format=2)
-            except Exception:
+            ds = _open_zarr_mapper(zip_mapper, chunks)
+            if not lazy:
+                ds = ds.load()
+                std_ds = self._standardize_coordinates(ds)
                 try:
-                    ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=2)
-                except Exception:
-                    ds = xr.open_zarr(zip_mapper, chunks=chunks, decode_timedelta=False)
-            return self._standardize_coordinates(ds)
-            
+                    ds.close()
+                finally:
+                    for h in (zip_mapper, remote_file):
+                        if h is not None:
+                            try:
+                                if hasattr(h, "close"):
+                                    h.close()
+                                fs_obj = getattr(h, "fs", None)
+                                if fs_obj is not None and hasattr(fs_obj, "close"):
+                                    fs_obj.close()
+                            except Exception:
+                                pass
+                return std_ds
+
+            std_ds = self._standardize_coordinates(ds)
+            _attach_close_hook(std_ds, zip_mapper, remote_file)
+            remote_file = None
+            zip_mapper = None
+            return std_ds
+
         except Exception as e:
+            if ds is not None:
+                try:
+                    ds.close()
+                except Exception:
+                    pass
+            for h in (zip_mapper, remote_file):
+                if h is not None:
+                    try:
+                        if hasattr(h, "close"):
+                            h.close()
+                        fs_obj = getattr(h, "fs", None)
+                        if fs_obj is not None and hasattr(fs_obj, "close"):
+                            fs_obj.close()
+                    except Exception:
+                        pass
             logger.warning("Could not open remote %s: %s", rel_path, e)
             return None
 
-    def _open_gridded_zarr(self, group: str, year: int, lazy: bool = True) -> Optional[xr.Dataset]:
+    def _open_gridded_zarr(
+        self,
+        group: str,
+        year: int,
+        lazy: bool = True,
+        _allow_rechunk: bool = True,
+    ) -> Optional[xr.Dataset]:
         """
-        Traffic Controller: Dynamically resolves I/O paths based on optimization tier.
-        Supports Automated Daily Re-chunking if self.rechunk=True.
+        Resolve and open gridded Zarr stores by optimization tier.
+        Supports one-shot non-recursive rechunking when ``self.rechunk=True``.
         """
         optimized_path = f"{self.root_dir}/optimized/{group}/{year}.zarr"
         candidate_local_paths = [
@@ -2048,13 +2169,17 @@ class MasharikiWeatherDataset:
         local_path = next((p for p in candidate_local_paths if os.path.exists(p)), candidate_local_paths[0])
 
         def _open_zarr_any_version(p_str: str, chunks_arg: Any) -> xr.Dataset:
-            try:
-                return xr.open_zarr(p_str, chunks=chunks_arg, decode_timedelta=False)
-            except Exception:
+            for open_kw in (
+                {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
+                {"chunks": chunks_arg, "decode_timedelta": False},
+                {"chunks": chunks_arg, "consolidated": True, "decode_timedelta": False, "zarr_format": 2},
+                {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 2},
+            ):
                 try:
-                    return xr.open_zarr(p_str, chunks=chunks_arg, consolidated=True, decode_timedelta=False, zarr_format=2)
+                    return xr.open_zarr(p_str, **open_kw)
                 except Exception:
-                    return xr.open_zarr(p_str, chunks=chunks_arg, consolidated=False, decode_timedelta=False, zarr_format=2)
+                    continue
+            return xr.open_zarr(p_str, chunks=chunks_arg, decode_timedelta=False)
 
         # 1. Prioritize Daily Optimized Tier (O(1) Fetch)
         if os.path.exists(optimized_path):
@@ -2063,17 +2188,45 @@ class MasharikiWeatherDataset:
 
         # 2. Check Raw Download Tier
         if os.path.exists(local_path):
-            # Automated Optimization Hook
-            if self.rechunk:
-                rechunk_dataset(local_path, optimized_path, time_chunks=24, swap=getattr(self, "swap", False))
-                return self._open_gridded_zarr(group, year, lazy)
+            # Automated Optimization Hook (non-recursive fallback if rechunking fails)
+            if self.rechunk and _allow_rechunk:
+                rechunk_ok = False
+                try:
+                    rechunk_ok = bool(
+                        rechunk_dataset(
+                            local_path,
+                            optimized_path,
+                            time_chunks=24,
+                            swap=getattr(self, "swap", False),
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Rechunking failed for %s (%s); falling back to raw store: %s",
+                        local_path,
+                        group,
+                        exc,
+                    )
+                    rechunk_ok = False
+                if rechunk_ok:
+                    return self._open_gridded_zarr(group, year, lazy, _allow_rechunk=False)
 
-            ds = _open_zarr_any_version(local_path, {} if lazy else None)
-            return self._standardize_coordinates(ds)
-                
+            if os.path.exists(local_path):
+                ds = _open_zarr_any_version(local_path, {} if lazy else None)
+                return self._standardize_coordinates(ds)
+            if os.path.exists(optimized_path):
+                ds = _open_zarr_any_version(optimized_path, {} if lazy else None)
+                return self._standardize_coordinates(ds)
+
         # 3. Fallback to Hugging Face lazy streaming pipeline if enabled
         if getattr(self, "use_hf", False) and self.fs is not None:
-            return self._open_zipped_zarr(f"data/{group}/{year}.zarr.zip", lazy)
+            remote_ds = self._open_zipped_zarr(f"data/{group}/{year}.zarr.zip", lazy)
+            if remote_ds is not None:
+                return remote_ds
+
+        # 4. Timeless topography fallback when queried as a gridded group
+        if group == "topography":
+            return self.topography
         return None
         
     def download_gridded_datasets(self, groups: List[str], years: Optional[Union[int, List[int]]] = None, 
@@ -2557,11 +2710,17 @@ class MasharikiWeatherDataset:
                 resolved = _resolve_physical_station_name(self.stations_table.loc[s], fallback_id=str(s))
                 self.stations_table.loc[s, "name"] = resolved
 
-        # Ensure station elevation is never NaN
-        if "elevation" in self.stations_table.columns:
-            if "dem" in self.stations_table.columns:
-                self.stations_table["elevation"] = self.stations_table["elevation"].fillna(self.stations_table["dem"])
-            self.stations_table["elevation"] = pd.to_numeric(self.stations_table["elevation"], errors="coerce").fillna(0.0)
+        # Coalesce elevation aliases without fabricating 0.0 for missing elevations
+        elev_series: Optional[pd.Series] = None
+        for elev_alias in ("elevation", "Elevation", "dem", "DEM", "z"):
+            if elev_alias in self.stations_table.columns:
+                col_data = self.stations_table[elev_alias]
+                if isinstance(col_data, pd.DataFrame):
+                    col_data = col_data.bfill(axis=1).iloc[:, 0]
+                numeric_alias = pd.to_numeric(col_data, errors="coerce")
+                elev_series = numeric_alias if elev_series is None else elev_series.fillna(numeric_alias)
+        if elev_series is not None:
+            self.stations_table["elevation"] = elev_series
 
         # Omit start_date if not stored by the network (e.g. GHCN or CDS In-Situ)
         if "start_date" in self.stations_table.columns and self.stations_table["start_date"].isna().all():
@@ -2795,15 +2954,15 @@ class MasharikiWeatherDataset:
             1. Local Zarr directory: {root_dir}/topography/{filename}.zarr
             2. Local zipped Zarr: {root_dir}/topography/{filename}.zarr.zip
             3. Local NetCDF file: {root_dir}/topography/{filename}.nc
-            4. Remote Hugging Face Zarr: datasets/{repo_id}/data/topography/africa_topography.zarr
+            4. Remote Hugging Face Zarr: datasets/{repo_id}/data/topography/{filename}.zarr
             5. Remote Hugging Face NetCDF: datasets/{repo_id}/data/topography/{filename}.nc
 
-        Applies cyclical encoding to Aspect (degrees -> sin/cos pairs) to prevent
-        the circular boundary paradox where 359 deg and 1 deg appear maximally distant
-        to a neural network, while retaining original angular degrees for physical inspection.
+        Applies cyclical encoding to Aspect (degrees -> sin/cos pairs), inspecting
+        ``units`` (avoiding double conversion of radians) and masking flat/nodata
+        sentinels (-1, -9999) to NaN prior to trigonometric transformation.
 
         Mathematical docstring:
-            Topographic grid shape: (lat, lon) for 2D fields.
+            Topographic grid shape: (latitude, longitude) for 2D fields.
             Station feature shape: (N_stations, C_topo_features) when merge_stations=True.
 
         Args:
@@ -2816,106 +2975,186 @@ class MasharikiWeatherDataset:
             Optional[Union[xr.Dataset, pd.DataFrame]]: Topographic dataset or merged station DataFrame.
         """
         local_dir = Path(self.root_dir) / "topography"
-        candidate_local = [
+        raw_candidates = [
             local_dir / f"{filename}.zarr",
-            local_dir / "africa_topography.zarr",
             local_dir / f"{filename}.zarr.zip",
-            local_dir / "africa_topography.zarr.zip",
             local_dir / f"{filename}.nc",
+            local_dir / "africa_topography.zarr",
+            local_dir / "africa_topography.zarr.zip",
             local_dir / "africa_topography.nc",
             local_dir / "africa_static_priors.nc",
             local_dir / "east_africa_static_priors.nc",
         ]
+        candidate_local = list(dict.fromkeys(raw_candidates))
 
-        ds = None
+        def _open_local_zarr(z_path: Path) -> xr.Dataset:
+            for open_kw in (
+                {"chunks": {}, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
+                {"chunks": {}, "consolidated": True, "decode_timedelta": False},
+                {"chunks": {}, "consolidated": False, "decode_timedelta": False},
+            ):
+                try:
+                    return xr.open_zarr(str(z_path), **open_kw)
+                except Exception:
+                    continue
+            return xr.open_zarr(str(z_path), chunks={})
+
+        def _open_local_nc(nc_path: Path) -> xr.Dataset:
+            for nc_engine in ("h5netcdf", None):
+                try:
+                    kw: Dict[str, Any] = {"chunks": {}}
+                    if nc_engine is not None:
+                        kw["engine"] = nc_engine
+                    return xr.open_dataset(str(nc_path), **kw)
+                except Exception:
+                    continue
+            return xr.open_dataset(str(nc_path))
+
+        ds: Optional[xr.Dataset] = None
         for p in candidate_local:
             if p.exists():
                 try:
                     if p.suffix == ".zip":
-                        ds = self._open_zipped_zarr(str(p), lazy=True)
+                        ds_cand = self._open_zipped_zarr(str(p), lazy=True)
                     elif p.is_dir() or str(p).endswith(".zarr"):
-                        try:
-                            ds = xr.open_zarr(str(p), consolidated=True)
-                        except Exception:
-                            ds = xr.open_zarr(str(p), consolidated=False)
+                        ds_cand = _open_local_zarr(p)
                     else:
-                        try:
-                            ds = xr.open_dataset(str(p), engine="h5netcdf")
-                        except Exception:
-                            ds = xr.open_dataset(str(p))
-                    break
+                        ds_cand = _open_local_nc(p)
+                    if ds_cand is not None and len(ds_cand.data_vars) == 0:
+                        ds_cand.close()
+                        logger.warning("Ignoring empty local topography store at %s", p)
+                        continue
+                    ds = ds_cand
+                    if ds is not None:
+                        break
                 except Exception as e:
                     logger.warning("Failed to open local topography cache at %s: %s", p, e)
 
         # First-Time Fetch or Stream from Hugging Face
-        if ds is None:
-            if self.use_hf:
-                if self.fs is None:
-                    try:
-                        self.fs = fsspec.filesystem("hf", token=self.token)
-                    except Exception as e:
-                        logger.warning("Could not initialize HuggingFace filesystem: %s", e)
+        if ds is None and self.use_hf:
+            if self.fs is None:
+                self.fs = fsspec.filesystem("hf", token=self.token)
 
-                if self.fs is not None:
-                    # 1. Try streaming remote Zarr store directly via fsspec mapper
-                    hf_zarr_path = f"datasets/{self.repo_id}/data/topography/africa_topography.zarr"
-                    try:
-                        mapper = self.fs.get_mapper(hf_zarr_path)
+            last_hf_error: Optional[Exception] = None
+            hf_zarr_candidates = list(dict.fromkeys([filename, "africa_topography"]))
+
+            # 1. Try streaming remote Zarr store directly via fsspec mapper
+            for hf_fn in hf_zarr_candidates:
+                hf_zarr_path = f"datasets/{self.repo_id}/data/topography/{hf_fn}.zarr"
+                try:
+                    if callable(getattr(self.fs, "exists", None)) and not self.fs.exists(hf_zarr_path):
+                        continue
+                    mapper = self.fs.get_mapper(hf_zarr_path)
+                    ds_cand = None
+                    for open_kw in (
+                        {"chunks": {}, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
+                        {"chunks": {}, "consolidated": True, "decode_timedelta": False},
+                        {"chunks": {}, "consolidated": False, "decode_timedelta": False},
+                    ):
                         try:
-                            ds = xr.open_zarr(mapper, consolidated=True)
+                            ds_cand = xr.open_zarr(mapper, **open_kw)
+                            break
                         except Exception:
-                            ds = xr.open_zarr(mapper, consolidated=False)
-                    except Exception as e:
-                        logger.debug("Remote Zarr stream failed: %s. Attempting fallback...", e)
+                            continue
+                    if ds_cand is None:
+                        ds_cand = xr.open_zarr(mapper, chunks={}, consolidated=False)
+                    if len(ds_cand.data_vars) == 0:
+                        ds_cand.close()
+                        continue
+                    ds = ds_cand
+                    break
+                except Exception as e:
+                    last_hf_error = e
+                    logger.debug("Remote Zarr stream failed for %s: %s", hf_zarr_path, e)
 
-                    # 2. Try remote NetCDF file
-                    if ds is None:
-                        for hf_fn in [filename, "africa_topography", "africa_static_priors"]:
-                            hf_nc_path = f"hf://datasets/{self.repo_id}/data/topography/{hf_fn}.nc"
-                            local_dest = local_dir / f"{hf_fn}.nc"
-                            try:
-                                local_dir.mkdir(parents=True, exist_ok=True)
-                                self.fs.get(hf_nc_path, str(local_dest))
-                                try:
-                                    ds = xr.open_dataset(str(local_dest), engine="h5netcdf")
-                                except Exception:
-                                    ds = xr.open_dataset(str(local_dest))
-                                break
-                            except Exception:
-                                pass
+            # 2. Try remote NetCDF file via atomic sibling write
+            if ds is None:
+                hf_nc_candidates = list(dict.fromkeys([filename, "africa_topography", "africa_static_priors"]))
+                for hf_fn in hf_nc_candidates:
+                    hf_nc_path = f"hf://datasets/{self.repo_id}/data/topography/{hf_fn}.nc"
+                    local_dest = local_dir / f"{hf_fn}.nc"
+                    try:
+                        if callable(getattr(self.fs, "exists", None)) and not self.fs.exists(hf_nc_path):
+                            continue
+
+                        def _download_nc(tmp_path: Path, src_uri: str = hf_nc_path) -> None:
+                            self.fs.get(src_uri, str(tmp_path))
+                            if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+                                raise IOError(f"Downloaded empty topography file from {src_uri}")
+
+                        atomic_write_file(_download_nc, local_dest)
+                        ds_cand = _open_local_nc(local_dest)
+                        if len(ds_cand.data_vars) == 0:
+                            ds_cand.close()
+                            raise ValueError(f"Downloaded topography NetCDF at {local_dest} has no data variables.")
+                        ds = ds_cand
+                        break
+                    except FileNotFoundError as exc:
+                        last_hf_error = exc
+                        continue
+                    except Exception as exc:
+                        logger.warning("Failed downloading remote topography %s: %s", hf_nc_path, exc)
+                        raise
+
+            if ds is None and last_hf_error is not None:
+                raise last_hf_error
 
         if ds is None:
             if merge_stations and hasattr(self, "stations_table"):
                 return self.stations_table
             return None
 
-        # Cyclical Encoding: ALL Aspect variables (degrees) -> compute sin/cos pairs
+        # Strip non-spatial raster band coordinates and enforce WGS 84 coordinate compliance
+        if "band" in ds.dims and ds.sizes.get("band", 0) == 1:
+            ds = ds.squeeze("band", drop=True)
+        ds = ds.drop_vars(["band"], errors="ignore")
+        ds = enforce_wgs84_crs(ds, standardize_names=True, wrap_lon_to_180=True, sort_coords=True)
+        if "spatial_ref" in ds.data_vars:
+            ds = ds.set_coords("spatial_ref")
+
+        # Cyclical Encoding: inspect units and mask flat/nodata sentinels (-1, -9999)
         aspect_vars = [
             v for v in list(ds.data_vars)
-            if "aspect" in v.lower() and not v.endswith("_sin") and not v.endswith("_cos")
+            if "aspect" in v.lower()
+            and not v.lower().endswith("_sin")
+            and not v.lower().endswith("_cos")
         ]
         for var_name in aspect_vars:
-            aspect_rad = ds[var_name] * (np.pi / 180.0)
+            da = ds[var_name]
+            fill_val = da.attrs.get("_FillValue", da.attrs.get("missing_value", None))
+            invalid_mask = (da == -1) | (da <= -9999)
+            if fill_val is not None:
+                try:
+                    if not np.isnan(float(fill_val)):
+                        invalid_mask = invalid_mask | (da == float(fill_val))
+                except (TypeError, ValueError):
+                    pass
+            da_clean = da.where(~invalid_mask)
+            ds[var_name] = da_clean
+
+            units_str = str(da.attrs.get("units", "")).strip().lower()
+            if units_str in ("rad", "radian", "radians"):
+                aspect_rad = da_clean
+            else:
+                aspect_rad = da_clean * (np.pi / 180.0)
             ds[f"{var_name}_sin"] = np.sin(aspect_rad)
             ds[f"{var_name}_cos"] = np.cos(aspect_rad)
 
         # Variable filtering if requested
-        if variables is not None and variables != "all":
-            req_set = {variables} if isinstance(variables, str) else set(variables)
-            keep_vars = [
-                v for v in ds.data_vars
-                if v in req_set or any(v.startswith(r) and (v.endswith("_sin") or v.endswith("_cos")) for r in req_set)
-            ]
-            if keep_vars:
-                ds = ds[keep_vars]
-        elif self.extended_topo_vars is not None and self.extended_topo_vars != "all":
-            req_set = {self.extended_topo_vars} if isinstance(self.extended_topo_vars, str) else set(self.extended_topo_vars)
-            keep_vars = [
-                v for v in ds.data_vars
-                if v in req_set or any(v.startswith(r) and (v.endswith("_sin") or v.endswith("_cos")) for r in req_set)
-            ]
-            if keep_vars:
-                ds = ds[keep_vars]
+        req_filter = (
+            variables
+            if (variables is not None and variables != "all")
+            else (
+                self.extended_topo_vars
+                if (self.extended_topo_vars is not None and self.extended_topo_vars != "all")
+                else None
+            )
+        )
+        if req_filter is not None:
+            keep_vars = self._match_topo_variables(list(ds.data_vars), req_filter)
+            if not keep_vars:
+                raise ValueError(f"None of the requested topography variables {req_filter} are available.")
+            ds = ds[keep_vars]
 
         self._topo_ds = ds
 
@@ -2931,88 +3170,158 @@ class MasharikiWeatherDataset:
         Station metadata augmentation
         (populating stations.parquet and installation.parquet with static terrain attributes).
 
+        Mathematical docstring:
+            Input stations_table: (N_stations, C_meta) with WGS84 coordinates.
+            Input topography grid: (N_lat, N_lon) pre-cropped lazily to station bbox.
+            Output stations_table: (N_stations, C_meta + C_topo + 1) with boolean ``topo_valid``
+                mask and NaN preserved for missing/out-of-bounds elevations.
+
         Args:
             variables: Optional subset of variables to interpolate onto stations.
         """
-        if self._topo_ds is None:
-            self._topo_ds = self.load_topography()
-
-        if self._topo_ds is None or not hasattr(self, "stations_table") or self.stations_table is None:
+        if not hasattr(self, "stations_table") or self.stations_table is None or self.stations_table.empty:
             return
 
         valid_stations = self.stations_table.dropna(subset=["latitude", "longitude"])
         if valid_stations.empty:
             return
 
+        if self._topo_ds is None:
+            self._topo_ds = self.load_topography()
+
+        if self._topo_ds is None:
+            return
+
+        topo_ds = self._topo_ds
+        lat_dim, lon_dim = find_spatial_dimensions(topo_ds)
+        if lat_dim is None or lon_dim is None:
+            return
+        if topo_ds.sizes.get(lat_dim, 0) == 0 or topo_ds.sizes.get(lon_dim, 0) == 0:
+            return
+
+        # Pre-crop lazily to the station bounding box before materializing chunks
+        lat_vals_st = pd.to_numeric(valid_stations["latitude"], errors="coerce")
+        lon_vals_st = pd.to_numeric(valid_stations["longitude"], errors="coerce")
+        station_bbox = SpatialBoundingBox(
+            lat_min=max(-90.0, float(lat_vals_st.min()) - 0.5),
+            lat_max=min(90.0, float(lat_vals_st.max()) + 0.5),
+            lon_min=max(-180.0, float(lon_vals_st.min()) - 0.5),
+            lon_max=min(180.0, float(lon_vals_st.max()) + 0.5),
+        )
+        topo_crop = slice_bbox_lon_aware(topo_ds, station_bbox, lat_dim=lat_dim, lon_dim=lon_dim)
+        lat_dim, lon_dim = find_spatial_dimensions(topo_crop)
+        if lat_dim is None or lon_dim is None:
+            return
+
+        # Determine target variables (case-insensitive _sin/_cos support, exclude grid_mapping)
+        available_vars = [v for v in topo_crop.data_vars if v not in ("spatial_ref", "crs")]
+        req_filter = (
+            variables
+            if (variables is not None and variables != "all")
+            else (
+                self.extended_topo_vars
+                if (self.extended_topo_vars is not None and self.extended_topo_vars != "all")
+                else None
+            )
+        )
+        if req_filter is not None:
+            target_vars = self._match_topo_variables(available_vars, req_filter)
+        else:
+            target_vars = available_vars
+
+        if not target_vars:
+            return
+
+        non_spatial_drop = [
+            "lat", "lon", "latitude", "longitude", "station",
+            "y", "x", "band", "spatial_ref", "crs",
+        ]
+
+        grid_lat_n = topo_crop.sizes.get(lat_dim, 0)
+        grid_lon_n = topo_crop.sizes.get(lon_dim, 0)
+        if grid_lat_n == 0 or grid_lon_n == 0:
+            self.stations_table["topo_valid"] = False
+            return
+
+        # Wrap station longitudes from [0, 360) if needed
+        st_lats_arr = lat_vals_st.to_numpy(dtype=np.float64)
+        st_lons_arr = lon_vals_st.to_numpy(dtype=np.float64)
+        st_lons_arr = np.where(st_lons_arr > 180.0, st_lons_arr - 360.0, st_lons_arr)
+
+        grid_lats = np.asarray(topo_crop[lat_dim].values, dtype=np.float64)
+        grid_lons = np.asarray(topo_crop[lon_dim].values, dtype=np.float64)
+        lat_tol = float(np.median(np.abs(np.diff(grid_lats)))) if grid_lats.size > 1 else 0.5
+        lon_tol = float(np.median(np.abs(np.diff(grid_lons)))) if grid_lons.size > 1 else 0.5
+        in_domain = (
+            (st_lats_arr >= float(np.nanmin(grid_lats)) - lat_tol)
+            & (st_lats_arr <= float(np.nanmax(grid_lats)) + lat_tol)
+            & (st_lons_arr >= float(np.nanmin(grid_lons)) - lon_tol)
+            & (st_lons_arr <= float(np.nanmax(grid_lons)) + lon_tol)
+        )
+
         lats = xr.DataArray(
-            valid_stations["latitude"].values,
+            st_lats_arr,
             dims="station",
             coords={"station": ("station", valid_stations.index.values)},
         )
         lons = xr.DataArray(
-            valid_stations["longitude"].values,
+            st_lons_arr,
             dims="station",
             coords={"station": ("station", valid_stations.index.values)},
         )
 
-        lat_dim = "lat" if "lat" in self._topo_ds.dims else ("latitude" if "latitude" in self._topo_ds.dims else "lat")
-        lon_dim = "lon" if "lon" in self._topo_ds.dims else ("longitude" if "longitude" in self._topo_ds.dims else "lon")
-
-        # Determine target variables
-        available_vars = list(self._topo_ds.data_vars)
-        if variables is not None and variables != "all":
-            req_vars = {variables} if isinstance(variables, str) else set(variables)
-            target_vars = [
-                v for v in available_vars
-                if v in req_vars or any(v.startswith(r) and (v.endswith("_sin") or v.endswith("_cos")) for r in req_vars)
-            ]
-        elif self.extended_topo_vars is not None and self.extended_topo_vars != "all":
-            req_vars = {self.extended_topo_vars} if isinstance(self.extended_topo_vars, str) else set(self.extended_topo_vars)
-            target_vars = [
-                v for v in available_vars
-                if v in req_vars or any(v.startswith(r) and (v.endswith("_sin") or v.endswith("_cos")) for r in req_vars)
-            ]
-        else:
-            target_vars = available_vars
-
-        # Nearest Neighbor for Categorical Variables
-        nearest_vars = [v for v in ["LandCover"] if v in target_vars]
+        # Nearest Neighbor for Categorical Variables (expanded aliases)
+        categorical_exact = {
+            "landcover", "land_cover", "land_use", "landuse", "lc",
+            "soil_type", "soiltype", "soil_class", "soil_texture",
+            "land_sea_mask", "land_mask", "lsm", "biome",
+        }
+        nearest_vars = [
+            v for v in target_vars
+            if v.lower() in categorical_exact
+            or any(kw in v.lower() for kw in ("land_cover", "landcover", "soil_type", "soiltype", "land_mask"))
+        ]
         if nearest_vars:
-            sampled_nearest = self._topo_ds[nearest_vars].sel({lat_dim: lats, lon_dim: lons}, method="nearest")
+            sampled_nearest = topo_crop[nearest_vars].sel({lat_dim: lats, lon_dim: lons}, method="nearest")
             if hasattr(sampled_nearest, "compute"):
                 sampled_nearest = sampled_nearest.compute()
             df_nearest = sampled_nearest.to_dataframe().drop(
-                columns=["lat", "lon", "latitude", "longitude", "station"], errors="ignore"
+                columns=non_spatial_drop, errors="ignore"
             )
+            if not bool(np.all(in_domain)):
+                df_nearest.loc[~in_domain, :] = np.nan
         else:
             df_nearest = pd.DataFrame(index=valid_stations.index)
 
         # Bilinear Interpolation for Continuous Physical Fields
         continuous_vars = [v for v in target_vars if v not in nearest_vars]
         if continuous_vars:
-            sampled_bilinear = self._topo_ds[continuous_vars].interp({lat_dim: lats, lon_dim: lons}, method="linear")
+            sampled_bilinear = topo_crop[continuous_vars].interp({lat_dim: lats, lon_dim: lons}, method="linear")
             if hasattr(sampled_bilinear, "compute"):
                 sampled_bilinear = sampled_bilinear.compute()
             df_bilinear = sampled_bilinear.to_dataframe().drop(
-                columns=["lat", "lon", "latitude", "longitude", "station"], errors="ignore"
+                columns=non_spatial_drop, errors="ignore"
             )
+            if not bool(np.all(in_domain)):
+                df_bilinear.loc[~in_domain, :] = np.nan
         else:
             df_bilinear = pd.DataFrame(index=valid_stations.index)
 
-        # Combine and Join
+        # Combine and preserve NaN for missing/ocean/out-of-bounds terrain
         df_topo = pd.concat([df_nearest, df_bilinear], axis=1)
+        df_topo = df_topo.drop(columns=non_spatial_drop, errors="ignore")
 
-        # Physically sound defaults for ocean/coastal-masked terrain:
-        for col in df_topo.columns:
-            if col == "LandCover":
-                default_val = 0
-            elif col.endswith("_cos"):
-                default_val = 1
-            elif col.endswith("_sin"):
-                default_val = 0
-            else:
-                default_val = 0
-            df_topo[col] = df_topo[col].fillna(default_val)
+        if continuous_vars:
+            valid_check_cols = [c for c in continuous_vars if c in df_topo.columns]
+            topo_valid_vals = df_topo[valid_check_cols].notna().all(axis=1) & pd.Series(in_domain, index=df_topo.index)
+        elif not df_topo.empty:
+            topo_valid_vals = df_topo.notna().any(axis=1) & pd.Series(in_domain, index=df_topo.index)
+        else:
+            topo_valid_vals = pd.Series(False, index=valid_stations.index)
+
+        self.stations_table["topo_valid"] = topo_valid_vals.reindex(
+            self.stations_table.index, fill_value=False
+        ).astype(bool)
 
         overlap_cols = [c for c in df_topo.columns if c in self.stations_table.columns]
         for col in overlap_cols:
@@ -3021,14 +3330,28 @@ class MasharikiWeatherDataset:
         if new_cols:
             self.stations_table = self.stations_table.join(df_topo[new_cols])
 
-        # Synchronize elevation and dem columns
-        if "dem" in self.stations_table.columns:
+        # Coalesce dem / DEM / elevation without duplicate columns or 0.0 fabrication
+        dem_candidates = [c for c in ("dem", "DEM") if c in self.stations_table.columns]
+        if dem_candidates:
+            coalesced_dem: Optional[pd.Series] = None
+            for dc in dem_candidates:
+                col_s = pd.to_numeric(self.stations_table[dc], errors="coerce")
+                coalesced_dem = col_s if coalesced_dem is None else coalesced_dem.fillna(col_s)
+            if "DEM" in self.stations_table.columns and "dem" in self.stations_table.columns:
+                self.stations_table = self.stations_table.drop(columns=["DEM"])
+            if coalesced_dem is not None:
+                target_dem_col = "dem" if "dem" in self.stations_table.columns else dem_candidates[0]
+                self.stations_table[target_dem_col] = coalesced_dem
+
+        dem_key = "dem" if "dem" in self.stations_table.columns else ("DEM" if "DEM" in self.stations_table.columns else None)
+        if dem_key is not None:
             if "elevation" in self.stations_table.columns:
-                zero_or_nan = self.stations_table["elevation"].isna() | (self.stations_table["elevation"] == 0.0)
-                if zero_or_nan.any():
-                    self.stations_table.loc[zero_or_nan, "elevation"] = self.stations_table.loc[zero_or_nan, "dem"]
+                elev_num = pd.to_numeric(self.stations_table["elevation"], errors="coerce")
+                dem_num = pd.to_numeric(self.stations_table[dem_key], errors="coerce")
+                self.stations_table["elevation"] = elev_num.fillna(dem_num)
+                self.stations_table[dem_key] = dem_num.fillna(self.stations_table["elevation"])
             else:
-                self.stations_table["elevation"] = self.stations_table["dem"]
+                self.stations_table["elevation"] = pd.to_numeric(self.stations_table[dem_key], errors="coerce")
 
         # Persist station metadata with static topography features
         self._save_station_metadata_registries()
@@ -3235,27 +3558,46 @@ class MasharikiWeatherDataset:
             return overrides[variable_name]
             
         var_lower = variable_name.lower()
-        
-        # 2. Mass Conservation (Precipitation)
-        if any(kw in var_lower for kw in ['precip', 'rain', 'tp', 'pr']):
-            return "patch_flat"
-            
-        # 3. Extreme / Turbulent Variables (Wind Gusts)
-        elif any(kw in var_lower for kw in ['gust', 'fg10']):
-            return "patch_max"
-            
-        # 4. Thermodynamic State (Temperature) -> Requires Lapse Rate Correction
-        elif any(kw in var_lower for kw in ['temp', 't2m']):
-            return "thermodynamic"
-            
-        # 5. Hydrostatic State (Pressure) -> Requires Barometric Correction
-        elif any(kw in var_lower for kw in ['pressure', 'sp', 'msl']):
-            return "hydrostatic"
-            
-        # 6. Vectorial Variables & 3D Profiles -> Standard Bilinear
-        elif any(kw in var_lower for kw in ['u10', 'v10', 'u_comp', 'v_comp', 'humidity', 'rh', 'geopotential']):
+        tokens = set(re.split(r"[^a-z0-9]+", var_lower))
+
+        # 2. Categorical Static Variables -> Nearest Neighbor
+        categorical_static = {
+            "landcover", "land_cover", "land_use", "landuse", "lc",
+            "soil_type", "soiltype", "soil_class", "soil_texture",
+            "land_sea_mask", "land_mask", "lsm", "biome",
+        }
+        if var_lower in categorical_static or any(
+            kw in var_lower for kw in ("land_cover", "landcover", "soil_type", "soiltype", "land_mask")
+        ):
+            return "nearest"
+
+        # 3. Continuous Static / Topographic Variables -> Linear
+        if any(
+            kw in var_lower
+            for kw in ("dem", "elevation", "slope", "aspect", "tpi_", "std_", "derivative", "distancetowater", "distance_to_water")
+        ):
             return "linear"
-            
+
+        # 4. Mass Conservation (Precipitation)
+        if any(kw in var_lower for kw in ("precip", "rain")) or "tp" in tokens or "pr" in tokens:
+            return "patch_flat"
+
+        # 5. Extreme / Turbulent Variables (Wind Gusts)
+        elif any(kw in var_lower for kw in ("gust", "fg10")):
+            return "patch_max"
+
+        # 6. Thermodynamic State (Temperature) -> Requires Lapse Rate Correction
+        elif any(kw in var_lower for kw in ("temp", "t2m")):
+            return "thermodynamic"
+
+        # 7. Hydrostatic State (Pressure) -> Requires Barometric Correction
+        elif any(kw in var_lower for kw in ("pressure", "sp", "msl")):
+            return "hydrostatic"
+
+        # 8. Vectorial Variables & 3D Profiles -> Standard Bilinear
+        elif any(kw in var_lower for kw in ("u10", "v10", "u_comp", "v_comp", "humidity", "rh", "geopotential")):
+            return "linear"
+
         return "nearest"
 
     @staticmethod
@@ -3263,30 +3605,55 @@ class MasharikiWeatherDataset:
         variables: Sequence[str]
     ) -> Dict[str, Literal["PHYSICAL", "PRECIPITATION", "STATIC", "FLUX"]]:
         """
-        Classifies variables into physical (Gaussian), precipitation (Tweedie), 
+        Classifies variables into physical (Gaussian), precipitation (Tweedie),
         static (Topography), or flux (Radiation/Accumulation) based on standard meteorological nomenclature.
-        
+
         Args:
             variables: List of variable names to classify.
-            
+
         Returns:
             Dictionary mapping variable name to its scientific type.
         """
-        types = {}
+        known_static = {v.lower() for v in MasharikiWeatherDataset.AVAILABLE_TOPOGRAPHY_VARS}
+        known_static |= {f"{v}_sin" for v in known_static} | {f"{v}_cos" for v in known_static}
+        known_static |= {
+            "elevation", "land_cover", "landcover", "soil_type", "soiltype",
+            "soil_class", "soil_texture", "land_mask", "land_sea_mask", "lsm",
+            "orography", "topo_valid",
+        }
+
+        types: Dict[str, Literal["PHYSICAL", "PRECIPITATION", "STATIC", "FLUX"]] = {}
         for var in variables:
             v_lower = var.lower()
-            # 1. Thermodynamic Stability (Intensive Physical state, not cumulative flux)
-            if any(kw in v_lower for kw in ['cape', 'cin', 'convective_available_potential_energy', 'convective_inhibition']):
-                types[var] = "PHYSICAL"
-            # 2. Precipitation (Non-Gaussian, zero-inflated mass flux)
-            elif any(kw in v_lower for kw in ['precip', 'rain', 'tp', 'pr', 'convective_precip', 'convective_rain', 'convective_snow', 'snow']):
-                types[var] = "PRECIPITATION"
-            # 3. Fluxes and Accumulated Variables
-            elif any(kw in v_lower for kw in ['radiation', 'rad', 'ssrd', 'flux']):
-                types[var] = "FLUX"
-            # 4. Static / Categorical variables
-            elif any(kw in v_lower for kw in ['dem', 'slope', 'aspect', 'mask', 'soil', 'veg', 'topo']):
+            v_tokens = set(re.split(r"[^a-z0-9]+", v_lower))
+            # 1. Static / Topographic / Categorical variables (checked before 'tp' in 'tpi_2000m')
+            if (
+                v_lower in known_static
+                or any(
+                    kw in v_lower
+                    for kw in (
+                        "dem", "slope", "aspect", "tpi_", "std_", "derivative",
+                        "distancetowater", "distance_to_water", "landcover", "land_cover",
+                        "soil_type", "soiltype", "mask", "veg", "topo", "terrain",
+                        "orography", "elevation",
+                    )
+                )
+                or ("soil" in v_lower and not any(dyn in v_lower for dyn in ("moisture", "water", "temp")))
+            ):
                 types[var] = "STATIC"
+            # 2. Thermodynamic Stability (Intensive Physical state, not cumulative flux)
+            elif any(kw in v_lower for kw in ("cape", "cin", "convective_available_potential_energy", "convective_inhibition")):
+                types[var] = "PHYSICAL"
+            # 3. Precipitation (Non-Gaussian, zero-inflated mass flux)
+            elif (
+                any(kw in v_lower for kw in ("precip", "rain", "convective_precip", "convective_rain", "convective_snow", "snow"))
+                or "tp" in v_tokens
+                or "pr" in v_tokens
+            ):
+                types[var] = "PRECIPITATION"
+            # 4. Fluxes and Accumulated Variables
+            elif any(kw in v_lower for kw in ("radiation", "rad", "ssrd", "flux")):
+                types[var] = "FLUX"
             # 5. Physical / Thermodynamic variables (Gaussian-like)
             else:
                 types[var] = "PHYSICAL"
@@ -3361,19 +3728,26 @@ class MasharikiWeatherDataset:
             # Snapshot grid-level temperature before thermodynamic correction mutates it
             temp_col = next((v for v in sampled_continuous.data_vars if 't2m' in v.lower() or '2m_temperature' in v.lower() or v.lower() == '2t'), None)
             grid_temp_for_hydrostatic = sampled_continuous[temp_col].copy() if temp_col else None
+            elev_valid = station_elev.notnull() & grid_elev.notnull()
 
-            # Apply Thermodynamic Corrections
+            # Apply Thermodynamic Corrections only where station & grid elevations are finite
             if "thermodynamic" in method_groups:
                 for temp_var in method_groups["thermodynamic"]:
-                    sampled_continuous[temp_var] = self._apply_lapse_rate_correction_xr(
+                    corrected_temp = self._apply_lapse_rate_correction_xr(
                         sampled_continuous[temp_var], grid_elev, station_elev, eelr
                     )
-                    
-            # Apply Hydrostatic Corrections
+                    sampled_continuous[temp_var] = xr.where(
+                        elev_valid, corrected_temp, sampled_continuous[temp_var]
+                    )
+
+            # Apply Hydrostatic Corrections only where station & grid elevations are finite
             if "hydrostatic" in method_groups and grid_temp_for_hydrostatic is not None:
                 for pres_var in method_groups["hydrostatic"]:
-                    sampled_continuous[pres_var] = self._apply_barometric_correction_xr(
+                    corrected_pres = self._apply_barometric_correction_xr(
                         sampled_continuous[pres_var], grid_temp_for_hydrostatic, grid_elev, station_elev, eelr
+                    )
+                    sampled_continuous[pres_var] = xr.where(
+                        elev_valid, corrected_pres, sampled_continuous[pres_var]
                     )
                         
         # Cleanup auxiliary variables not directly requested by user
@@ -3504,16 +3878,24 @@ class MasharikiWeatherDataset:
         target_years = [years] if isinstance(years, int) else (years or self.years)
         target_years = self._validate_years(target_years)
         
-        elev_col = next((c for c in ['DEM', 'dem', 'elevation', 'Elevation', 'z'] if c in self.stations_table.columns), None)
-        has_dem = elev_col is not None
-        if not has_dem:
+        coords = self.stations_table.loc[valid_stations].dropna(subset=['latitude', 'longitude']).copy()
+        elev_aliases = [c for c in ['DEM', 'dem', 'elevation', 'Elevation', 'z'] if c in coords.columns]
+        if not elev_aliases:
+            has_dem = False
             print("Warning: Station DEM/Elevation not found. Topographic corrections will be bypassed.")
-            coords = self.stations_table.loc[valid_stations].dropna(subset=['latitude', 'longitude'])
         else:
-            coords = self.stations_table.loc[valid_stations].dropna(subset=['latitude', 'longitude'])
-            # Ensure it's consistently named 'dem' internally for downstream
-            coords = coords.rename(columns={elev_col: 'dem'})
-            coords['dem'] = pd.to_numeric(coords['dem'], errors='coerce').fillna(0.0)
+            coalesced_dem: Optional[pd.Series] = None
+            for alias in elev_aliases:
+                col_data = coords[alias]
+                if isinstance(col_data, pd.DataFrame):
+                    col_data = col_data.bfill(axis=1).iloc[:, 0]
+                numeric_col = pd.to_numeric(col_data, errors='coerce')
+                coalesced_dem = numeric_col if coalesced_dem is None else coalesced_dem.fillna(numeric_col)
+            coords = coords.drop(columns=elev_aliases)
+            coords['dem'] = coalesced_dem
+            has_dem = bool(coords['dem'].notna().any())
+            if not has_dem:
+                print("Warning: All station elevations are NaN. Topographic corrections will be bypassed.")
 
         extracted_dfs = {}
         mask_dfs = {}
@@ -3529,7 +3911,7 @@ class MasharikiWeatherDataset:
                     if peek_ds is not None:
                         break
                 if peek_ds is not None:
-                    available_vars = list(peek_ds.data_vars)
+                    available_vars = [v for v in peek_ds.data_vars if v not in ("spatial_ref", "crs")]
                     missing_vars = [v for v in variables if v not in available_vars]
                     if len(missing_vars) == len(variables):
                         raise ValueError(
@@ -3546,30 +3928,36 @@ class MasharikiWeatherDataset:
                 ds = self._open_gridded_zarr(group, year, lazy=True)
                 if ds is None:
                     continue
-                
-                # Validate constraints dynamically
-                validate_gridded_dataset(
-                    ds, 
-                    product_name=group, 
-                    requested_freq=self.freq,
-                    bbox=None
-                )
-                
+
+                has_time = "time" in ds.dims or "time" in ds.coords
+                # Validate constraints dynamically (timeless groups skip temporal frequency checks)
+                if has_time:
+                    validate_gridded_dataset(
+                        ds,
+                        product_name=group,
+                        requested_freq=self.freq,
+                        bbox=None,
+                    )
+                else:
+                    lat_chk, lon_chk = find_spatial_dimensions(ds)
+                    if lat_chk is None or lon_chk is None:
+                        raise ValueError(f"[{group}] Timeless gridded dataset is missing spatial dimensions.")
+
                 if pressure_levels is not None and 'level' in ds.coords:
                     v_levels = [l for l in pressure_levels if l in ds.level.values]
                     if v_levels:
                         ds = ds.sel(level=v_levels)
-                
+
                 # Apply direct temporal constraints to reduce HTTP payload downloads
-                if first_date or last_date:
+                if has_time and (first_date or last_date):
                     f_dt = pd.to_datetime(first_date, utc=True).tz_localize(None) if first_date else None
                     l_dt = pd.to_datetime(last_date, utc=True).tz_localize(None) if last_date else None
                     ds = ds.sel(time=slice(f_dt, l_dt))
-                    
-                if len(ds.time) == 0:
+
+                if has_time and len(ds.time) == 0:
                     continue
-                
-                requested_vars = variables if variables else list(ds.data_vars)
+
+                requested_vars = variables if variables else [v for v in ds.data_vars if v not in ("spatial_ref", "crs")]
                 valid_vars = [v for v in requested_vars if v in ds.data_vars]
                 if not valid_vars:
                     continue
@@ -3612,9 +4000,9 @@ class MasharikiWeatherDataset:
 
                 # --- Merge and Flatten to DataFrame ---
                 # Drop nuisance coordinates PRE-MERGE to avoid fixed Xarray spatial dimension conflicts
-                nuisance_coords = [lat_dim, lon_dim, 'latitude', 'longitude', 'step',
+                nuisance_coords = [lat_dim, lon_dim, 'latitude', 'longitude', 'y', 'x', 'step',
                                    'number', 'surface', 'valid_time', 'height',
-                                   'spatial', 'band', 'spatial_ref', 'patch_y', 'patch_x']
+                                   'spatial', 'band', 'spatial_ref', 'crs', 'patch_y', 'patch_x']
                 
                 clean_results = []
                 for res_ds in group_results:
@@ -3653,16 +4041,20 @@ class MasharikiWeatherDataset:
                     # Physically separate 3D variables from erroneously broadcasted 2D surface variables
                     is_level_var = df_melt['base_param'].isin(level_vars)
                     df_3d = df_melt[is_level_var].copy()
-                    df_2d = df_melt[~is_level_var].drop_duplicates(subset=['time', 'station', 'base_param']).copy()
+                    dedup_cols = [c for c in ['time', 'station', 'base_param'] if c in df_melt.columns]
+                    df_2d = df_melt[~is_level_var].drop_duplicates(subset=dedup_cols).copy()
                     df_melt = pd.concat([df_3d, df_2d])
                     
                     df_melt['parameter_level'] = df_melt.apply(
                         lambda row: f"_{int(row['level'])}" if pd.notnull(row['level']) and row['base_param'] in level_vars else "", axis=1
                     )
                     df_melt['parameter'] = df_melt['base_param'] + df_melt['parameter_level']
-                    df = df_melt.pivot_table(index=['time', 'station'], columns='parameter', values='value').reset_index()
+                    idx_cols = [c for c in ['time', 'station'] if c in df_melt.columns]
+                    df = df_melt.pivot_table(index=idx_cols, columns='parameter', values='value').reset_index()
 
                 yearly_dfs.append(df)
+                if not has_time:
+                    break
                 
             if not yearly_dfs:
                 continue
@@ -3671,9 +4063,20 @@ class MasharikiWeatherDataset:
             pivot_col = 'station' if 'station' in group_df.columns else 'station_id'
             param_cols = [c for c in group_df.columns if c not in ['time', pivot_col]]
             
-            pivoted_df = group_df.pivot(index='time', columns=pivot_col, values=param_cols)
-            pivoted_df = pivoted_df.reorder_levels([1, 0], axis=1).sort_index(axis=1)
-            pivoted_df.columns.names = ['station_id', 'parameter']
+            if 'time' in group_df.columns:
+                pivoted_df = group_df.pivot(index='time', columns=pivot_col, values=param_cols)
+                pivoted_df = pivoted_df.reorder_levels([1, 0], axis=1).sort_index(axis=1)
+                pivoted_df.columns.names = ['station_id', 'parameter']
+            else:
+                static_df = group_df.drop_duplicates(subset=[pivot_col]).set_index(pivot_col)[param_cols]
+                stacked = static_df.stack(future_stack=True)
+                pivoted_df = stacked.to_frame().T
+                pivoted_df.index = pd.Index(["static"], name="time")
+                pivoted_df.columns = pd.MultiIndex.from_tuples(
+                    [(st, param) for st, param in pivoted_df.columns],
+                    names=['station_id', 'parameter'],
+                )
+                pivoted_df = pivoted_df.sort_index(axis=1)
             
             # Extract missing mask before any imputation
             mask_df = pivoted_df.isna().astype(int)

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -8,6 +9,7 @@ import pytest
 import xarray as xr
 
 from masharikiweather.dataset import MasharikiWeatherDataset
+from masharikiweather.extract.apis.base import SpatialBoundingBox
 
 
 @pytest.fixture
@@ -49,7 +51,7 @@ def synthetic_topography_zarr(tmp_path: Path) -> Path:
     topo_dir = tmp_path / "topography"
     topo_dir.mkdir(parents=True, exist_ok=True)
     zarr_path = topo_dir / "africa_topography.zarr"
-    ds.to_zarr(zarr_path, consolidated=True)
+    ds.to_zarr(zarr_path, consolidated=False, zarr_format=3)
     return zarr_path
 
 
@@ -142,6 +144,7 @@ class TestTopographyOOPInterface:
         assert "dem" in topo_ds.data_vars
         assert "Slope" in topo_ds.data_vars
         assert "TPI_2000M" in topo_ds.data_vars
+        assert "spatial_ref" not in topo_ds.data_vars
 
         # Cyclical encoding verification
         assert "Aspect" in topo_ds.data_vars
@@ -178,6 +181,8 @@ class TestTopographyOOPInterface:
         assert "LandCover" in st_df.columns
         assert "TPI_2000M" in st_df.columns
         assert "DistanceToWater" in st_df.columns
+        assert "topo_valid" in st_df.columns
+        assert bool(st_df["topo_valid"].all())
 
         # Verify elevation and dem are synchronized
         assert "elevation" in st_df.columns
@@ -188,12 +193,12 @@ class TestTopographyOOPInterface:
         assert "dem" in inst_df.columns
         assert "TPI_2000M" in inst_df.columns
 
-    def test_get_topography_data_method(
+    def test_get_topography_data_uses_canonical_bbox_order(
         self,
         mock_dataset_with_stations: MasharikiWeatherDataset,
         synthetic_topography_zarr: Path,
     ) -> None:
-        """Verify get_topography_data queries variables and spatial bounding boxes."""
+        """Verify get_topography_data uses [lat_min, lon_min, lat_max, lon_max], SpatialBoundingBox, and warns on 4-tuples."""
         ds = mock_dataset_with_stations
 
         # Query specific variable subset
@@ -203,14 +208,24 @@ class TestTopographyOOPInterface:
         assert "Slope" in sub_ds.data_vars
         assert "DistanceToWater" not in sub_ds.data_vars
 
-        # Query bounding box slice
-        bbox = [35.5, -0.5, 36.5, 0.5]
-        crop_ds = ds.get_topography_data(variables=["dem"], bbox=bbox)
-        lat_vals = crop_ds["lat"].values
-        lon_vals = crop_ds["lon"].values
-        assert lon_vals.min() >= 35.0
-        assert lon_vals.max() <= 37.0
-        assert len(lat_vals) > 0
+        # Explicit SpatialBoundingBox query
+        bbox_obj = SpatialBoundingBox(lat_min=-0.5, lat_max=0.5, lon_min=35.5, lon_max=36.5)
+        crop_obj = ds.get_topography_data(variables=["dem"], bbox=bbox_obj)
+        assert crop_obj["latitude"].values.min() >= -0.5
+        assert crop_obj["latitude"].values.max() <= 0.5
+        assert crop_obj["longitude"].values.min() >= 35.5
+        assert crop_obj["longitude"].values.max() <= 36.5
+        assert crop_obj.sizes["latitude"] > 0
+        assert crop_obj.sizes["longitude"] > 0
+
+        # Canonical list [lat_min, lon_min, lat_max, lon_max]
+        crop_list = ds.get_topography_data(variables=["dem"], bbox=[-0.5, 35.5, 0.5, 36.5])
+        np.testing.assert_allclose(crop_list["dem"].values, crop_obj["dem"].values)
+
+        # Ambiguous positional 4-tuple emits DeprecationWarning
+        with pytest.warns(DeprecationWarning, match="SpatialBoundingBox"):
+            crop_tuple = ds.get_topography_data(variables=["dem"], bbox=(-0.5, 35.5, 0.5, 36.5))
+        np.testing.assert_allclose(crop_tuple["dem"].values, crop_obj["dem"].values)
 
     def test_extended_topo_vars_constructor_filtering(
         self,
@@ -243,6 +258,398 @@ class TestTopographyOOPInterface:
         assert "DistanceToWater" in ds_all.topography.data_vars
         assert "SLOPE_10000M_SIGRATIO1" in ds_all.topography.data_vars
 
+
+class TestTopographyRemediationContracts:
+    """Verification of topography CRS, priority, unit, sentinel, NaN elevation, and rechunk fallback rules."""
+
+    def test_load_topography_respects_custom_filename_priority(
+        self,
+        mock_dataset_with_stations: MasharikiWeatherDataset,
+        synthetic_topography_zarr: Path,
+        tmp_path: Path,
+    ) -> None:
+        """Custom filename NetCDF must take precedence over default africa_topography.zarr."""
+        ds = mock_dataset_with_stations
+        topo_dir = Path(ds.root_dir) / "topography"
+        custom_ds = xr.Dataset(
+            data_vars={
+                "dem": (["lat", "lon"], np.full((4, 4), 2550.0, dtype=np.float32)),
+            },
+            coords={"lat": np.linspace(-1.0, 1.0, 4), "lon": np.linspace(35.0, 37.0, 4)},
+        )
+        custom_ds.to_netcdf(topo_dir / "custom_region.nc")
+
+        loaded = ds.load_topography(filename="custom_region")
+        assert loaded is not None
+        np.testing.assert_allclose(loaded["dem"].values, 2550.0)
+
+        # Remote HF Zarr path must also parameterize filename before falling back
+        remote_root = tmp_path / "remote_only_root"
+        ds_remote = MasharikiWeatherDataset(root=remote_root, years=[2023], source_obs="tahmo", use_hf=False)
+        ds_remote.use_hf = True
+        mock_fs = MagicMock()
+        seen_paths: List[str] = []
+
+        def _fake_exists(p: str) -> bool:
+            seen_paths.append(p)
+            return p.endswith("/custom_remote.zarr")
+
+        remote_zarr = xr.Dataset(
+            data_vars={"dem": (["lat", "lon"], np.full((2, 2), 1888.0, dtype=np.float32))},
+            coords={"lat": [-1.0, 1.0], "lon": [35.0, 37.0]},
+        )
+        remote_dir = tmp_path / "remote_mock_zarr"
+        remote_zarr.to_zarr(remote_dir, consolidated=False, zarr_format=3)
+
+        mock_fs.exists.side_effect = _fake_exists
+        mock_fs.get_mapper.return_value = str(remote_dir)
+        ds_remote.fs = mock_fs
+
+        loaded_remote = ds_remote.load_topography(filename="custom_remote")
+        assert loaded_remote is not None
+        assert any(p.endswith("data/topography/custom_remote.zarr") for p in seen_paths)
+        np.testing.assert_allclose(loaded_remote["dem"].values, 1888.0)
+
+    def test_load_topography_hf_atomic_write_and_error_propagation(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Remote HF NetCDF downloads must stage atomically and propagate download failures cleanly."""
+        ds = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", use_hf=False)
+        ds.use_hf = True
+        topo_dir = tmp_path / "topography"
+        topo_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Successful atomic download via mocked fs.get
+        src_nc = xr.Dataset(
+            data_vars={"dem": (["lat", "lon"], np.full((3, 3), 1720.0, dtype=np.float32))},
+            coords={"lat": [-1.0, 0.0, 1.0], "lon": [35.0, 36.0, 37.0]},
+        )
+        staged_source = tmp_path / "upstream.nc"
+        src_nc.to_netcdf(staged_source)
+
+        mock_fs = MagicMock()
+        mock_fs.exists.side_effect = lambda p: p.endswith("hf_custom.nc")
+
+        def _fake_get(uri: str, dest: str) -> None:
+            # Verify destination is a sibling .tmp inside topography/, never /tmp
+            dest_path = Path(dest)
+            assert dest_path.parent == topo_dir
+            assert ".tmp" in dest_path.name
+            dest_path.write_bytes(staged_source.read_bytes())
+
+        mock_fs.get.side_effect = _fake_get
+        ds.fs = mock_fs
+
+        loaded = ds.load_topography(filename="hf_custom")
+        assert loaded is not None
+        assert (topo_dir / "hf_custom.nc").exists()
+        assert not list(topo_dir.glob("*.tmp*"))
+        np.testing.assert_allclose(loaded["dem"].values, 1720.0)
+
+        # 2. Failed download must preserve existing target, leave no .tmp files, and propagate error
+        existing_target = topo_dir / "hf_broken.nc"
+        existing_bytes = b"PRESERVED_EXISTING_CONTENT"
+        existing_target.write_bytes(existing_bytes)
+
+        mock_fs_fail = MagicMock()
+        mock_fs_fail.exists.side_effect = lambda p: p.endswith("hf_broken.nc")
+
+        def _failing_get(uri: str, dest: str) -> None:
+            Path(dest).write_bytes(b"corrupt")
+            raise ConnectionError("Simulated HF network failure")
+
+        mock_fs_fail.get.side_effect = _failing_get
+        ds.fs = mock_fs_fail
+
+        with pytest.raises(ConnectionError, match="Simulated HF network failure"):
+            ds.load_topography(filename="hf_broken")
+
+        assert existing_target.read_bytes() == existing_bytes
+        assert not list(topo_dir.glob("*.tmp*"))
+
+    def test_crs_yx_0_360_normalization_and_empty_stations_skip(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify (y, x)/[0, 360)/band/spatial_ref normalization and skipping empty stations_table."""
+        topo_dir = tmp_path / "topography"
+        topo_dir.mkdir(parents=True, exist_ok=True)
+
+        # Descending y, [0, 360) x crossing prime meridian, length-1 band, spatial_ref coord
+        y_vals = np.array([10.0, 5.0, 0.0, -5.0], dtype=np.float64)
+        x_vals = np.array([350.0, 355.0, 0.0, 5.0, 10.0], dtype=np.float64)
+        dem_vals = np.arange(20, dtype=np.float32).reshape(1, 4, 5) * 100.0
+
+        ds_raw = xr.Dataset(
+            data_vars={"dem": (["band", "y", "x"], dem_vals)},
+            coords={
+                "band": [1],
+                "y": y_vals,
+                "x": x_vals,
+                "spatial_ref": 0,
+            },
+        )
+        ds_raw.to_zarr(topo_dir / "africa_topography.zarr", consolidated=False, zarr_format=3)
+
+        # Empty dataset: interpolate_topography must NOT invoke load_topography
+        ds_empty = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", use_hf=False)
+        with patch.object(ds_empty, "load_topography") as mock_load:
+            ds_empty.interpolate_topography()
+            mock_load.assert_not_called()
+
+        # Populate West Africa station at (-5.0 lon, 5.0 lat) and verify normalization + dropped coords
+        loaded = ds_empty.load_topography()
+        assert loaded is not None
+        assert list(loaded["dem"].dims) == ["latitude", "longitude"]
+        assert bool(np.all(np.diff(loaded["latitude"].values) > 0))
+        assert bool(np.all(np.diff(loaded["longitude"].values) > 0))
+        np.testing.assert_allclose(loaded["longitude"].values, [-10.0, -5.0, 0.0, 5.0, 10.0])
+        assert "band" not in loaded.dims and "band" not in loaded.coords
+
+        ds_empty.stations_table = pd.DataFrame(
+            {"latitude": [5.0], "longitude": [-5.0], "network": ["tahmo"]},
+            index=pd.Index(["WA00001"], name="station_id"),
+        )
+        ds_empty.interpolate_topography()
+        for forbidden_col in ("y", "x", "band", "spatial_ref"):
+            assert forbidden_col not in ds_empty.stations_table.columns
+        assert bool(ds_empty.stations_table.loc["WA00001", "topo_valid"])
+        # Expected value at y=5.0 (row idx 1), x=355.0 (col idx 1): (1*5 + 1)*100 = 600.0
+        np.testing.assert_allclose(ds_empty.stations_table.loc["WA00001", "dem"], 600.0, rtol=1e-5)
+
+    def test_aspect_units_sentinels_categorical_aliases_and_static_type(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Verify aspect radian units, -1/-9999 sentinel masking, categorical nearest aliases, case-insensitive sin/cos, STATIC typing, and timeless get_gridded_for_stations."""
+        topo_dir = tmp_path / "topography"
+        topo_dir.mkdir(parents=True, exist_ok=True)
+
+        lats = np.array([-1.0, 0.0, 1.0], dtype=np.float64)
+        lons = np.array([35.0, 36.0, 37.0], dtype=np.float64)
+
+        aspect_rad = np.full((3, 3), np.pi / 2.0, dtype=np.float32)
+        aspect_rad[0, 0] = -1.0
+        aspect_rad[0, 1] = -9999.0
+
+        land_cover = np.array(
+            [[10, 50, 10], [50, 20, 50], [10, 50, 30]],
+            dtype=np.float32,
+        )
+        soil_type = np.array(
+            [[3, 7, 3], [7, 4, 7], [3, 7, 5]],
+            dtype=np.float32,
+        )
+
+        ds_topo = xr.Dataset(
+            data_vars={
+                "dem": (["lat", "lon"], np.full((3, 3), 1500.0, dtype=np.float32)),
+                "Aspect": (["lat", "lon"], aspect_rad, {"units": "radians"}),
+                "land_cover": (["lat", "lon"], land_cover),
+                "soil_type": (["lat", "lon"], soil_type),
+                "TPI_2000M": (["lat", "lon"], np.full((3, 3), 12.0, dtype=np.float32)),
+                "DistanceToWater": (["lat", "lon"], np.full((3, 3), 5000.0, dtype=np.float32)),
+            },
+            coords={"lat": lats, "lon": lons},
+        )
+        ds_topo.to_zarr(topo_dir / "africa_topography.zarr", consolidated=False, zarr_format=3)
+
+        ds = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", use_hf=False)
+        loaded = ds.load_topography()
+        assert loaded is not None
+
+        # Sentinels (-1, -9999) masked to NaN
+        assert np.isnan(loaded["Aspect"].values[0, 0])
+        assert np.isnan(loaded["Aspect_sin"].values[0, 0])
+        assert np.isnan(loaded["Aspect_cos"].values[0, 0])
+        assert np.isnan(loaded["Aspect"].values[0, 1])
+
+        # Radians NOT double-converted: sin(pi/2) == 1.0, cos(pi/2) == 0.0
+        np.testing.assert_allclose(loaded["Aspect_sin"].values[1, 1], 1.0, atol=1e-5)
+        np.testing.assert_allclose(loaded["Aspect_cos"].values[1, 1], 0.0, atol=1e-5)
+
+        # Case-insensitive _sin/_cos matching
+        sub_aspect = ds.get_topography_data(variables=["aspect"])
+        assert set(sub_aspect.data_vars) == {"Aspect", "Aspect_sin", "Aspect_cos"}
+
+        # Nearest neighbor categorical aliases preserve exact discrete codes (no fractional interpolation)
+        ds.stations_table = pd.DataFrame(
+            {"latitude": [-0.3], "longitude": [35.3], "network": ["tahmo"]},
+            index=pd.Index(["TA00001"], name="station_id"),
+        )
+        ds.interpolate_topography()
+        lc_val = float(ds.stations_table.loc["TA00001", "land_cover"])
+        st_val = float(ds.stations_table.loc["TA00001", "soil_type"])
+        assert lc_val in {10.0, 20.0, 30.0, 50.0}
+        assert st_val in {3.0, 4.0, 5.0, 7.0}
+
+        # Static variable classification (including TPI_2000M, DistanceToWater, LandCover, elevation)
+        var_types = MasharikiWeatherDataset.infer_variable_types([
+            "dem",
+            "Slope",
+            "Aspect_sin",
+            "Aspect_cos",
+            "TPI_2000M",
+            "TPI_10000M",
+            "STD_2000M",
+            "DistanceToWater",
+            "LandCover",
+            "land_cover",
+            "soil_type",
+            "elevation",
+            "SN_DERIVATIVE_2000M_SIGRATIO1",
+            "WE_DERIVATIVE_2000M_SIGRATIO1",
+            "total_precipitation",
+            "2m_temperature",
+        ])
+        for static_var in (
+            "dem", "Slope", "Aspect_sin", "Aspect_cos", "TPI_2000M", "TPI_10000M",
+            "STD_2000M", "DistanceToWater", "LandCover", "land_cover", "soil_type",
+            "elevation", "SN_DERIVATIVE_2000M_SIGRATIO1", "WE_DERIVATIVE_2000M_SIGRATIO1",
+        ):
+            assert var_types[static_var] == "STATIC", f"{static_var} classified as {var_types[static_var]}"
+        assert var_types["total_precipitation"] == "PRECIPITATION"
+        assert var_types["2m_temperature"] == "PHYSICAL"
+
+        # Timeless group in get_gridded_for_stations
+        gridded_dfs, mask_dfs = ds.get_gridded_for_stations(
+            groups=["topography"],
+            stations=["TA00001"],
+            variables=["dem", "TPI_2000M", "land_cover"],
+        )
+        assert "topography" in gridded_dfs
+        topo_df = gridded_dfs["topography"]
+        assert ("TA00001", "dem") in topo_df.columns
+        assert ("TA00001", "TPI_2000M") in topo_df.columns
+        assert ("TA00001", "land_cover") in topo_df.columns
+        np.testing.assert_allclose(topo_df[("TA00001", "TPI_2000M")].values, [12.0])
+        assert int(mask_dfs["topography"][("TA00001", "dem")].iloc[0]) == 0
+
+    def test_missing_elevation_stays_nan_and_skips_lapse_correction(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Missing station elevations must remain NaN, coalesce dem/DEM/elevation, and skip lapse/barometric corrections per-station."""
+        # 1. Dataset with no topography file: station with NaN elevation must remain NaN
+        meta_dir = tmp_path / "metadata"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        inst_df = pd.DataFrame(
+            {
+                "latitude": [-1.28, -0.10],
+                "longitude": [36.82, 34.75],
+                "elevation": [1680.0, np.nan],
+                "DEM": [np.nan, np.nan],
+                "dem": [1680.0, np.nan],
+                "network": ["tahmo", "tahmo"],
+            },
+            index=pd.Index(["TA00001", "TA00002"], name="station_id"),
+        )
+        inst_df.to_parquet(meta_dir / "installation.parquet")
+
+        ds = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", use_hf=False)
+        assert np.isnan(ds.stations_table.loc["TA00002", "elevation"])
+        assert ds.stations_table.loc["TA00001", "elevation"] == 1680.0
+
+        # 2. Ocean / out-of-bounds topography interpolation sets topo_valid=False and keeps NaN
+        topo_ds = xr.Dataset(
+            data_vars={
+                "dem": (
+                    ["lat", "lon"],
+                    np.array([[1500.0, 1500.0], [1500.0, np.nan]], dtype=np.float32),
+                ),
+            },
+            coords={"lat": [-2.0, 0.0], "lon": [36.0, 37.0]},
+        )
+        ds._topo_ds = topo_ds
+        ds.stations_table = pd.DataFrame(
+            {
+                "latitude": [-2.0, -25.0],
+                "longitude": [36.0, 10.0],
+                "elevation": [np.nan, np.nan],
+                "network": ["tahmo", "tahmo"],
+            },
+            index=pd.Index(["ON_LAND", "OOB_ST"], name="station_id"),
+        )
+        ds.interpolate_topography()
+        assert bool(ds.stations_table.loc["ON_LAND", "topo_valid"]) is True
+        assert bool(ds.stations_table.loc["OOB_ST", "topo_valid"]) is False
+        assert np.isnan(ds.stations_table.loc["OOB_ST", "elevation"])
+
+        # 3. Per-station lapse & barometric correction skipped where station elevation is NaN
+        ds.stations_table = pd.DataFrame(
+            {
+                "latitude": [0.0, 0.0],
+                "longitude": [36.0, 36.0],
+                "DEM": [2000.0, np.nan],
+                "dem": [np.nan, np.nan],
+                "elevation": [np.nan, np.nan],
+            },
+            index=pd.Index(["ST_HIGH", "ST_NAN"], name="station_id"),
+        )
+        era5_mock = xr.Dataset(
+            data_vars={
+                "2m_temperature": (["time", "latitude", "longitude"], np.full((1, 2, 2), 295.0, dtype=np.float32)),
+                "surface_pressure": (["time", "latitude", "longitude"], np.full((1, 2, 2), 90000.0, dtype=np.float32)),
+                "geopotential_at_surface": (["time", "latitude", "longitude"], np.full((1, 2, 2), 9.80665 * 1000.0, dtype=np.float32)),
+            },
+            coords={
+                "time": pd.date_range("2023-01-01", periods=1, freq="h"),
+                "latitude": [-1.0, 1.0],
+                "longitude": [35.0, 37.0],
+            },
+        )
+        with patch.object(MasharikiWeatherDataset, "_open_gridded_zarr", return_value=era5_mock):
+            res_dfs, _ = ds.get_gridded_for_stations(
+                groups=["era5"],
+                stations=["ST_HIGH", "ST_NAN"],
+                variables=["2m_temperature", "surface_pressure"],
+            )
+
+        df_era5 = res_dfs["era5"]
+        # ST_NAN has NaN elevation -> must retain uncorrected raw interpolated grid values (295.0 K, 90000.0 Pa)
+        np.testing.assert_allclose(df_era5[("ST_NAN", "2m_temperature")].values, [295.0], rtol=1e-5)
+        np.testing.assert_allclose(df_era5[("ST_NAN", "surface_pressure")].values, [90000.0], rtol=1e-5)
+        # ST_HIGH is 1000 m above grid (2000 m vs 1000 m) -> lapse correction lowers temperature (295 - 6.5 = 288.5 K)
+        np.testing.assert_allclose(df_era5[("ST_HIGH", "2m_temperature")].values, [288.5], rtol=1e-4)
+
+    def test_open_gridded_zarr_non_recursive_fallback(self, tmp_path: Path) -> None:
+        """Verify _open_gridded_zarr retries once on success and falls back without recursing on rechunk failure."""
+        raw_zarr_dir = tmp_path / "gridded" / "era5" / "2023.zarr"
+        raw_zarr_dir.parent.mkdir(parents=True, exist_ok=True)
+        sample_ds = xr.Dataset(
+            data_vars={"2m_temperature": (["time", "lat", "lon"], np.ones((2, 2, 2), dtype=np.float32))},
+            coords={
+                "time": pd.date_range("2023-01-01", periods=2, freq="h"),
+                "lat": [-1.0, 0.0],
+                "lon": [36.0, 37.0],
+            },
+        )
+        sample_ds.to_zarr(raw_zarr_dir, consolidated=False, zarr_format=3)
+
+        ds = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", rechunk=True, use_hf=False)
+
+        # Case 1: rechunk_dataset raises RuntimeError -> called once, falls back to raw store
+        with patch("masharikiweather.dataset.rechunk_dataset", side_effect=RuntimeError("boom")) as mock_rechunk:
+            opened = ds._open_gridded_zarr("era5", 2023, lazy=True)
+            assert mock_rechunk.call_count == 1
+            assert opened is not None
+            assert "2m_temperature" in opened.data_vars
+            opened.close()
+
+        # Case 2: rechunk_dataset returns False -> called once, falls back to raw store
+        with patch("masharikiweather.dataset.rechunk_dataset", return_value=False) as mock_rechunk:
+            opened = ds._open_gridded_zarr("era5", 2023, lazy=True)
+            assert mock_rechunk.call_count == 1
+            assert opened is not None
+            opened.close()
+
+        # Case 3: rechunk_dataset returns True (without creating optimized_path) -> retries once with _allow_rechunk=False, no infinite loop
+        with patch("masharikiweather.dataset.rechunk_dataset", return_value=True) as mock_rechunk:
+            opened = ds._open_gridded_zarr("era5", 2023, lazy=True)
+            assert mock_rechunk.call_count == 1
+            assert opened is not None
+            opened.close()
 
 
 class TestRemoteHuggingFaceTopographyStreaming:

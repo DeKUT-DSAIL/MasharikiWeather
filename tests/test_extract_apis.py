@@ -423,7 +423,7 @@ class TestERA5Extractor:
         with patch("cdsapi.Client", return_value=mock_client):
             with caplog.at_level(logging.INFO):
                 box = SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=35.0, lon_max=36.0)
-                downloaded = extractor.extract_cds_slice(
+                downloaded = extractor._extract_cds_legacy_slice(
                     bbox=box,
                     start_date="2023-01-01",
                     end_date="2023-01-05",
@@ -459,11 +459,13 @@ class TestERA5Extractor:
 
             extractor = ERA5Extractor(use_cds_arco=True)
             box = SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=36.0, lon_max=37.0)
-            res = extractor.extract_cds_arco_slice(
+            res = extractor.extract(
                 bbox=box,
                 start_date="2023-01-01",
                 end_date="2023-01-02",
                 variables=["2m_temperature"],
+                save_zarr=False,
+                use_cds_arco=True,
             )
 
             mock_http_store.assert_called_once()
@@ -501,9 +503,9 @@ class TestERA5Extractor:
         assert ext_default.use_cds_arco is False
         assert ext_default.use_google_arco is False
 
-        with patch.object(ext_default, "extract_cds_arco_slice") as mock_cds_arco, \
-             patch.object(ext_default, "extract_google_arco_slice") as mock_google_arco, \
-             patch.object(ext_default, "extract_cds_slice") as mock_legacy, \
+        with patch.object(ext_default, "_extract_cds_arco_slice") as mock_cds_arco, \
+             patch.object(ext_default, "_extract_google_arco_slice") as mock_google_arco, \
+             patch.object(ext_default, "_extract_cds_legacy_slice") as mock_legacy, \
              patch("masharikiweather.extract.apis.era5.open_era5_netcdf") as mock_open_nc:
 
             mock_cds_arco.return_value = xr.Dataset()
@@ -579,8 +581,8 @@ class TestERA5Extractor:
         )
 
         with patch.object(extractor, "check_google_arco_availability", return_value=True) as mock_check, \
-             patch.object(extractor, "extract_google_arco_slice", return_value=mock_ds) as mock_g_extract, \
-             patch.object(extractor, "extract_cds_slice") as mock_cds:
+             patch.object(extractor, "_extract_google_arco_slice", return_value=mock_ds) as mock_g_extract, \
+             patch.object(extractor, "_extract_cds_legacy_slice") as mock_cds:
 
             res = extractor.extract("2023-01-01", "2023-01-02", save_zarr=False)
             mock_check.assert_called_once()
@@ -598,7 +600,7 @@ class TestERA5Extractor:
         )
 
         with patch.object(extractor, "check_google_arco_availability", return_value=False) as mock_check, \
-             patch.object(extractor, "extract_cds_slice", return_value=[tmp_path / "mock.nc"]) as mock_cds, \
+             patch.object(extractor, "_extract_cds_legacy_slice", return_value=[tmp_path / "mock.nc"]) as mock_cds, \
              patch("masharikiweather.extract.apis.era5.open_era5_netcdf", return_value=mock_ds) as mock_open:
 
             res = extractor.extract("2023-01-01", "2023-01-02", save_zarr=False)
@@ -616,8 +618,8 @@ class TestERA5Extractor:
         )
 
         with patch.object(extractor, "check_google_arco_availability", return_value=False), \
-             patch.object(extractor, "extract_cds_slice", side_effect=CopernicusCDSError("Quota exceeded")), \
-             patch.object(extractor, "extract_cds_arco_slice", return_value=mock_ds) as mock_arco:
+             patch.object(extractor, "_extract_cds_legacy_slice", side_effect=CopernicusCDSError("Quota exceeded")), \
+             patch.object(extractor, "_extract_cds_arco_slice", return_value=mock_ds) as mock_arco:
 
             res = extractor.extract("2023-01-01", "2023-01-02", save_zarr=False)
             mock_arco.assert_called_once()
@@ -628,8 +630,8 @@ class TestERA5Extractor:
         extractor = ERA5Extractor(output_dir=tmp_path)
 
         with patch.object(extractor, "check_google_arco_availability", return_value=False), \
-             patch.object(extractor, "extract_cds_slice", side_effect=CopernicusCDSError("Cost limit")), \
-             patch.object(extractor, "extract_cds_arco_slice", side_effect=RuntimeError("obstore network 504")):
+             patch.object(extractor, "_extract_cds_legacy_slice", side_effect=CopernicusCDSError("Cost limit")), \
+             patch.object(extractor, "_extract_cds_arco_slice", side_effect=RuntimeError("obstore network 504")):
 
             with pytest.raises(RuntimeError, match="All ERA5 extraction backends failed in priority cascade"):
                 extractor.extract("2023-01-01", "2023-01-02", save_zarr=False)
@@ -662,16 +664,18 @@ class TestERA5Extractor:
             extractor = ERA5Extractor(use_cds_arco=True)
             box = SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=36.0, lon_max=37.0)
 
-            res = extractor.extract_cds_arco_slice(
+            res = extractor.extract(
                 bbox=box,
                 start_date="2023-01-01",
                 end_date="2023-01-02",
                 variables=["2m_temperature", "total_precipitation"],
+                save_zarr=False,
+                use_cds_arco=True,
             )
 
             assert "2m_temperature" in res.data_vars, "2m_temperature was dropped during CADL extraction!"
             assert "total_precipitation" in res.data_vars, "total_precipitation was dropped during CADL extraction!"
-            assert len(res.data_vars) == 2
+            assert len([v for v in res.data_vars if v != "spatial_ref"]) == 2
 
 
 
@@ -2573,7 +2577,7 @@ def test_era5_yearly_zarr_incremental_date_delta(tmp_path: Path, monkeypatch: An
     ext = ERA5Extractor(output_dir=tmp_path, use_google_arco=True, use_legacy=False)
     calls: List[Tuple[str, str]] = []
 
-    def _fake_google_arco(bbox: Any, start_date: Any, end_date: Any, variables: Any = None, levels: Any = None) -> xr.Dataset:
+    def _fake_google_arco(bbox: Any, start_date: Any, end_date: Any, variables: Any = None, levels: Any = None, harmonize: bool = True) -> xr.Dataset:
         s_str = pd.Timestamp(start_date).strftime("%Y-%m-%d")
         e_str = pd.Timestamp(end_date).strftime("%Y-%m-%d")
         calls.append((s_str, e_str))
@@ -2584,7 +2588,7 @@ def test_era5_yearly_zarr_incremental_date_delta(tmp_path: Path, monkeypatch: An
         )
 
     monkeypatch.setattr(ext, "check_google_arco_availability", lambda **kw: True)
-    monkeypatch.setattr(ext, "extract_google_arco_slice", _fake_google_arco)
+    monkeypatch.setattr(ext, "_extract_google_arco_slice", _fake_google_arco)
 
     # 1. Initial pull: Jan 1 - Jan 5 -> writes 2023.zarr
     zp = ext.extract("2023-01-01", "2023-01-05", bbox=[0.0, 36.0, 1.0, 37.0], variables=["2m_temperature"], save_zarr=True, show_progress=False)

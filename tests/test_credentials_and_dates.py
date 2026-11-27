@@ -314,11 +314,30 @@ class TestArbitraryVariableRequests:
         with patch.object(extractor, "_execute_cds_request", side_effect=mock_execute), patch(
             "cdsapi.Client"
         ):
-            extractor.extract_cds_slice(
+            extractor._extract_cds_legacy_slice(
                 bbox=SpatialBoundingBox(lat_min=-1.0, lon_min=36.0, lat_max=1.0, lon_max=38.0),
                 start_date="2023-01-01",
                 end_date="2023-01-01",
                 variables=["custom_single_var_xyz", "geopotential", "another_unknown_provider_var"],
+                data_levels="both",
+            )
+
+        assert len(executed_requests) == 1
+        single_req = next(r[1] for r in executed_requests if r[0] == "reanalysis-era5-single-levels")
+        assert "custom_single_var_xyz" in single_req["variable"]
+        assert "another_unknown_provider_var" in single_req["variable"]
+        assert "geopotential" in single_req["variable"]
+
+        executed_requests.clear()
+        with patch.object(extractor, "_execute_cds_request", side_effect=mock_execute), patch(
+            "cdsapi.Client"
+        ):
+            extractor._extract_cds_legacy_slice(
+                bbox=SpatialBoundingBox(lat_min=-1.0, lon_min=36.0, lat_max=1.0, lon_max=38.0),
+                start_date="2023-01-01",
+                end_date="2023-01-01",
+                variables=["custom_single_var_xyz", "geopotential", "another_unknown_provider_var"],
+                levels=[850, 500],
                 data_levels="both",
             )
 

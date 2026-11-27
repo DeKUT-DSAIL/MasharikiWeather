@@ -145,7 +145,7 @@ def test_default_data_format_netcdf4_and_optional_guards(
 
     # 1. Default data_format == "netcdf4" across ERA5 and dataset dispatchers
     assert inspect.signature(ERA5Extractor.__init__).parameters["data_format"].default == "netcdf4"
-    assert inspect.signature(ERA5Extractor.extract_cds_slice).parameters["data_format"].default == "netcdf4"
+    assert inspect.signature(ERA5Extractor._extract_cds_legacy_slice).parameters["data_format"].default == "netcdf4"
     assert inspect.signature(ERA5Extractor.extract).parameters["data_format"].default is None
     assert inspect.signature(extract_gridded).parameters["data_format"].default == "netcdf4"
     assert inspect.signature(pull_gridded_data).parameters["data_format"].default == "netcdf4"
