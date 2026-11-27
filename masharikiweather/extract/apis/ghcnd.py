@@ -1,55 +1,68 @@
 """
 GHCN Pipeline for MasharikiWeather (GHCN-Daily & GHCN-Hourly).
 
-Unified API wrapper supporting:
-- NOAA GHCN-Daily (GHCN-D) via multi-tiered AWS S3 Open Data & NOAA NCEI Access
-- NOAA GHCN-Hourly (GHCNh) via NCEI global archives
-- Dynamic African station & country discovery (East, West, Southern, North, Central Africa)
-- High-performance caching, wide/long formatting, and lexicon unit standardization
-- Automated physical quality control (QC) & outlier sanitization
-- Flexible field querying with automatic variable derivations (e.g. t2m from TMAX/TMIN, RH from T/Td)
-- Station coverage diagnostics and one-line convenience query functions
-- Geostatistical cross-referencing and Haversine alignment (TAHMO, IMERG, ERA5)
+Unified NOAA Global Historical Climatology Network extraction engine supporting:
+- NOAA GHCN-Daily (GHCN-D) via AWS S3 Open Data Parquet (with PyArrow predicate
+  pushdown) and NOAA NCEI per-station CSV fallback.
+- NOAA GHCN-Hourly (GHCNh) via NCEI annual Parquet/PSV and full period-of-record
+  archives with companion ``*_Quality_Code`` filtering.
+- Spatial bounding-box intersection and regional station discovery.
+- Physical unit harmonization, quality-control sanitization prior to derived
+  variables, tz-naive UTC canonical wide/semi-wide outputs, and atomic writes.
 """
 
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import gc
-import hashlib
 import io
 import logging
-logger = logging.getLogger("MasharikiWeather.GHCN")
-import math
 import os
 import pathlib
-import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
-import urllib.error
-import urllib.request
+import shutil
+import warnings
 import xml.etree.ElementTree as ET
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy.spatial.distance import cdist
 
 try:
     import pyarrow as pa
     import pyarrow.parquet as pq
+
     HAS_PYARROW = True
 except ImportError:
-    pa = None
-    pq = None
+    pa = None  # type: ignore[assignment]
+    pq = None  # type: ignore[assignment]
     HAS_PYARROW = False
 
-try:
-    import obstore as obs
-    HAS_OBSTORE = True
-except ImportError:
-    obs = None
-    HAS_OBSTORE = False
+from .base import (
+    AFRICA_BBOX,
+    BaseStationExtractor,
+    SpatialBoundingBox,
+    clamp_max_workers,
+    parse_date_bounds,
+    parse_spatial_bbox,
+    parse_utc_naive,
+)
+from .registry import SourceRegistry, register_source
+from .resilience import (
+    ExtractionEstimate,
+    RateLimiter,
+    _extract_http_status_code,
+    atomic_write_file,
+    atomic_write_parquet,
+    compute_parameter_hash,
+    get_available_memory_mb,
+    http_get_bytes,
+    stream_merge_parquet,
+)
+from .storage import MetadataCatalogWriter
+from .units import canonicalize_variable_name, get_aggregation_method
+
+logger = logging.getLogger("MasharikiWeather.GHCN")
 
 
 # =====================================================================
@@ -63,43 +76,41 @@ DEFAULT_KENYA_BOUNDS: Dict[str, float] = {
     "max_lon": 42.0,
 }
 
-# Regional presets mapping regions to NOAA 2-letter country prefixes
 AFRICAN_REGIONS: Dict[str, List[str]] = {
     "kenya": ["KE"],
     "ke": ["KE"],
     "east_africa": ["KE", "TZ", "UG", "RW", "BY", "ET", "ER", "SO", "DJ", "SS"],
     "west_africa": [
         "NI", "GH", "SG", "IV", "ML", "UV", "NG", "GV", "PU",
-        "BN", "TO", "LI", "SL", "GA", "CD"
+        "BN", "TO", "LI", "SL", "GA", "CD",
     ],
     "southern_africa": [
-        "SF", "ZI", "ZA", "MZ", "BC", "WA", "LT", "WZ", "MI", "AO"
+        "SF", "ZI", "ZA", "MZ", "BC", "WA", "LT", "WZ", "MI", "AO",
     ],
     "north_africa": ["EG", "AG", "MO", "TS", "LY", "SU", "WI"],
     "central_africa": ["CG", "CF", "CM", "GB", "CT", "CD", "EK"],
 }
 
-# Extended continent and global presets (Africa is priority, but global queries supported)
 CONTINENT_REGIONS: Dict[str, List[str]] = {
     "africa": list({c for cs in AFRICAN_REGIONS.values() for c in cs}),
     "all_africa": list({c for cs in AFRICAN_REGIONS.values() for c in cs}),
     "europe": [
         "NL", "GM", "FR", "UK", "IT", "SP", "BE", "SW", "SZ", "AU", "PL",
         "NO", "FI", "DA", "EI", "PO", "GR", "HU", "CZ", "LO", "RO", "BU",
-        "HR", "SI", "BK", "EN", "LG", "LH", "MD", "AL", "IC", "LU", "MT"
+        "HR", "SI", "BK", "EN", "LG", "LH", "MD", "AL", "IC", "LU", "MT",
     ],
     "north_america": [
         "US", "CA", "MX", "GL", "CU", "JM", "HA", "DR", "BF", "BH",
-        "CS", "GT", "HO", "ES", "NU", "PM"
+        "CS", "GT", "HO", "ES", "NU", "PM",
     ],
     "south_america": [
         "BR", "AR", "CI", "CO", "PE", "VE", "BL", "EC", "PA", "UY",
-        "GY", "SR", "GF"
+        "GY", "SR", "GF",
     ],
     "asia": [
         "CH", "IN", "JA", "KS", "KN", "ID", "TH", "VM", "RP", "MY",
         "PK", "BG", "SA", "AE", "TU", "IS", "IR", "IZ", "KU", "QA",
-        "OM", "YE", "SY", "LE", "JO"
+        "OM", "YE", "SY", "LE", "JO",
     ],
     "oceania": ["AS", "NZ", "FJ", "PP", "NC", "VA", "WS", "TO"],
 }
@@ -110,88 +121,96 @@ GLOBAL_REGIONS: Dict[str, List[str]] = {
 }
 
 
-# Standard GHCN-Daily Lexicon mapping canonical aliases to (NOAA element, unit conversion)
+# Standard GHCN-Daily Lexicon mapping aliases to (NOAA element, unit conversion)
 GHCNDailyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
-    # 1. Temperature metrics
+    # 1. Temperature metrics (tenths of degC -> degC)
+    "2m_temperature_max": ("TMAX", lambda x: x / 10.0),
+    "2m_temperature_maximum": ("TMAX", lambda x: x / 10.0),
     "t2m_max": ("TMAX", lambda x: x / 10.0),
     "tmax": ("TMAX", lambda x: x / 10.0),
     "max_temp": ("TMAX", lambda x: x / 10.0),
     "maximum_temperature": ("TMAX", lambda x: x / 10.0),
+    "2m_temperature_min": ("TMIN", lambda x: x / 10.0),
+    "2m_temperature_minimum": ("TMIN", lambda x: x / 10.0),
     "t2m_min": ("TMIN", lambda x: x / 10.0),
     "tmin": ("TMIN", lambda x: x / 10.0),
     "min_temp": ("TMIN", lambda x: x / 10.0),
     "minimum_temperature": ("TMIN", lambda x: x / 10.0),
+    "2m_temperature": ("TAVG", lambda x: x / 10.0),
     "t2m_avg": ("TAVG", lambda x: x / 10.0),
+    "t2m_mean": ("TAVG", lambda x: x / 10.0),
     "tavg": ("TAVG", lambda x: x / 10.0),
     "t2m": ("TAVG", lambda x: x / 10.0),
     "temperature": ("TAVG", lambda x: x / 10.0),
     "temp": ("TAVG", lambda x: x / 10.0),
-    # Observation-time temperature (synoptic reading hour)
     "tobs": ("TOBS", lambda x: x / 10.0),
     "obs_temp": ("TOBS", lambda x: x / 10.0),
     "observation_temp": ("TOBS", lambda x: x / 10.0),
-
-    # 2. Daily Rainfall & Multi-day Precipitation
+    # 2. Daily rainfall & multi-day precipitation (tenths of mm -> mm)
+    "total_precipitation": ("PRCP", lambda x: x / 10.0),
     "tp": ("PRCP", lambda x: x / 10.0),
     "prcp": ("PRCP", lambda x: x / 10.0),
     "precipitation": ("PRCP", lambda x: x / 10.0),
+    "precip": ("PRCP", lambda x: x / 10.0),
+    "pr": ("PRCP", lambda x: x / 10.0),
     "rain": ("PRCP", lambda x: x / 10.0),
     "rainfall": ("PRCP", lambda x: x / 10.0),
-    # Multi-day cumulative rainfall total (critical for rural African manual stations)
+    "multiday_precipitation": ("MDPR", lambda x: x / 10.0),
     "mdpr": ("MDPR", lambda x: x / 10.0),
     "multi_day_prcp": ("MDPR", lambda x: x / 10.0),
     "multi_day_rain": ("MDPR", lambda x: x / 10.0),
     "multiday_rain": ("MDPR", lambda x: x / 10.0),
-    # Number of days included in multi-day precipitation total
+    "multiday_precipitation_days": ("DAPR", lambda x: x),
     "dapr": ("DAPR", lambda x: x),
     "multi_day_days": ("DAPR", lambda x: x),
     "multiday_days": ("DAPR", lambda x: x),
-
-    # 3. Evaporation & Agricultural Water Balance
+    # 3. Evaporation (tenths of mm -> mm)
+    "evaporation": ("EVAP", lambda x: x / 10.0),
     "evap": ("EVAP", lambda x: x / 10.0),
     "pan_evap": ("EVAP", lambda x: x / 10.0),
     "pan_evaporation": ("EVAP", lambda x: x / 10.0),
-
-    # 4. Wind Speed & Severe Convective Wind Gusts
+    # 4. Wind speed & wind gusts (tenths of m/s -> m/s)
     "ws10m": ("AWND", lambda x: x / 10.0),
     "awnd": ("AWND", lambda x: x / 10.0),
     "wind_speed": ("AWND", lambda x: x / 10.0),
     "wind": ("AWND", lambda x: x / 10.0),
+    "ws": ("AWND", lambda x: x / 10.0),
+    "wind_speed_of_gust": ("WSFG", lambda x: x / 10.0),
     "wsfg": ("WSFG", lambda x: x / 10.0),
     "wind_gust": ("WSFG", lambda x: x / 10.0),
     "gust": ("WSFG", lambda x: x / 10.0),
     "peak_gust": ("WSFG", lambda x: x / 10.0),
-
-    # 5. Tropical Convection & Thunderstorm Activity (Congo/Lake Victoria Basin)
-    "wt03": ("WT03", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "thunder": ("WT03", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "thunderstorm": ("WT03", lambda x: 1.0 if pd.notna(x) else 0.0),
-
-    # 6. Atmospheric Dust, Smoke & Harmattan Haze (Sahel / West & Southern Africa)
-    "wt08": ("WT08", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "dust_haze": ("WT08", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "harmattan_haze": ("WT08", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "haze": ("WT08", lambda x: 1.0 if pd.notna(x) else 0.0),
-    "smoke": ("WT08", lambda x: 1.0 if pd.notna(x) else 0.0),
-
-    # 7. Derived Biometeorology: Diurnal Temperature Range (Tmax - Tmin)
+    # 5. Diagnostic weather type indicators
+    "thunderstorm_indicator": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "wt03": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "thunder": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "thunderstorm": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "dust_haze_indicator": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "wt08": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "dust_haze": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "harmattan_haze": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "haze": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    "smoke": ("WT08", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
+    # 6. Derived diurnal temperature range
     "dtr": ("DTR", lambda x: x),
     "diurnal_range": ("DTR", lambda x: x),
     "diurnal_temperature_range": ("DTR", lambda x: x),
-
-    # 8. High-Altitude Cold / Mountain Terrain (Atlas, Drakensberg, Mt Kenya, Kilimanjaro)
+    # 7. Snow (SNOW in mm; SNWD converted mm -> m to match canonical unit)
     "snow": ("SNOW", lambda x: x),
     "snowfall": ("SNOW", lambda x: x),
-    "snwd": ("SNWD", lambda x: x),
-    "snow_depth": ("SNWD", lambda x: x),
+    "sf": ("SNOW", lambda x: x),
+    "snwd": ("SNWD", lambda x: x / 1000.0),
+    "snow_depth": ("SNWD", lambda x: x / 1000.0),
 }
 
-# Standard GHCN-Hourly Lexicon mapping aliases to (field name, unit conversion)
+# Standard GHCN-Hourly Lexicon mapping aliases to (column name, unit conversion)
 GHCNHourlyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
+    "2m_temperature": ("temperature", lambda x: x),
     "t2m": ("temperature", lambda x: x),
     "temperature": ("temperature", lambda x: x),
     "temp": ("temperature", lambda x: x),
     "t": ("temperature", lambda x: x),
+    "2m_dewpoint_temperature": ("dew_point_temperature", lambda x: x),
     "d2m": ("dew_point_temperature", lambda x: x),
     "dew_point_temperature": ("dew_point_temperature", lambda x: x),
     "dew_point": ("dew_point_temperature", lambda x: x),
@@ -202,44 +221,63 @@ GHCNHourlyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
     "wind": ("wind_speed", lambda x: x),
     "ws": ("wind_speed", lambda x: x),
     "wind_direction": ("wind_direction", lambda x: x),
+    "wind_from_direction": ("wind_direction", lambda x: x),
     "direction": ("wind_direction", lambda x: x),
     "wd": ("wind_direction", lambda x: x),
+    "wind_speed_of_gust": ("wind_gust", lambda x: x),
     "wind_gust": ("wind_gust", lambda x: x),
     "gust": ("wind_gust", lambda x: x),
+    "total_precipitation": ("precipitation", lambda x: x),
     "tp": ("precipitation", lambda x: x),
     "precipitation": ("precipitation", lambda x: x),
     "prcp": ("precipitation", lambda x: x),
     "precip": ("precipitation", lambda x: x),
+    "pr": ("precipitation", lambda x: x),
     "rain": ("precipitation", lambda x: x),
-    "rh": ("relative_humidity", lambda x: x),  # Relative humidity (derived)
+    "rh": ("relative_humidity", lambda x: x),
     "relative_humidity": ("relative_humidity", lambda x: x),
+    "10m_u_component_of_wind": ("u10m", lambda x: x),
     "u10m": ("u10m", lambda x: x),
+    "u10": ("u10m", lambda x: x),
+    "10m_v_component_of_wind": ("v10m", lambda x: x),
     "v10m": ("v10m", lambda x: x),
+    "v10": ("v10m", lambda x: x),
+    "surface_pressure": ("station_level_pressure", lambda x: x * 100.0),
+    "stp": ("station_level_pressure", lambda x: x * 100.0),
+    "sp": ("station_level_pressure", lambda x: x * 100.0),
+    "mean_sea_level_pressure": ("sea_level_pressure", lambda x: x * 100.0),
+    "slp": ("sea_level_pressure", lambda x: x * 100.0),
+    "mslp": ("sea_level_pressure", lambda x: x * 100.0),
 }
 
 
 def resolve_daily_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], str]:
     """
-    Resolve any user field name (case-insensitive) to its NOAA element, unit conversion, and canonical name.
-    Returns (noaa_element, unit_converter, canonical_var_name).
+    Resolve a user field name (case-insensitive) to ``(noaa_element, unit_converter, canonical_var_name)``.
+
+    Shape contract: scalar string -> 3-tuple of ``(element_code, vectorized_fn, canonical_key)``.
     """
     clean = str(var_name).strip().lower().replace("-", "_").replace(" ", "_")
     if clean in GHCNDailyLexicon:
         elem, conv = GHCNDailyLexicon[clean]
         return elem, conv, clean
-    # Check uppercase NOAA code (e.g. 'TMAX', 'PRCP', 'MDPR', 'EVAP')
+
     upper = str(var_name).strip().upper()
-    tenth_div = ["TMAX", "TMIN", "TAVG", "AWND", "PRCP", "MDPR", "EVAP", "TOBS", "WSFG"]
+    tenth_div = {"TMAX", "TMIN", "TAVG", "AWND", "PRCP", "MDPR", "EVAP", "TOBS", "WSFG"}
     if upper in tenth_div:
         return upper, (lambda x: x / 10.0), upper.lower()
-    if upper in ["DAPR", "SNOW", "SNWD", "WT03", "WT08"]:
+    if upper == "SNWD":
+        return upper, (lambda x: x / 1000.0), upper.lower()
+    if upper in {"DAPR", "SNOW", "WT03", "WT08", "DTR"}:
         return upper, (lambda x: x), upper.lower()
     return upper, (lambda x: x), clean
 
 
 def resolve_hourly_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], str]:
     """
-    Resolve any user field name (case-insensitive) to its GHCNh column and canonical name.
+    Resolve a user field name (case-insensitive) to ``(ghcnh_column, unit_converter, canonical_var_name)``.
+
+    Shape contract: scalar string -> 3-tuple of ``(source_column, vectorized_fn, canonical_key)``.
     """
     clean = str(var_name).strip().lower().replace("-", "_").replace(" ", "_")
     if clean in GHCNHourlyLexicon:
@@ -250,12 +288,13 @@ def resolve_hourly_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], s
 
 def calculate_relative_humidity(temperature: pd.Series, dew_point: pd.Series) -> pd.Series:
     """
-    Compute relative humidity (%) from air temperature and dew point in °C
-    using the standard Magnus formula (WMO CIMO Guide).
+    Compute relative humidity (%) from air temperature and dew point in degC
+    using the WMO CIMO Magnus formulation.
+
+    Shape contract: ``(T,) x (T,) -> (T,)`` in ``[0.0, 100.0]``.
     """
     t = pd.to_numeric(temperature, errors="coerce")
     td = pd.to_numeric(dew_point, errors="coerce")
-    # Valid physical computation
     a = 17.625
     b = 243.04
     alpha = (a * t) / (b + t)
@@ -268,105 +307,152 @@ def calculate_relative_humidity(temperature: pd.Series, dew_point: pd.Series) ->
 # 2. Quality Control & Physical Plausibility Sanitization
 # =====================================================================
 
+_HOURLY_BAD_QUALITY_CODES: Set[str] = {
+    "2",
+    "2.0",
+    "3",
+    "3.0",
+    "6",
+    "6.0",
+    "7",
+    "7.0",
+    "X",
+    "E",
+    "R",
+    "F",
+    "W",
+    "BAD",
+    "FAIL",
+    "FAILED",
+    "SUSPECT",
+    "ERRONEOUS",
+}
+
+
 def clean_daily_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFrame:
     """
-    Apply meteorological plausibility checks to daily data:
-    - Filters invalid missing sentinels (-9999, 9999)
-    - Valid temperature range: -25°C to 55°C (TMAX, TMIN, TAVG, TOBS)
-    - Valid daily precipitation: 0.0 to 500.0 mm/day (PRCP)
-    - Valid multi-day precipitation: 0.0 to 1500.0 mm (MDPR)
-    - Valid multi-day duration: 1 to 365 days (DAPR)
-    - Valid wind speed & gusts: 0.0 to 80.0 m/s (AWND, WSFG)
-    - Valid pan evaporation: 0.0 to 50.0 mm/day (EVAP)
-    - Valid diurnal temperature range: 0.0 to 40.0 °C (DTR)
+    Apply meteorological plausibility checks to daily observation rows.
+
+    Enforces:
+    - Sentinel removal: ``[-9999, 9999, -999.9, 999.9]`` (preserves valid ``99.9 mm``)
+    - Temperature range (TMAX, TMIN, TAVG, TOBS): ``[-25.0, 55.0] degC``
+    - Daily precipitation (PRCP): ``[0.0, 500.0] mm``
+    - Multi-day precipitation (MDPR, multiday_rain): ``[0.0, 1500.0] mm``
+    - Multi-day duration (DAPR, multiday_days): ``[1.0, 365.0] days``
+    - Wind speed and gusts (AWND, WSFG): ``[0.0, 80.0] m/s``
+    - Pan evaporation (EVAP): ``[0.0, 50.0] mm``
+    - Diurnal temperature range (DTR): ``[0.0, 40.0] degC``
+
+    Shape contract: ``(N_rows, C_cols) -> (N_valid, C_cols)``.
     """
     if not apply_qc or df.empty or "observation" not in df.columns:
         return df
 
     clean = df.copy()
     obs = pd.to_numeric(clean["observation"], errors="coerce")
-    var = clean["variable"].astype(str).str.lower() if "variable" in clean.columns else pd.Series("", index=clean.index)
+    var = (
+        clean["variable"].astype(str).str.lower()
+        if "variable" in clean.columns
+        else pd.Series("", index=clean.index)
+    )
 
-    # Discard sentinel missing values (avoid flagging valid 99.9 mm daily rainfall)
     invalid_sentinel = obs.isin([-9999, 9999, -999.9, 999.9])
     clean.loc[invalid_sentinel, "observation"] = np.nan
 
-    # Temperature bounds (TMAX, TMIN, TAVG, TOBS)
-    is_temp = var.str.contains("t2m|tmax|tmin|tavg|temp|tobs", regex=True)
-    clean.loc[is_temp & ((obs < -25.0) | (obs > 55.0)), "observation"] = np.nan
-
-    # Precipitation bounds (PRCP, MDPR)
-    is_mdpr = var.str.contains("mdpr|multi_day_prcp|multi_day_rain", regex=True)
-    clean.loc[is_mdpr & ((obs < 0.0) | (obs > 1500.0)), "observation"] = np.nan
-
-    is_prcp = var.str.contains("tp|prcp|rain|precip", regex=True) & ~is_mdpr
-    clean.loc[is_prcp & ((obs < 0.0) | (obs > 500.0)), "observation"] = np.nan
-
-    # Multi-day days duration bounds (DAPR)
-    is_dapr = var.str.contains("dapr|multi_day_days", regex=True)
-    clean.loc[is_dapr & ((obs < 1.0) | (obs > 365.0)), "observation"] = np.nan
-
-    # Wind speed & wind gust bounds (AWND, WSFG)
-    is_wind = var.str.contains("ws|wind|awnd|gust", regex=True)
-    clean.loc[is_wind & ((obs < 0.0) | (obs > 80.0)), "observation"] = np.nan
-
-    # Evaporation bounds (EVAP)
-    is_evap = var.str.contains("evap", regex=True)
-    clean.loc[is_evap & ((obs < 0.0) | (obs > 50.0)), "observation"] = np.nan
-
-    # Diurnal temperature range bounds (DTR)
     is_dtr = var.str.contains("dtr|diurnal", regex=True)
+    is_mdpr = var.str.contains(
+        "mdpr|multi_day_prcp|multi_day_rain|multiday_rain|multiday_precipitation(?!_days)",
+        regex=True,
+    )
+    is_dapr = var.str.contains(
+        "dapr|multi_day_days|multiday_days|multiday_precipitation_days",
+        regex=True,
+    )
+    is_temp = var.str.contains("t2m|tmax|tmin|tavg|temp|tobs", regex=True) & ~is_dtr
+    is_prcp = var.str.contains("tp|prcp|rain|precip", regex=True) & ~is_mdpr & ~is_dapr
+    is_wind = var.str.contains("ws|wind|awnd|gust", regex=True)
+    is_evap = var.str.contains("evap", regex=True)
+
+    clean.loc[is_temp & ((obs < -25.0) | (obs > 55.0)), "observation"] = np.nan
+    clean.loc[is_mdpr & ((obs < 0.0) | (obs > 1500.0)), "observation"] = np.nan
+    clean.loc[is_prcp & ((obs < 0.0) | (obs > 500.0)), "observation"] = np.nan
+    clean.loc[is_dapr & ((obs < 1.0) | (obs > 365.0)), "observation"] = np.nan
+    clean.loc[is_wind & ((obs < 0.0) | (obs > 80.0)), "observation"] = np.nan
+    clean.loc[is_evap & ((obs < 0.0) | (obs > 50.0)), "observation"] = np.nan
     clean.loc[is_dtr & ((obs < 0.0) | (obs > 40.0)), "observation"] = np.nan
 
     return clean.dropna(subset=["observation"])
 
 
-def clean_hourly_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFrame:
+def _apply_hourly_quality_codes(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFrame:
     """
-    Apply meteorological plausibility checks to hourly telemetry:
-    - Eliminates telecommunication artifacts (e.g. -18.3°C in Nairobi or 63 m/s wind spikes)
-    - Temperature range: -15°C to 55°C
-    - Dew point range: -25°C to 35°C
-    - Consistency: Dew point cannot exceed air temperature by > 0.5°C
-    - Wind speed: 0.0 to 45.0 m/s (162 km/h)
-    - Wind direction: 0° to 360°, removes sentinel 999
-    - Precipitation: 0.0 to 250.0 mm/hr
+    Mask GHCN-Hourly observation values whose companion ``*_Quality_Code`` column
+    indicates suspect or erroneous telemetry (codes 2, 3, 6, 7, X, E, R, F, W).
+
+    Shape contract: ``(N_rows, C_cols) -> (N_rows, C_cols)``.
     """
     if not apply_qc or df.empty:
         return df
 
     clean = df.copy()
+    col_lookup = {str(c).lower(): c for c in clean.columns}
 
-    # Temperature plausibility
+    for col in list(clean.columns):
+        col_str = str(col)
+        if col_str.lower().endswith("_quality_code"):
+            continue
+        q_col = col_lookup.get(f"{col_str.lower()}_quality_code")
+        if q_col is None:
+            continue
+        q_norm = clean[q_col].astype(str).str.strip().str.upper()
+        bad_mask = q_norm.isin(_HOURLY_BAD_QUALITY_CODES)
+        if bad_mask.any():
+            clean.loc[bad_mask, col] = np.nan
+    return clean
+
+
+def clean_hourly_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFrame:
+    """
+    Apply meteorological plausibility checks to GHCN-Hourly observations.
+
+    Enforces:
+    - Companion ``*_Quality_Code`` filtering (when ``apply_qc=True``)
+    - Temperature range: ``[-15.0, 55.0] degC``
+    - Dew point range: ``[-25.0, 35.0] degC`` with ``Td <= T + 0.5`` consistency
+    - Wind speed range: ``[0.0, 45.0] m/s``
+    - Wind direction range: ``[0.0, 360.0] deg`` (removes sentinel 999)
+    - Precipitation range: ``[0.0, 250.0] mm/hr``
+
+    Shape contract: ``(N_rows, C_cols) -> (N_rows, C_cols)``.
+    """
+    if not apply_qc or df.empty:
+        return df
+
+    clean = _apply_hourly_quality_codes(df, apply_qc=True)
+
     if "temperature" in clean.columns:
         t = pd.to_numeric(clean["temperature"], errors="coerce")
         clean.loc[(t < -15.0) | (t > 55.0) | t.isin([-9999, 9999, -99.9, 99.9]), "temperature"] = np.nan
 
-    # Dew point plausibility
     if "dew_point_temperature" in clean.columns:
         td = pd.to_numeric(clean["dew_point_temperature"], errors="coerce")
         clean.loc[(td < -25.0) | (td > 35.0) | td.isin([-9999, 9999, -99.9, 99.9]), "dew_point_temperature"] = np.nan
 
-        # Physical consistency: dew point cannot exceed dry-bulb temperature significantly
         if "temperature" in clean.columns:
             t = pd.to_numeric(clean["temperature"], errors="coerce")
             inconsistent = (td > (t + 0.5)) & t.notna() & td.notna()
-            # If temp is suspiciously negative while dew point is tropical, flag temperature as corrupted (METAR sign flip)
             corrupted_temp = (t < 0.0) & (td > 5.0)
             clean.loc[corrupted_temp, "temperature"] = np.nan
             clean.loc[inconsistent & (~corrupted_temp), "dew_point_temperature"] = np.nan
 
-    # Wind speed plausibility
     if "wind_speed" in clean.columns:
         ws = pd.to_numeric(clean["wind_speed"], errors="coerce")
         clean.loc[(ws < 0.0) | (ws > 45.0) | ws.isin([-9999, 9999, 99.9]), "wind_speed"] = np.nan
 
-    # Wind direction plausibility
     if "wind_direction" in clean.columns:
         wd = pd.to_numeric(clean["wind_direction"], errors="coerce")
         clean.loc[(wd < 0.0) | (wd > 360.0) | (wd == 999), "wind_direction"] = np.nan
 
-    # Precipitation plausibility
     if "precipitation" in clean.columns:
         p = pd.to_numeric(clean["precipitation"], errors="coerce")
         clean.loc[(p < 0.0) | (p > 250.0) | p.isin([-9999, 9999]), "precipitation"] = np.nan
@@ -375,40 +461,57 @@ def clean_hourly_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFr
 
 
 # =====================================================================
-# 3. Caching & S3 Listing Helpers
+# 3. Caching, S3 Listing, Vectorization & Deduplication Helpers
 # =====================================================================
 
-_MUTABLE_CACHE_MAX_AGE_S: float = 24 * 60 * 60  # 24 hours
+_MUTABLE_CACHE_MAX_AGE_S: float = 24 * 60 * 60
 
 
 def _is_cache_fresh(path: str, max_age_s: Optional[float] = None) -> bool:
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
         return False
     if max_age_s is None:
         return True
     return (datetime.now().timestamp() - os.path.getmtime(path)) < max_age_s
 
 
-def _list_s3_prefix_keys(bucket: str, prefix: str) -> List[str]:
-    """List S3 keys using AWS public XML REST API without requiring boto3."""
+def _is_http_404(exc: BaseException) -> bool:
+    """Return True if exception represents an HTTP 404 Not Found response."""
+    return _extract_http_status_code(exc) == 404
+
+
+def _list_s3_prefix_keys(
+    bucket: str,
+    prefix: str,
+    *,
+    rate_limiter: Optional[RateLimiter] = None,
+) -> List[str]:
+    """
+    List S3 Parquet keys using AWS public XML REST API via ``http_get_bytes``.
+
+    Returns an empty list on confirmed HTTP 404 or empty XML listing; propagates
+    transient HTTP 429/5xx, timeout, and connection failures.
+    """
     url = f"https://{bucket}.s3.amazonaws.com/?list-type=2&prefix={prefix}"
-    keys = []
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            root = ET.fromstring(resp.read())
-            ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-            for item in root.findall("s3:Contents", ns):
-                key = item.find("s3:Key", ns)
-                if key is not None and key.text and key.text.endswith(".parquet"):
-                    keys.append(key.text)
-    except Exception:
-        pass
+        payload = http_get_bytes(url, timeout=20.0, max_retries=3, rate_limiter=rate_limiter)
+    except Exception as exc:
+        if _is_http_404(exc):
+            return []
+        raise
+
+    keys: List[str] = []
+    root = ET.fromstring(payload)
+    ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
+    for item in root.findall("s3:Contents", ns):
+        key = item.find("s3:Key", ns)
+        if key is not None and key.text and key.text.endswith(".parquet"):
+            keys.append(key.text)
     return keys
 
 
 def _extract_q_flag(val: Any) -> str:
-    """Safely extract quality flag from NOAA attribute string (e.g. ',,S,' -> quality flag is index 1)."""
+    """Safely extract quality flag from NOAA attribute string (e.g. ',,S,' -> 'S')."""
     if val is None or pd.isna(val):
         return ""
     val_str = str(val).strip()
@@ -418,20 +521,185 @@ def _extract_q_flag(val: Any) -> str:
     return parts[1].strip() if len(parts) > 1 else ""
 
 
+def _parse_ghcn_bounds(
+    bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]],
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Normalize heterogeneous bounding-box inputs to ``(min_lat, max_lat, min_lon, max_lon)``.
+    """
+    if bounds is None:
+        return None
+    if isinstance(bounds, SpatialBoundingBox):
+        return (bounds.lat_min, bounds.lat_max, bounds.lon_min, bounds.lon_max)
+    if isinstance(bounds, dict):
+        if all(k in bounds for k in ("min_lat", "max_lat", "min_lon", "max_lon")):
+            return (
+                float(bounds["min_lat"]),
+                float(bounds["max_lat"]),
+                float(bounds["min_lon"]),
+                float(bounds["max_lon"]),
+            )
+        if all(k in bounds for k in ("lat_min", "lat_max", "lon_min", "lon_max")):
+            return (
+                float(bounds["lat_min"]),
+                float(bounds["lat_max"]),
+                float(bounds["lon_min"]),
+                float(bounds["lon_max"]),
+            )
+    parsed = parse_spatial_bbox(bounds)
+    if parsed is None:
+        return None
+    return (parsed.lat_min, parsed.lat_max, parsed.lon_min, parsed.lon_max)
+
+
+def _bounds_to_dict(
+    bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]],
+) -> Optional[Dict[str, float]]:
+    """Convert any supported bounds input to legacy ``{'min_lat', 'max_lat', 'min_lon', 'max_lon'}`` dict."""
+    parsed = _parse_ghcn_bounds(bounds)
+    if parsed is None:
+        return None
+    min_lat, max_lat, min_lon, max_lon = parsed
+    return {
+        "min_lat": min_lat,
+        "max_lat": max_lat,
+        "min_lon": min_lon,
+        "max_lon": max_lon,
+    }
+
+
+def _build_variable_activeness_pivots(
+    sub_var: pd.DataFrame,
+    station_ids: Sequence[str],
+    *,
+    include_gust: bool = False,
+) -> pd.DataFrame:
+    """
+    Vectorized replacement for row-by-row ``iterrows()`` variable inventory pivots.
+
+    Shape contract:
+        Input ``sub_var``: ``(N_station_vars, >=6)`` with ``['ID', 'variable', 'status', 'coverage_window', 'is_active', 'LAST_YEAR']``.
+        Output: ``(N_stations, C_summary)`` indexed/keyed by ``ID``.
+    """
+    st_list = list(dict.fromkeys(str(s) for s in station_ids))
+    if not st_list:
+        return pd.DataFrame(columns=["ID"])
+
+    result = pd.DataFrame({"ID": st_list})
+
+    spec_map: List[Tuple[str, str, bool]] = [
+        ("rain", "rain", True),
+        ("tmax", "tmax", True),
+        ("tmin", "tmin", True),
+        ("tavg", "tavg", False),
+        ("wind", "wind", True),
+        ("multi_day_prcp", "mdpr", True),
+        ("pan_evaporation", "evap", True),
+        ("obs_temp", "obs_temp", False),
+    ]
+    if include_gust:
+        spec_map.append(("wind_gust", "gust", False))
+
+    if sub_var is None or sub_var.empty:
+        for _, prefix, has_win in spec_map:
+            result[f"{prefix}_status"] = "Not Recorded"
+            if has_win:
+                result[f"{prefix}_window"] = "None"
+        result["active_variables"] = "None"
+        result["ended_variables"] = "None"
+        return result
+
+    work = sub_var.drop_duplicates(subset=["ID", "variable"], keep="first")
+    status_piv = work.pivot(index="ID", columns="variable", values="status")
+    win_piv = work.pivot(index="ID", columns="variable", values="coverage_window")
+
+    for var_key, prefix, has_win in spec_map:
+        if var_key in status_piv.columns:
+            mapped_status = result["ID"].map(status_piv[var_key]).fillna("Not Recorded")
+        else:
+            mapped_status = pd.Series("Not Recorded", index=result.index)
+        result[f"{prefix}_status"] = mapped_status
+
+        if has_win:
+            if var_key in win_piv.columns:
+                mapped_win = result["ID"].map(win_piv[var_key]).fillna("None")
+            else:
+                mapped_win = pd.Series("None", index=result.index)
+            result[f"{prefix}_window"] = mapped_win
+
+    act_df = work[work["is_active"].astype(bool)]
+    if not act_df.empty:
+        act_map = act_df.groupby("ID", sort=False)["variable"].agg(", ".join)
+        result["active_variables"] = result["ID"].map(act_map).fillna("None")
+    else:
+        result["active_variables"] = "None"
+
+    end_df = work[~work["is_active"].astype(bool)].copy()
+    if not end_df.empty:
+        end_df["_ended_label"] = end_df["variable"].astype(str) + " (" + end_df["LAST_YEAR"].astype(str) + ")"
+        end_map = end_df.groupby("ID", sort=False)["_ended_label"].agg(", ".join)
+        result["ended_variables"] = result["ID"].map(end_map).fillna("None")
+    else:
+        result["ended_variables"] = "None"
+
+    return result
+
+
+def _deduplicate_long_observations(
+    df: pd.DataFrame,
+    *,
+    time_col: str = "time",
+    station_col: str = "station",
+    variable_col: str = "variable",
+    value_col: str = "observation",
+) -> pd.DataFrame:
+    """
+    Deduplicate ``(time, station, variable)`` tuples using physically conservative
+    aggregation (``sum`` for accumulated precipitation, ``max`` for gusts, ``mean`` for states).
+
+    Shape contract: ``(N_raw, C_cols) -> (N_unique, C_cols)``.
+    """
+    if df.empty:
+        return df
+    key_cols = [c for c in (time_col, station_col, variable_col) if c in df.columns]
+    if len(key_cols) < 3 or not df.duplicated(subset=key_cols).any():
+        return df
+
+    work = df.copy()
+    meta_cols = [c for c in work.columns if c not in {time_col, station_col, variable_col, value_col}]
+    grouped_parts: List[pd.DataFrame] = []
+
+    for var_val, grp in work.groupby(variable_col, sort=False):
+        method = get_aggregation_method(str(var_val), default="mean")
+        agg_spec: Dict[str, Any] = {
+            value_col: "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
+        }
+        for mc in meta_cols:
+            agg_spec[mc] = "first"
+        agg_df = grp.groupby([time_col, station_col, variable_col], as_index=False, sort=False).agg(agg_spec)
+        grouped_parts.append(agg_df)
+
+    out = pd.concat(grouped_parts, ignore_index=True)
+    return out[df.columns]
+
+
 # =====================================================================
 # 4. Base Pipeline Architecture
 # =====================================================================
 
+
 class _GHCNBase:
+    """Shared station discovery, bounds intersection, and async runner base for GHCNDaily/GHCNHourly."""
+
     DEFAULT_KENYA_BOUNDS: Dict[str, float] = DEFAULT_KENYA_BOUNDS
 
     def __init__(
         self,
-        stations: Optional[List[str]] = None,
+        stations: Optional[Sequence[str]] = None,
         region: Optional[str] = None,
         countries: Optional[Union[str, List[str]]] = None,
         country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
         cache_dir: str = "./ghcn_cache",
         verbose: bool = True,
         async_workers: int = 16,
@@ -439,19 +707,57 @@ class _GHCNBase:
         apply_qc: bool = True,
         min_year: Optional[int] = None,
         active_only: bool = False,
-    ):
+    ) -> None:
         self.cache_dir = cache_dir
         self.verbose = verbose
         self.async_workers = async_workers
         self.fetch_mode = fetch_mode
         self.apply_qc = apply_qc
+        self.min_year = min_year
+        self.active_only = active_only
         os.makedirs(self.cache_dir, exist_ok=True)
 
-        selected_stations: Set[str] = set(stations or [])
+        self.stations = self._resolve_station_selection(
+            stations=stations,
+            region=region,
+            countries=countries,
+            country_codes=country_codes,
+            bounds=bounds,
+            cache_dir=cache_dir,
+            min_year=min_year,
+            active_only=active_only,
+        )
 
-        # Global station discovery (Africa-first default, with global country/continent support)
+    @classmethod
+    def _resolve_station_selection(
+        cls,
+        *,
+        stations: Optional[Sequence[str]] = None,
+        region: Optional[str] = None,
+        countries: Optional[Union[str, List[str]]] = None,
+        country_codes: Optional[Union[str, List[str]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
+        cache_dir: str = "./ghcn_cache",
+        min_year: Optional[int] = None,
+        active_only: bool = False,
+    ) -> List[str]:
+        """
+        Resolve station list with strict intersection semantics:
+        - When both explicit ``stations`` and spatial/regional filters (``bounds``,
+          ``region``, ``countries``, ``country_codes``) are provided, returns their
+          exact intersection.
+        - When explicit ``stations`` are provided without spatial/regional filters,
+          preserves those exact stations without expanding or dropping.
+        """
+        explicit_set: Optional[Set[str]] = (
+            {str(s).strip() for s in stations if str(s).strip()}
+            if stations is not None
+            else None
+        )
+
+        discovered_set: Optional[Set[str]] = None
         if region or countries or country_codes:
-            disc_func = getattr(self, "get_stations", self.get_african_stations)
+            disc_func = getattr(cls, "get_stations", cls.get_african_stations)
             disc_df = disc_func(
                 region=region,
                 countries=countries,
@@ -461,15 +767,95 @@ class _GHCNBase:
                 min_year=min_year,
                 active_only=active_only,
             )
-            id_col = "ID" if "ID" in disc_df.columns else "Station_ID"
-            selected_stations.update(disc_df[id_col].dropna().tolist())
+            id_col = "ID" if "ID" in disc_df.columns else ("GHCN_ID" if "GHCN_ID" in disc_df.columns else "Station_ID")
+            discovered_set = set(disc_df[id_col].dropna().astype(str).tolist()) if id_col in disc_df.columns else set()
         elif bounds is not None:
-            bbox_stations = self.get_stations_bbox(bounds, cache_dir=cache_dir)
-            selected_stations.update(bbox_stations)
+            discovered_set = set(cls.get_stations_bbox(bounds, cache_dir=cache_dir))
 
-        self.stations = sorted(list(selected_stations))
+        if explicit_set is not None and discovered_set is not None:
+            selected = explicit_set & discovered_set
+        elif explicit_set is not None:
+            selected = explicit_set
+        elif discovered_set is not None:
+            selected = discovered_set
+        else:
+            selected = set()
 
-    def _run_async(self, coro):
+        return sorted(selected)
+
+    @classmethod
+    def get_station_metadata(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
+        """Load and return the raw GHCN station metadata catalog."""
+        raise NotImplementedError
+
+    @classmethod
+    def get_stations(
+        cls,
+        region: Optional[str] = None,
+        countries: Optional[Union[str, List[str]]] = None,
+        country_codes: Optional[Union[str, List[str]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
+        cache_dir: str = "./ghcn_cache",
+        include_inventory: bool = True,
+        min_year: Optional[int] = None,
+        active_only: bool = False,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        """Discover and filter GHCN stations by region, country, or spatial bounds."""
+        raise NotImplementedError
+
+    @classmethod
+    def get_stations_bbox(
+        cls,
+        bounds: Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str],
+        cache_dir: str = "./ghcn_cache",
+    ) -> List[str]:
+        """Return station IDs falling inside ``bounds``."""
+        parsed = _parse_ghcn_bounds(bounds)
+        if parsed is None:
+            return []
+        min_lat, max_lat, min_lon, max_lon = parsed
+        meta = cls.get_station_metadata(cache_dir)
+        sub = meta[
+            (meta["LAT"] >= min_lat)
+            & (meta["LAT"] <= max_lat)
+            & (meta["LON"] >= min_lon)
+            & (meta["LON"] <= max_lon)
+        ]
+        return sub["ID"].dropna().astype(str).tolist()
+
+    @classmethod
+    def get_african_stations(
+        cls,
+        region: Optional[str] = None,
+        countries: Optional[Union[str, List[str]]] = None,
+        country_codes: Optional[Union[str, List[str]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
+        cache_dir: str = "./ghcn_cache",
+        include_inventory: bool = True,
+        min_year: Optional[int] = None,
+        active_only: bool = False,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        """
+        Discover African GHCN stations across East, West, North, Southern, and Central Africa.
+        Defaults to all Africa if no regional filters are provided.
+        """
+        if region is None and countries is None and country_codes is None and bounds is None:
+            region = "africa"
+        return cls.get_stations(
+            region=region,
+            countries=countries,
+            country_codes=country_codes,
+            bounds=bounds,
+            cache_dir=cache_dir,
+            include_inventory=include_inventory,
+            min_year=min_year,
+            active_only=active_only,
+            **kwargs,
+        )
+
+    def _run_async(self, coro: Any) -> Any:
         """Execute async tasks safely across scripts and Jupyter/Colab notebooks."""
         try:
             loop = asyncio.get_running_loop()
@@ -477,22 +863,16 @@ class _GHCNBase:
             loop = None
 
         if loop and loop.is_running():
+            from concurrent.futures import ThreadPoolExecutor
+
             with ThreadPoolExecutor(max_workers=1) as pool:
                 return pool.submit(asyncio.run, coro).result()
         return asyncio.run(coro)
 
-    def get_location_mappings(self) -> Dict[str, str]:
-        """
-        Generate station ID to 'lat_lon' string mapping dictionary
-        matching regional modeling convention (e.g. 'KE000063612': '3.117_35.617').
-        """
-        df = self.get_stations_dataframe()
-        return dict(zip(df["station"], df["lat_lon_label"]))
-
     def get_stations_dataframe(self, include_inventory: bool = True) -> pd.DataFrame:
         """
-        Return DataFrame of configured stations with lat, lon, elevation, name, lat_lon_label,
-        and observation lifecycle coverage (start/end years, status, element availability).
+        Return DataFrame of configured stations with coordinates, elevation, name,
+        and optional observation lifecycle coverage.
         """
         meta = self.get_station_metadata(self.cache_dir)
         id_col = "ID" if "ID" in meta.columns else ("Station_ID" if "Station_ID" in meta.columns else "GHCN_ID")
@@ -515,64 +895,60 @@ class _GHCNBase:
             + np.round(meta_sub["longitude"], 3).astype(str)
         )
 
-        # Merge rich observation inventory to expose data start/end dates
         if include_inventory and hasattr(self, "get_station_inventory"):
             try:
-                inv_df = self.get_station_inventory(cache_dir=self.cache_dir)
+                inv_df = self.get_station_inventory(cache_dir=self.cache_dir)  # type: ignore[attr-defined]
                 meta_sub = meta_sub.merge(inv_df, left_on="station", right_on="ID", how="left")
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = f"Failed to load GHCN station inventory in get_stations_dataframe: {exc}"
+                logger.warning(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
         cols = [
-            "station", "name", "latitude", "longitude", "elevation", "lat_lon_label",
-            "data_start_year", "data_end_year", "data_coverage", "status",
-            "has_precipitation", "prcp_coverage", "has_temperature", "temp_coverage",
-            "elements_available"
+            "station",
+            "name",
+            "latitude",
+            "longitude",
+            "elevation",
+            "lat_lon_label",
+            "data_start_year",
+            "data_end_year",
+            "data_coverage",
+            "status",
+            "has_precipitation",
+            "prcp_coverage",
+            "has_temperature",
+            "temp_coverage",
+            "elements_available",
         ]
         available_cols = [c for c in cols if c in meta_sub.columns]
         return meta_sub[available_cols].reset_index(drop=True)
-
-    def align(
-        self,
-        target_meta: pd.DataFrame,
-        target_name: str = "tahmo",
-        metric: str = "haversine",
-    ) -> pd.DataFrame:
-        """
-        Align the pipeline's configured stations to an external reference grid or station network.
-        """
-        source_df = self.get_stations_dataframe()
-        return align_to_reference_grid(
-            source_df=source_df,
-            target_meta=target_meta,
-            target_name=target_name,
-            metric=metric,
-        )
 
 
 # =====================================================================
 # 5. GHCN-Daily Engine
 # =====================================================================
 
+
 class GHCNDaily(_GHCNBase):
+    """NOAA GHCN-Daily ingestion engine (S3 Parquet + NCEI CSV fallback)."""
+
     S3_BUCKET: str = "noaa-ghcn-pds"
     HTTP_BASE_URL: str = "https://noaa-ghcn-pds.s3.amazonaws.com"
     NCEI_ACCESS_URL: str = "https://www.ncei.noaa.gov/data/global-historical-climatology-network-daily/access"
     COUNTRY_CODES_URL: str = "https://noaa-ghcn-pds.s3.amazonaws.com/ghcnd-countries.txt"
-    _BY_STATION_THRESHOLD = 200
+    _BY_STATION_THRESHOLD: int = 200
 
     @classmethod
     def get_station_metadata(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
-        """Load and cache official NOAA GHCN-D station list."""
+        """Load and atomically cache official NOAA GHCN-Daily station list."""
         os.makedirs(cache_dir, exist_ok=True)
         meta_path = os.path.join(cache_dir, "ghcnd-stations.txt")
 
         if not os.path.exists(meta_path) or os.path.getsize(meta_path) == 0:
             url = f"{cls.HTTP_BASE_URL}/ghcnd-stations.txt"
-            req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                with open(meta_path, "wb") as f:
-                    f.write(resp.read())
+            payload = http_get_bytes(url, timeout=30.0, max_retries=3)
+            atomic_write_file(payload, meta_path)
 
         df = pd.read_fwf(
             meta_path,
@@ -595,17 +971,20 @@ class GHCNDaily(_GHCNBase):
                 cls.COUNTRY_CODES_URL,
                 "https://www1.ncdc.noaa.gov/pub/data/ghcn/daily/ghcnd-countries.txt",
             ]
+            last_err: Optional[Exception] = None
             for url in urls:
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-                    with urllib.request.urlopen(req, timeout=15) as resp:
-                        with open(c_path, "wb") as f:
-                            f.write(resp.read())
+                    payload = http_get_bytes(url, timeout=15.0, max_retries=2)
+                    atomic_write_file(payload, c_path)
+                    last_err = None
                     break
-                except Exception:
+                except Exception as exc:
+                    last_err = exc
                     continue
+            if last_err is not None:
+                logger.warning("Failed to download GHCN country metadata: %s", last_err)
 
-        countries = []
+        countries: List[Dict[str, str]] = []
         if os.path.exists(c_path):
             with open(c_path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
@@ -617,39 +996,49 @@ class GHCNDaily(_GHCNBase):
         return pd.DataFrame(countries)
 
     @classmethod
-    def get_stations_bbox(
-        cls,
-        bounds: Union[Dict[str, float], Tuple[float, float, float, float]],
-        cache_dir: str = "./ghcn_cache",
-    ) -> List[str]:
-        if isinstance(bounds, dict):
-            min_lat, max_lat = bounds["min_lat"], bounds["max_lat"]
-            min_lon, max_lon = bounds["min_lon"], bounds["max_lon"]
-        else:
-            min_lat, min_lon, max_lat, max_lon = bounds
+    def _load_raw_inventory(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
+        """
+        Download (if absent) and parse ``ghcnd-inventory.txt`` with safe numeric coercion.
 
-        meta = cls.get_station_metadata(cache_dir)
-        sub = meta[
-            (meta["LAT"] >= min_lat)
-            & (meta["LAT"] <= max_lat)
-            & (meta["LON"] >= min_lon)
-            & (meta["LON"] <= max_lon)
-        ]
-        return sub["ID"].tolist()
+        Coerces ``LAT``, ``LON``, ``FIRST_YEAR``, and ``LAST_YEAR`` using
+        ``errors="coerce"`` and drops malformed rows lacking valid station IDs
+        or integer year bounds.
+        """
+        os.makedirs(cache_dir, exist_ok=True)
+        inv_txt = os.path.join(cache_dir, "ghcnd-inventory.txt")
+        if not os.path.exists(inv_txt) or os.path.getsize(inv_txt) == 0:
+            url = f"{cls.HTTP_BASE_URL}/ghcnd-inventory.txt"
+            payload = http_get_bytes(url, timeout=60.0, max_retries=3)
+            atomic_write_file(payload, inv_txt)
+
+        colspecs = [(0, 11), (12, 20), (21, 30), (31, 35), (36, 40), (41, 45)]
+        names = ["ID", "LAT", "LON", "ELEMENT", "FIRST_YEAR", "LAST_YEAR"]
+        df = pd.read_fwf(inv_txt, colspecs=colspecs, names=names)
+
+        df["ID"] = df["ID"].astype(str).str.strip()
+        df["ELEMENT"] = df["ELEMENT"].astype(str).str.strip()
+        df["LAT"] = pd.to_numeric(df["LAT"], errors="coerce")
+        df["LON"] = pd.to_numeric(df["LON"], errors="coerce")
+        df["FIRST_YEAR"] = pd.to_numeric(df["FIRST_YEAR"], errors="coerce")
+        df["LAST_YEAR"] = pd.to_numeric(df["LAST_YEAR"], errors="coerce")
+
+        df = df.dropna(subset=["ID", "ELEMENT", "FIRST_YEAR", "LAST_YEAR"]).copy()
+        df = df[(df["ID"] != "") & (df["ID"].str.lower() != "nan")].copy()
+        df["FIRST_YEAR"] = df["FIRST_YEAR"].astype(int)
+        df["LAST_YEAR"] = df["LAST_YEAR"].astype(int)
+        return df
 
     @classmethod
     def get_station_inventory(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
         """
-        Load official NOAA GHCN-Daily station inventory containing observation date ranges,
+        Load official NOAA GHCN-Daily station inventory with observation date ranges,
         element availability, and operational lifecycle windows.
-        Caches aggregated inventory locally in parquet format for instant subsequent lookups.
         """
         os.makedirs(cache_dir, exist_ok=True)
         summary_parquet = os.path.join(cache_dir, "ghcnd_station_inventory.parquet")
         if os.path.exists(summary_parquet):
             try:
                 df_p = pd.read_parquet(summary_parquet)
-                # Ensure alias compatibility
                 if "first_year" not in df_p.columns and "data_start_year" in df_p.columns:
                     df_p["first_year"] = df_p["data_start_year"]
                 if "last_year" not in df_p.columns and "data_end_year" in df_p.columns:
@@ -657,55 +1046,61 @@ class GHCNDaily(_GHCNBase):
                 if "elements" not in df_p.columns and "elements_available" in df_p.columns:
                     df_p["elements"] = df_p["elements_available"]
                 return df_p
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt station inventory parquet at %s (%s); rebuilding.", summary_parquet, exc)
 
-        inv_txt = os.path.join(cache_dir, "ghcnd-inventory.txt")
-        if not os.path.exists(inv_txt) or os.path.getsize(inv_txt) == 0:
-            url = f"{cls.HTTP_BASE_URL}/ghcnd-inventory.txt"
-            req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                with open(inv_txt, "wb") as f:
-                    f.write(resp.read())
+        df = cls._load_raw_inventory(cache_dir=cache_dir)
 
-        colspecs = [(0, 11), (12, 20), (21, 30), (31, 35), (36, 40), (41, 45)]
-        names = ["ID", "LAT", "LON", "ELEMENT", "FIRST_YEAR", "LAST_YEAR"]
-        df = pd.read_fwf(inv_txt, colspecs=colspecs, names=names, dtype={"FIRST_YEAR": int, "LAST_YEAR": int})
+        agg_overall = (
+            df.groupby("ID", as_index=False)
+            .agg(
+                data_start_year=("FIRST_YEAR", "min"),
+                data_end_year=("LAST_YEAR", "max"),
+                elements_available=("ELEMENT", lambda x: ", ".join(sorted(x.unique()))),
+            )
+        )
 
-        # Overall observation range and element list
-        agg_overall = df.groupby("ID").agg(
-            data_start_year=("FIRST_YEAR", "min"),
-            data_end_year=("LAST_YEAR", "max"),
-            elements_available=("ELEMENT", lambda x: ", ".join(sorted(x.unique()))),
-        ).reset_index()
-
-        # PRCP (precipitation) lifecycle range
-        prcp_df = df[df["ELEMENT"] == "PRCP"].groupby("ID").agg(
-            prcp_start_year=("FIRST_YEAR", "min"),
-            prcp_end_year=("LAST_YEAR", "max"),
-        ).reset_index()
+        prcp_df = (
+            df[df["ELEMENT"] == "PRCP"]
+            .groupby("ID", as_index=False)
+            .agg(prcp_start_year=("FIRST_YEAR", "min"), prcp_end_year=("LAST_YEAR", "max"))
+        )
         prcp_df["has_precipitation"] = True
 
-        # TMAX (temperature) lifecycle range
-        tmax_df = df[df["ELEMENT"] == "TMAX"].groupby("ID").agg(
-            tmax_start_year=("FIRST_YEAR", "min"),
-            tmax_end_year=("LAST_YEAR", "max"),
-        ).reset_index()
+        tmax_df = (
+            df[df["ELEMENT"] == "TMAX"]
+            .groupby("ID", as_index=False)
+            .agg(tmax_start_year=("FIRST_YEAR", "min"), tmax_end_year=("LAST_YEAR", "max"))
+        )
         tmax_df["has_temperature"] = True
 
         st_summary = agg_overall.merge(prcp_df, on="ID", how="left").merge(tmax_df, on="ID", how="left")
-        st_summary["has_precipitation"] = st_summary["has_precipitation"].fillna(False)
-        st_summary["has_temperature"] = st_summary["has_temperature"].fillna(False)
+        st_summary["has_precipitation"] = st_summary["has_precipitation"].fillna(False).astype(bool)
+        st_summary["has_temperature"] = st_summary["has_temperature"].fillna(False).astype(bool)
 
-        st_summary["data_coverage"] = st_summary["data_start_year"].astype(str) + " - " + st_summary["data_end_year"].astype(str)
-        st_summary["status"] = "Historical (ended " + st_summary["data_end_year"].astype(str) + ")"
-        st_summary.loc[st_summary["data_end_year"] >= 2024, "status"] = "Active"
-
-        st_summary["prcp_coverage"] = st_summary.apply(
-            lambda r: f"{int(r['prcp_start_year'])} - {int(r['prcp_end_year'])}" if r["has_precipitation"] else "None", axis=1
+        st_summary["data_coverage"] = (
+            st_summary["data_start_year"].astype(str) + " - " + st_summary["data_end_year"].astype(str)
         )
-        st_summary["temp_coverage"] = st_summary.apply(
-            lambda r: f"{int(r['tmax_start_year'])} - {int(r['tmax_end_year'])}" if r["has_temperature"] else "None", axis=1
+        st_summary["status"] = np.where(
+            st_summary["data_end_year"] >= 2024,
+            "Active",
+            "Historical (ended " + st_summary["data_end_year"].astype(str) + ")",
+        )
+
+        prcp_s_str = st_summary["prcp_start_year"].fillna(0).astype(int).astype(str)
+        prcp_e_str = st_summary["prcp_end_year"].fillna(0).astype(int).astype(str)
+        st_summary["prcp_coverage"] = np.where(
+            st_summary["has_precipitation"],
+            prcp_s_str + " - " + prcp_e_str,
+            "None",
+        )
+
+        tmax_s_str = st_summary["tmax_start_year"].fillna(0).astype(int).astype(str)
+        tmax_e_str = st_summary["tmax_end_year"].fillna(0).astype(int).astype(str)
+        st_summary["temp_coverage"] = np.where(
+            st_summary["has_temperature"],
+            tmax_s_str + " - " + tmax_e_str,
+            "None",
         )
 
         st_summary["first_year"] = st_summary["data_start_year"]
@@ -713,37 +1108,27 @@ class GHCNDaily(_GHCNBase):
         st_summary["elements"] = st_summary["elements_available"]
 
         try:
-            st_summary.to_parquet(summary_parquet, index=False)
-        except Exception:
-            pass
+            atomic_write_parquet(st_summary, summary_parquet, index=False)
+        except Exception as exc:
+            logger.warning("Failed to cache station inventory parquet at %s: %s", summary_parquet, exc)
         return st_summary
 
     @classmethod
     def get_variable_inventory(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
         """
         Load per-station, per-variable NOAA GHCN-Daily inventory.
-        Tracks each meteorological variable independently with its start year, end year,
-        coverage window, and individual active status.
+        Tracks each meteorological variable independently with start year, end year,
+        coverage window, and active status.
         """
         os.makedirs(cache_dir, exist_ok=True)
         var_parquet = os.path.join(cache_dir, "ghcnd_variable_inventory.parquet")
         if os.path.exists(var_parquet):
             try:
                 return pd.read_parquet(var_parquet)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt variable inventory parquet at %s (%s); rebuilding.", var_parquet, exc)
 
-        inv_txt = os.path.join(cache_dir, "ghcnd-inventory.txt")
-        if not os.path.exists(inv_txt) or os.path.getsize(inv_txt) == 0:
-            url = f"{cls.HTTP_BASE_URL}/ghcnd-inventory.txt"
-            req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                with open(inv_txt, "wb") as f:
-                    f.write(resp.read())
-
-        colspecs = [(0, 11), (12, 20), (21, 30), (31, 35), (36, 40), (41, 45)]
-        names = ["ID", "LAT", "LON", "ELEMENT", "FIRST_YEAR", "LAST_YEAR"]
-        df = pd.read_fwf(inv_txt, colspecs=colspecs, names=names, dtype={"FIRST_YEAR": int, "LAST_YEAR": int})
+        df = cls._load_raw_inventory(cache_dir=cache_dir)
 
         elem_map = {
             "PRCP": "rain",
@@ -763,16 +1148,18 @@ class GHCNDaily(_GHCNBase):
         }
 
         df_var = df[df["ELEMENT"].isin(elem_map.keys())].copy()
-        df_var["variable"] = df_var["ELEMENT"].map(lambda x: elem_map.get(x, x.lower()))
+        df_var["variable"] = df_var["ELEMENT"].map(elem_map)
         df_var["is_active"] = df_var["LAST_YEAR"] >= 2024
         df_var["coverage_window"] = df_var["FIRST_YEAR"].astype(str) + " - " + df_var["LAST_YEAR"].astype(str)
-        df_var["status"] = df_var.apply(
-            lambda r: f"Active (thru {r['LAST_YEAR']})" if r["is_active"] else f"Ended {r['LAST_YEAR']}", axis=1
+        df_var["status"] = np.where(
+            df_var["is_active"],
+            "Active (thru " + df_var["LAST_YEAR"].astype(str) + ")",
+            "Ended " + df_var["LAST_YEAR"].astype(str),
         )
         try:
-            df_var.to_parquet(var_parquet, index=False)
-        except Exception:
-            pass
+            atomic_write_parquet(df_var, var_parquet, index=False)
+        except Exception as exc:
+            logger.warning("Failed to cache variable inventory parquet at %s: %s", var_parquet, exc)
         return df_var
 
     @classmethod
@@ -784,67 +1171,46 @@ class GHCNDaily(_GHCNBase):
         cache_dir: str = "./ghcn_cache",
     ) -> pd.DataFrame:
         """
-        Produce a full station table with independent activeness columns for each variable.
-        Evaluates rainfall, max temperature, min temperature, and average temperature independently.
+        Produce a station table with independent activeness columns for each variable
+        using vectorized inventory pivots.
         """
         if isinstance(region, (list, tuple, set)):
             stations = list(region)
             region = None
 
-        st_meta = cls.get_african_stations(region=region, countries=countries, cache_dir=cache_dir, include_inventory=False)
+        st_meta = cls.get_african_stations(
+            region=region,
+            countries=countries,
+            cache_dir=cache_dir,
+            include_inventory=False,
+        )
         if stations:
             st_meta = st_meta[st_meta["ID"].isin(set(stations))].copy()
 
+        if st_meta.empty:
+            return pd.DataFrame()
+
         var_inv = cls.get_variable_inventory(cache_dir=cache_dir)
-        sub_var = var_inv[var_inv["ID"].isin(set(st_meta["ID"]))]
+        sub_var = var_inv[var_inv["ID"].isin(set(st_meta["ID"].astype(str)))]
 
-        rows = []
-        for _, srow in st_meta.iterrows():
-            st = srow["ID"]
-            s_vars = sub_var[sub_var["ID"] == st]
+        pivots = _build_variable_activeness_pivots(
+            sub_var,
+            st_meta["ID"].astype(str).tolist(),
+            include_gust=True,
+        )
 
-            r_rain = s_vars[s_vars["variable"] == "rain"]
-            r_tmax = s_vars[s_vars["variable"] == "tmax"]
-            r_tmin = s_vars[s_vars["variable"] == "tmin"]
-            r_tavg = s_vars[s_vars["variable"] == "tavg"]
-            r_wind = s_vars[s_vars["variable"] == "wind"]
-            r_mdpr = s_vars[s_vars["variable"] == "multi_day_prcp"]
-            r_evap = s_vars[s_vars["variable"] == "pan_evaporation"]
-            r_tobs = s_vars[s_vars["variable"] == "obs_temp"]
-            r_gust = s_vars[s_vars["variable"] == "wind_gust"]
-            r_thun = s_vars[s_vars["variable"] == "thunder"]
-            r_dust = s_vars[s_vars["variable"] == "dust_haze"]
-
-            act_vars = s_vars[s_vars["is_active"]]["variable"].tolist()
-            ended_vars = [f"{r['variable']} ({r['LAST_YEAR']})" for _, r in s_vars[~s_vars["is_active"]].iterrows()]
-
-            rows.append({
-                "ID": st,
-                "station": st,
-                "name": srow.get("NAME", ""),
-                "country": srow.get("country_name", ""),
-                "latitude": srow.get("LAT"),
-                "longitude": srow.get("LON"),
-                "elevation": srow.get("ELEV"),
-                "rain_status": r_rain["status"].iloc[0] if not r_rain.empty else "Not Recorded",
-                "rain_window": r_rain["coverage_window"].iloc[0] if not r_rain.empty else "None",
-                "tmax_status": r_tmax["status"].iloc[0] if not r_tmax.empty else "Not Recorded",
-                "tmax_window": r_tmax["coverage_window"].iloc[0] if not r_tmax.empty else "None",
-                "tmin_status": r_tmin["status"].iloc[0] if not r_tmin.empty else "Not Recorded",
-                "tmin_window": r_tmin["coverage_window"].iloc[0] if not r_tmin.empty else "None",
-                "tavg_status": r_tavg["status"].iloc[0] if not r_tavg.empty else "Not Recorded",
-                "wind_status": r_wind["status"].iloc[0] if not r_wind.empty else "Not Recorded",
-                "wind_window": r_wind["coverage_window"].iloc[0] if not r_wind.empty else "None",
-                "mdpr_status": r_mdpr["status"].iloc[0] if not r_mdpr.empty else "Not Recorded",
-                "mdpr_window": r_mdpr["coverage_window"].iloc[0] if not r_mdpr.empty else "None",
-                "evap_status": r_evap["status"].iloc[0] if not r_evap.empty else "Not Recorded",
-                "evap_window": r_evap["coverage_window"].iloc[0] if not r_evap.empty else "None",
-                "obs_temp_status": r_tobs["status"].iloc[0] if not r_tobs.empty else "Not Recorded",
-                "gust_status": r_gust["status"].iloc[0] if not r_gust.empty else "Not Recorded",
-                "active_variables": ", ".join(act_vars) if act_vars else "None",
-                "ended_variables": ", ".join(ended_vars) if ended_vars else "None",
-            })
-        return pd.DataFrame(rows)
+        base_df = pd.DataFrame(
+            {
+                "ID": st_meta["ID"].astype(str).values,
+                "station": st_meta["ID"].astype(str).values,
+                "name": st_meta["NAME"].values if "NAME" in st_meta.columns else "",
+                "country": st_meta["country_name"].values if "country_name" in st_meta.columns else "",
+                "latitude": st_meta["LAT"].values if "LAT" in st_meta.columns else np.nan,
+                "longitude": st_meta["LON"].values if "LON" in st_meta.columns else np.nan,
+                "elevation": st_meta["ELEV"].values if "ELEV" in st_meta.columns else np.nan,
+            }
+        )
+        return base_df.merge(pivots, on="ID", how="left")
 
     @classmethod
     def get_stations(
@@ -852,42 +1218,22 @@ class GHCNDaily(_GHCNBase):
         region: Optional[str] = None,
         countries: Optional[Union[str, List[str]]] = None,
         country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
         cache_dir: str = "./ghcn_cache",
         include_inventory: bool = True,
         min_year: Optional[int] = None,
         active_only: bool = False,
+        **kwargs: Any,
     ) -> pd.DataFrame:
         """
-        Dynamically discover and filter GHCN stations globally or by region.
-        Supports any country worldwide (e.g. 'Netherlands', 'Germany', 'Kenya', 'Japan'),
-        continent presets ('europe', 'north_america', 'south_america', 'asia', 'oceania', 'africa'),
-        or African regional presets ('kenya', 'east_africa', 'west_africa', etc.).
-
-        Parameters
-        ----------
-        region : str, optional
-            Region preset (e.g. 'kenya', 'east_africa', 'africa', 'europe', 'asia', 'north_america').
-        countries : str or list of str, optional
-            Country names (e.g. 'Netherlands', 'Kenya', ['Germany', 'France']).
-        country_codes : str or list of str, optional
-            NOAA 2-letter country prefixes (e.g. 'NL', 'GM', 'KE').
-        bounds : dict or tuple, optional
-            Bounding box coordinates.
-        cache_dir : str, default './ghcn_cache'
-            Cache directory for metadata and inventories.
-        include_inventory : bool, default True
-            If True, merges start/end years, status, and observation elements from NOAA inventory.
-        min_year : int, optional
-            Only return stations active in or after this year (e.g. 2020).
-        active_only : bool, default False
-            If True, filters to stations with observations in 2020 or later.
+        Discover and filter GHCN-Daily stations globally or by region.
         """
         meta = cls.get_station_metadata(cache_dir=cache_dir).copy()
         country_meta = cls.get_country_metadata(cache_dir=cache_dir)
 
-        meta["country_code"] = meta["ID"].str[:2]
-        meta = meta.merge(country_meta, on="country_code", how="left")
+        meta["country_code"] = meta["ID"].astype(str).str[:2]
+        if not country_meta.empty:
+            meta = meta.merge(country_meta, on="country_code", how="left")
 
         target_codes: Set[str] = set()
 
@@ -908,13 +1254,14 @@ class GHCNDaily(_GHCNBase):
                     target_codes.add(c_clean.upper())
                 else:
                     c_low = c_clean.lower()
-                    matched = country_meta[
-                        country_meta["country_name"].str.lower().str.contains(c_low, regex=False)
-                    ]
-                    if not matched.empty:
-                        target_codes.update(matched["country_code"].tolist())
-                    else:
-                        target_codes.add(c_clean.upper())
+                    if not country_meta.empty:
+                        matched = country_meta[
+                            country_meta["country_name"].str.lower().str.contains(c_low, regex=False)
+                        ]
+                        if not matched.empty:
+                            target_codes.update(matched["country_code"].tolist())
+                            continue
+                    target_codes.add(c_clean.upper())
 
         if country_codes:
             if isinstance(country_codes, str):
@@ -924,12 +1271,9 @@ class GHCNDaily(_GHCNBase):
         if target_codes:
             meta = meta[meta["country_code"].isin(target_codes)].copy()
 
-        if bounds is not None:
-            if isinstance(bounds, dict):
-                min_lat, max_lat = bounds["min_lat"], bounds["max_lat"]
-                min_lon, max_lon = bounds["min_lon"], bounds["max_lon"]
-            else:
-                min_lat, min_lon, max_lat, max_lon = bounds
+        parsed_bounds = _parse_ghcn_bounds(bounds)
+        if parsed_bounds is not None:
+            min_lat, max_lat, min_lon, max_lon = parsed_bounds
             meta = meta[
                 (meta["LAT"] >= min_lat)
                 & (meta["LAT"] <= max_lat)
@@ -937,79 +1281,26 @@ class GHCNDaily(_GHCNBase):
                 & (meta["LON"] <= max_lon)
             ].copy()
 
-        # Merge NOAA station inventory to expose observation lifecycle
-        if include_inventory:
+        if include_inventory and not meta.empty:
             try:
                 inv_df = cls.get_station_inventory(cache_dir=cache_dir)
                 meta = meta.merge(inv_df, on="ID", how="left")
-                # Classify lifecycle status
                 meta["status"] = "Historical (ended " + meta["last_year"].fillna(0).astype(int).astype(str) + ")"
                 meta.loc[meta["last_year"] >= 2024, "status"] = "Active"
                 meta.loc[meta["last_year"].isna(), "status"] = "Unknown"
 
-                # Enrich with independent per-variable activeness columns
                 var_inv = cls.get_variable_inventory(cache_dir=cache_dir)
-                sub_var = var_inv[var_inv["ID"].isin(set(meta["ID"]))]
-                if not sub_var.empty:
-                    grouped = {k: v for k, v in sub_var.groupby("ID")}
-                    var_rows = []
-                    for st in meta["ID"]:
-                        s_vars = grouped.get(st, pd.DataFrame())
-                        if not s_vars.empty:
-                            r_rain = s_vars[s_vars["variable"] == "rain"]
-                            r_tmax = s_vars[s_vars["variable"] == "tmax"]
-                            r_tmin = s_vars[s_vars["variable"] == "tmin"]
-                            r_tavg = s_vars[s_vars["variable"] == "tavg"]
-                            r_wind = s_vars[s_vars["variable"] == "wind"]
-                            r_mdpr = s_vars[s_vars["variable"] == "multi_day_prcp"]
-                            r_evap = s_vars[s_vars["variable"] == "pan_evaporation"]
-                            r_tobs = s_vars[s_vars["variable"] == "obs_temp"]
-                            r_gust = s_vars[s_vars["variable"] == "wind_gust"]
-
-                            act_vars = s_vars[s_vars["is_active"]]["variable"].tolist()
-                            ended_vars = [f"{r['variable']} ({r['LAST_YEAR']})" for _, r in s_vars[~s_vars["is_active"]].iterrows()]
-
-                            var_rows.append({
-                                "ID": st,
-                                "rain_status": r_rain["status"].iloc[0] if not r_rain.empty else "Not Recorded",
-                                "rain_window": r_rain["coverage_window"].iloc[0] if not r_rain.empty else "None",
-                                "tmax_status": r_tmax["status"].iloc[0] if not r_tmax.empty else "Not Recorded",
-                                "tmax_window": r_tmax["coverage_window"].iloc[0] if not r_tmax.empty else "None",
-                                "tmin_status": r_tmin["status"].iloc[0] if not r_tmin.empty else "Not Recorded",
-                                "tmin_window": r_tmin["coverage_window"].iloc[0] if not r_tmin.empty else "None",
-                                "tavg_status": r_tavg["status"].iloc[0] if not r_tavg.empty else "Not Recorded",
-                                "wind_status": r_wind["status"].iloc[0] if not r_wind.empty else "Not Recorded",
-                                "wind_window": r_wind["coverage_window"].iloc[0] if not r_wind.empty else "None",
-                                "mdpr_status": r_mdpr["status"].iloc[0] if not r_mdpr.empty else "Not Recorded",
-                                "mdpr_window": r_mdpr["coverage_window"].iloc[0] if not r_mdpr.empty else "None",
-                                "evap_status": r_evap["status"].iloc[0] if not r_evap.empty else "Not Recorded",
-                                "obs_temp_status": r_tobs["status"].iloc[0] if not r_tobs.empty else "Not Recorded",
-                                "active_variables": ", ".join(act_vars) if act_vars else "None",
-                                "ended_variables": ", ".join(ended_vars) if ended_vars else "None",
-                            })
-                        else:
-                            var_rows.append({
-                                "ID": st,
-                                "rain_status": "Not Recorded",
-                                "rain_window": "None",
-                                "tmax_status": "Not Recorded",
-                                "tmax_window": "None",
-                                "tmin_status": "Not Recorded",
-                                "tmin_window": "None",
-                                "tavg_status": "Not Recorded",
-                                "wind_status": "Not Recorded",
-                                "wind_window": "None",
-                                "mdpr_status": "Not Recorded",
-                                "mdpr_window": "None",
-                                "evap_status": "Not Recorded",
-                                "obs_temp_status": "Not Recorded",
-                                "active_variables": "None",
-                                "ended_variables": "None",
-                            })
-                    var_df = pd.DataFrame(var_rows)
-                    meta = meta.merge(var_df, on="ID", how="left")
-            except Exception:
-                pass
+                sub_var = var_inv[var_inv["ID"].isin(set(meta["ID"].astype(str)))]
+                var_df = _build_variable_activeness_pivots(
+                    sub_var,
+                    meta["ID"].astype(str).tolist(),
+                    include_gust=False,
+                )
+                meta = meta.merge(var_df, on="ID", how="left")
+            except Exception as exc:
+                msg = f"Failed to enrich GHCN-Daily stations with inventory metadata: {exc}"
+                logger.warning(msg)
+                warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
         if active_only:
             min_year = min_year or 2020
@@ -1024,53 +1315,57 @@ class GHCNDaily(_GHCNBase):
 
         return meta
 
-    @classmethod
-    def get_african_stations(
-        cls,
-        region: Optional[str] = None,
-        countries: Optional[Union[str, List[str]]] = None,
-        country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-        cache_dir: str = "./ghcn_cache",
-        include_inventory: bool = True,
-        min_year: Optional[int] = None,
-        active_only: bool = False,
+    def _read_parquet_bytes(
+        self,
+        data: bytes,
+        station_batch: Optional[Sequence[str]] = None,
     ) -> pd.DataFrame:
-        """
-        Dynamically discover African GHCN stations across East, West, North, Southern, and Central Africa.
-        Defaults to all Africa if no regional filters are provided.
-        """
-        if region is None and countries is None and country_codes is None and bounds is None:
-            region = "africa"
-        return cls.get_stations(
-            region=region,
-            countries=countries,
-            country_codes=country_codes,
-            bounds=bounds,
-            cache_dir=cache_dir,
-            include_inventory=include_inventory,
-            min_year=min_year,
-            active_only=active_only,
-        )
+        """Read S3 GHCN-Daily Parquet bytes with PyArrow predicate pushdown when available."""
+        cols = ["ID", "DATE", "DATA_VALUE", "Q_FLAG"]
+        if HAS_PYARROW:
+            read_kwargs: Dict[str, Any] = {"columns": cols}
+            if station_batch is not None:
+                read_kwargs["filters"] = [("ID", "in", list(station_batch))]
+            tbl = pq.read_table(io.BytesIO(data), **read_kwargs)
+            return tbl.to_pandas()
 
-    async def _fetch_parquet_keys(self, keys: List[str]) -> List[pd.DataFrame]:
-        frames = []
-        for key in keys:
+        df = pd.read_parquet(io.BytesIO(data), columns=cols)
+        if station_batch is not None and not df.empty:
+            df = df[df["ID"].isin(set(station_batch))].copy()
+        return df
+
+    async def _fetch_parquet_keys(
+        self,
+        keys: List[str],
+        *,
+        station_batch: Optional[Sequence[str]] = None,
+        semaphore: Optional[asyncio.Semaphore] = None,
+    ) -> List[pd.DataFrame]:
+        """Download and decode S3 Parquet keys with bounded concurrency and predicate pushdown."""
+        if not keys:
+            return []
+        active_sem = semaphore if semaphore is not None else asyncio.Semaphore(self.async_workers)
+
+        async def _fetch_one(key: str) -> Optional[pd.DataFrame]:
             url = f"{self.HTTP_BASE_URL}/{key}"
-            try:
-                def _fetch():
-                    req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        return resp.read()
+            async with active_sem:
+                try:
+                    data = await asyncio.to_thread(http_get_bytes, url, timeout=30.0, max_retries=3)
+                except Exception as exc:
+                    if _is_http_404(exc):
+                        return None
+                    raise
+            if not data:
+                return None
+            return await asyncio.to_thread(self._read_parquet_bytes, data, station_batch)
 
-                data = await asyncio.to_thread(_fetch)
-                if HAS_PYARROW:
-                    tbl = pq.read_table(io.BytesIO(data), columns=["ID", "DATE", "DATA_VALUE", "Q_FLAG"])
-                    frames.append(tbl.to_pandas())
-                else:
-                    frames.append(pd.read_parquet(io.BytesIO(data), columns=["ID", "DATE", "DATA_VALUE", "Q_FLAG"]))
-            except Exception:
-                continue
+        results = await asyncio.gather(*(_fetch_one(k) for k in keys), return_exceptions=True)
+        frames: List[pd.DataFrame] = []
+        for res in results:
+            if isinstance(res, BaseException):
+                raise res
+            if isinstance(res, pd.DataFrame) and not res.empty:
+                frames.append(res)
         return frames
 
     async def _fetch_station_element(self, station: str, element: str) -> pd.DataFrame:
@@ -1080,33 +1375,60 @@ class GHCNDaily(_GHCNBase):
         if _is_cache_fresh(cache_file, max_age_s=_MUTABLE_CACHE_MAX_AGE_S):
             try:
                 return await asyncio.to_thread(pd.read_parquet, cache_file)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCN station cache %s (%s); re-fetching.", cache_file, exc)
 
         keys = await asyncio.to_thread(_list_s3_prefix_keys, self.S3_BUCKET, prefix)
+        if not keys:
+            return pd.DataFrame()
         frames = await self._fetch_parquet_keys(keys)
         if frames:
             combined = pd.concat(frames, ignore_index=True)
-            await asyncio.to_thread(combined.to_parquet, cache_file, index=False)
+            await asyncio.to_thread(atomic_write_parquet, combined, cache_file, index=False)
             return combined
         return pd.DataFrame()
 
-    async def _fetch_year_element(self, year: int, element: str) -> pd.DataFrame:
+    async def _fetch_year_element(
+        self,
+        year: int,
+        element: str,
+        stations: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Fetch a GHCN-Daily ``by_year`` Parquet partition, filtering via PyArrow
+        predicate pushdown ``filters=[("ID", "in", station_batch)]`` when ``stations``
+        are specified.
+        """
         prefix = f"parquet/by_year/YEAR={year}/ELEMENT={element}/"
         max_age = _MUTABLE_CACHE_MAX_AGE_S if year >= datetime.now().year else None
-        cache_file = os.path.join(self.cache_dir, f"d_year_{year}_{element}.parquet")
+        station_batch = sorted({str(s) for s in stations}) if stations is not None else None
+        if station_batch is not None:
+            batch_hash = compute_parameter_hash({"stations": station_batch}, length=10)
+            cache_file = os.path.join(self.cache_dir, f"d_year_{year}_{element}_{batch_hash}.parquet")
+        else:
+            cache_file = os.path.join(self.cache_dir, f"d_year_{year}_{element}.parquet")
 
         if _is_cache_fresh(cache_file, max_age_s=max_age):
             try:
+                if HAS_PYARROW and station_batch is not None:
+                    tbl = await asyncio.to_thread(
+                        pq.read_table,
+                        cache_file,
+                        columns=["ID", "DATE", "DATA_VALUE", "Q_FLAG"],
+                        filters=[("ID", "in", station_batch)],
+                    )
+                    return tbl.to_pandas()
                 return await asyncio.to_thread(pd.read_parquet, cache_file)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCN year cache %s (%s); re-fetching.", cache_file, exc)
 
         keys = await asyncio.to_thread(_list_s3_prefix_keys, self.S3_BUCKET, prefix)
-        frames = await self._fetch_parquet_keys(keys)
+        if not keys:
+            return pd.DataFrame()
+        frames = await self._fetch_parquet_keys(keys, station_batch=station_batch)
         if frames:
             combined = pd.concat(frames, ignore_index=True)
-            await asyncio.to_thread(combined.to_parquet, cache_file, index=False)
+            await asyncio.to_thread(atomic_write_parquet, combined, cache_file, index=False)
             return combined
         return pd.DataFrame()
 
@@ -1116,37 +1438,23 @@ class GHCNDaily(_GHCNBase):
         if _is_cache_fresh(cache_file, max_age_s=_MUTABLE_CACHE_MAX_AGE_S):
             try:
                 return await asyncio.to_thread(pd.read_parquet, cache_file)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt NCEI station cache %s (%s); re-fetching.", cache_file, exc)
 
         url = f"{self.NCEI_ACCESS_URL}/{station}.csv"
+        try:
+            data = await asyncio.to_thread(http_get_bytes, url, timeout=30.0, max_retries=3)
+        except Exception as exc:
+            if _is_http_404(exc):
+                return pd.DataFrame()
+            raise
 
-        def _download():
-            req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-            for attempt in range(3):
-                try:
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        data = resp.read()
-                    if not data:
-                        return pd.DataFrame()
-                    df = pd.read_csv(io.BytesIO(data), low_memory=False)
-                    return df
-                except urllib.error.HTTPError as e:
-                    if e.code == 404:
-                        return pd.DataFrame()
-                    if attempt < 2:
-                        time.sleep(2 ** attempt)
-                except Exception:
-                    if attempt < 2:
-                        time.sleep(2 ** attempt)
+        if not data:
             return pd.DataFrame()
 
-        df = await asyncio.to_thread(_download)
+        df = await asyncio.to_thread(pd.read_csv, io.BytesIO(data), low_memory=False)
         if not df.empty:
-            try:
-                await asyncio.to_thread(df.to_parquet, cache_file, index=False)
-            except Exception:
-                pass
+            await asyncio.to_thread(atomic_write_parquet, df, cache_file, index=False)
         return df
 
     def get_coverage_summary(
@@ -1156,14 +1464,17 @@ class GHCNDaily(_GHCNBase):
         end_date: Optional[Union[str, datetime]] = None,
     ) -> pd.DataFrame:
         """
-        Inspect observation date ranges, count of records, and availability status across stations.
+        Inspect cached observation date ranges, record counts, and availability
+        status across configured stations.
+
+        Shape contract: ``(N_stations * V_vars, 8)``.
         """
         vars_to_check = variables or ["tp", "t2m_max", "t2m_min"]
         st_df = self.get_stations_dataframe()
-        dt_start = pd.to_datetime(start_date) if start_date else None
-        dt_end = pd.to_datetime(end_date) if end_date else None
+        dt_start = parse_utc_naive(start_date) if start_date else None
+        dt_end = parse_utc_naive(end_date) if end_date else None
 
-        records = []
+        records: List[Dict[str, Any]] = []
         for _, row in st_df.iterrows():
             st = row["station"]
             for v in vars_to_check:
@@ -1177,12 +1488,15 @@ class GHCNDaily(_GHCNBase):
                             total_cnt = len(df_c)
                             min_d = df_c["time"].min()
                             max_d = df_c["time"].max()
-                            if dt_start and dt_end:
+                            if dt_start is not None and dt_end is not None:
                                 sub = df_c[(df_c["time"] >= dt_start) & (df_c["time"] <= dt_end)]
                                 win_cnt = len(sub)
                             else:
                                 win_cnt = total_cnt
-                            status = "Active" if max_d.year >= 2025 else f"Historical (ended {max_d.year})"
+                            if pd.notna(max_d):
+                                status = "Active" if max_d.year >= 2025 else f"Historical (ended {max_d.year})"
+                            else:
+                                status = "Unknown"
                             records.append({
                                 "station": st,
                                 "name": row.get("name", ""),
@@ -1194,8 +1508,8 @@ class GHCNDaily(_GHCNBase):
                                 "status": status,
                             })
                             continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Failed reading coverage parquet %s: %s", cache_file, exc)
                 records.append({
                     "station": st,
                     "name": row.get("name", ""),
@@ -1206,6 +1520,8 @@ class GHCNDaily(_GHCNBase):
                     "records_in_window": 0,
                     "status": "Not downloaded / Unavailable",
                 })
+        return pd.DataFrame(records)
+
     def validate_station_coverage(
         self,
         variables: Optional[List[str]] = None,
@@ -1213,26 +1529,27 @@ class GHCNDaily(_GHCNBase):
         end_date: Optional[Union[str, datetime]] = None,
     ) -> pd.DataFrame:
         """
-        Validate observation date ranges and element availability for all configured stations.
-        Ensures users know beforehand whether a station has records in the queried window.
-
-        Returns
-        -------
-        pd.DataFrame
-            Diagnostics table with columns:
-            ['station', 'name', 'data_coverage', 'data_start_year', 'data_end_year',
-             'status', 'is_reporting_in_window', 'has_requested_elements',
-             'prcp_coverage', 'temp_coverage', 'validity_status', 'elements_available']
+        Validate observation date ranges and element availability for configured stations.
         """
         st_df = self.get_stations_dataframe(include_inventory=True)
         dt_start_yr = pd.to_datetime(start_date).year if start_date else 1980
         dt_end_yr = pd.to_datetime(end_date).year if end_date else datetime.now().year
 
         vars_to_check = variables or ["tp", "t2m_max", "t2m_min"]
-        needs_rain = any(str(v).lower() in ("tp", "prcp", "rain", "precipitation", "rainfall") for v in vars_to_check)
-        needs_temp = any(str(v).lower() in ("t2m", "tmax", "tmin", "t2m_max", "t2m_min", "temperature", "temp", "tavg") for v in vars_to_check)
+        needs_rain = any(
+            str(v).lower() in ("tp", "prcp", "rain", "precipitation", "rainfall", "total_precipitation")
+            for v in vars_to_check
+        )
+        needs_temp = any(
+            str(v).lower()
+            in (
+                "t2m", "tmax", "tmin", "t2m_max", "t2m_min", "temperature", "temp",
+                "tavg", "2m_temperature", "2m_temperature_max", "2m_temperature_min",
+            )
+            for v in vars_to_check
+        )
 
-        reports = []
+        reports: List[Dict[str, Any]] = []
         for _, row in st_df.iterrows():
             st = row["station"]
             name = row.get("name", "")
@@ -1290,24 +1607,7 @@ class GHCNDaily(_GHCNBase):
         end_date: Optional[Union[str, datetime]] = None,
     ) -> pd.DataFrame:
         """
-        Validate operational date ranges and sensor activeness for each requested
-        variable independently across all configured stations.
-
-        Parameters
-        ----------
-        variables : list of str, optional
-            List of variables to inspect (e.g. ['rain', 'tmax', 'tmin']).
-        start_date : str or datetime, optional
-            Start date of the queried window.
-        end_date : str or datetime, optional
-            End date of the queried window.
-
-        Returns
-        -------
-        pd.DataFrame
-            Table detailing for each (station, variable):
-            ['station', 'name', 'variable', 'element', 'first_year', 'last_year',
-             'coverage_window', 'sensor_lifecycle', 'query_status', 'is_reporting_in_window']
+        Validate operational date ranges and sensor activeness per ``(station, variable)``.
         """
         st_df = self.get_stations_dataframe(include_inventory=False)
         dt_start_yr = pd.to_datetime(start_date).year if start_date else 1980
@@ -1318,7 +1618,7 @@ class GHCNDaily(_GHCNBase):
         sub_var = var_inv[var_inv["ID"].isin(set(self.stations))]
         grouped = {k: v for k, v in sub_var.groupby("ID")} if not sub_var.empty else {}
 
-        reports = []
+        reports: List[Dict[str, Any]] = []
         for _, row in st_df.iterrows():
             st = row["station"]
             name = row.get("name", "")
@@ -1327,8 +1627,7 @@ class GHCNDaily(_GHCNBase):
             for v in vars_to_check:
                 elem, _, can_v = resolve_daily_variable(v)
 
-                # Special handling for derived Diurnal Temperature Range (DTR)
-                if can_v in ["dtr", "diurnal_range", "diurnal_temperature_range"] or elem == "DTR":
+                if can_v in {"dtr", "diurnal_range", "diurnal_temperature_range"} or elem == "DTR":
                     tmax_m = s_vars[s_vars["ELEMENT"] == "TMAX"] if not s_vars.empty else pd.DataFrame()
                     tmin_m = s_vars[s_vars["ELEMENT"] == "TMIN"] if not s_vars.empty else pd.DataFrame()
                     if not tmax_m.empty and not tmin_m.empty:
@@ -1337,9 +1636,18 @@ class GHCNDaily(_GHCNBase):
                         is_active = last_yr >= 2024
                         cov = f"{first_yr} - {last_yr}"
                         lifecycle = f"Derived (thru {last_yr})" if is_active else f"Derived (ended {last_yr})"
-                        if last_yr < dt_start_yr:
+                        if first_yr > last_yr:
+                            q_status = "No overlapping TMAX/TMIN window"
+                            in_window = False
+                        elif last_yr < dt_start_yr:
                             q_status = f"Decommissioned (temp ended {last_yr} < query start {dt_start_yr})"
                             in_window = False
+                        elif first_yr > dt_end_yr:
+                            q_status = f"Late Start (begins {first_yr} > query end {dt_end_yr})"
+                            in_window = False
+                        elif last_yr < dt_end_yr:
+                            q_status = f"Partial derived (temp ended {last_yr} during query window)"
+                            in_window = True
                         else:
                             q_status = f"Active derived (available through {last_yr})"
                             in_window = True
@@ -1403,237 +1711,285 @@ class GHCNDaily(_GHCNBase):
                 })
         return pd.DataFrame(reports)
 
-    async def fetch(
+    async def _fetch(
         self,
         variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, datetime, pd.Timestamp]] = None,
         format: str = "long",
         column_key: str = "station",
         apply_qc: Optional[bool] = None,
     ) -> pd.DataFrame:
         """
-        Fetch daily observations across configured stations.
+        Internal async fetch of GHCN-Daily observations across configured stations.
+
+        Applies quality-control sanitization to raw elements BEFORE deriving
+        ``t2m`` (row-wise backfill where ``TAVG`` is missing) and ``dtr``.
+
+        Shape contract:
+        - ``format="long"``: ``(N_records, 8)`` with tz-naive UTC ``time``.
+        - ``format="wide"``: ``(T_timestamps, N_stations * C_vars)`` with tz-naive
+          UTC ``time`` index and 2-level ``MultiIndex(['station_id', 'parameter'])``.
         """
         if not self.stations:
             raise ValueError("No stations configured.")
 
         qc_active = self.apply_qc if apply_qc is None else apply_qc
-        dt_start = pd.to_datetime(start_date) if start_date else pd.to_datetime("1980-01-01")
-        if end_date:
-            dt_end = pd.to_datetime(end_date)
-            if isinstance(end_date, str) and len(end_date.strip()) <= 10:
-                dt_end = dt_end.replace(hour=23, minute=59, second=59)
+        raw_start = start_date if start_date is not None else "1980-01-01"
+        if end_date is not None:
+            dt_start, dt_end = parse_date_bounds(raw_start, end_date, inclusive_date_only=True)
         else:
-            dt_end = datetime.now()
+            dt_start = parse_utc_naive(raw_start)
+            dt_end = parse_utc_naive(pd.Timestamp.now("UTC"))
 
         semaphore = asyncio.Semaphore(self.async_workers)
 
-        # Resolve requested variables to canonical elements
         elem_map: Dict[str, Tuple[str, Callable[[Any], Any]]] = {}
-        requested_vars = []
+        requested_vars: List[str] = []
         needs_derived_t2m = False
         needs_derived_dtr = False
+        t2m_aliases = {"2m_temperature", "t2m", "t2m_avg", "t2m_mean", "tavg", "temperature", "temp"}
+        dtr_aliases = {"dtr", "diurnal_range", "diurnal_temperature_range"}
 
         for v in variables:
             elem, conv, can_v = resolve_daily_variable(v)
             requested_vars.append(can_v)
-            if can_v in ["t2m", "t2m_avg", "tavg"]:
+            if can_v in t2m_aliases:
                 needs_derived_t2m = True
-            if can_v in ["dtr", "diurnal_range", "diurnal_temperature_range"]:
+            if can_v in dtr_aliases:
                 needs_derived_dtr = True
             if elem != "DTR":
                 elem_map[can_v] = (elem, conv)
 
-        # If t2m or dtr requested, ensure TMAX and TMIN are also fetched for auto-calculation
         if needs_derived_t2m or needs_derived_dtr:
-            if "t2m_max" not in elem_map and "tmax" not in elem_map:
+            has_tmax = any(elem == "TMAX" for elem, _ in elem_map.values())
+            has_tmin = any(elem == "TMIN" for elem, _ in elem_map.values())
+            if not has_tmax:
                 elem_map["_tmax_helper"] = ("TMAX", lambda x: x / 10.0)
-            if "t2m_min" not in elem_map and "tmin" not in elem_map:
+            if not has_tmin:
                 elem_map["_tmin_helper"] = ("TMIN", lambda x: x / 10.0)
 
-        raw_frames = []
+        raw_frames: List[pd.DataFrame] = []
         ncei_needed_stations: Set[str] = set()
+        s3_errors: Dict[str, BaseException] = {}
 
         if self.fetch_mode != "ncei":
             use_by_station = len(self.stations) <= self._BY_STATION_THRESHOLD
             if use_by_station:
-                async def _fetch_st(st, el):
+                async def _fetch_st(st: str, el: str) -> pd.DataFrame:
                     async with semaphore:
                         return await self._fetch_station_element(st, el)
 
                 tasks = [(_fetch_st(st, elem), v, st) for v, (elem, _) in elem_map.items() for st in self.stations]
                 results = await asyncio.gather(*(t[0] for t in tasks), return_exceptions=True)
 
-                fetched_stations = set()
+                fetched_stations: Set[str] = set()
                 for (_, v, st), res in zip(tasks, results):
+                    if isinstance(res, BaseException):
+                        s3_errors[st] = res
+                        continue
                     if isinstance(res, pd.DataFrame) and not res.empty:
-                        df = res.copy()
-                        df["variable"] = v
-                        df["DATA_VALUE"] = elem_map[v][1](pd.to_numeric(df["DATA_VALUE"], errors="coerce"))
-                        raw_frames.append(df)
+                        df_part = res.copy()
+                        df_part["variable"] = v
+                        df_part["DATA_VALUE"] = elem_map[v][1](pd.to_numeric(df_part["DATA_VALUE"], errors="coerce"))
+                        raw_frames.append(df_part)
                         fetched_stations.add(st)
 
                 ncei_needed_stations = set(self.stations) - fetched_stations
             else:
                 years = list(range(dt_start.year, dt_end.year + 1))
-                st_set = set(self.stations)
+                station_batches = [
+                    self.stations[i : i + self._BY_STATION_THRESHOLD]
+                    for i in range(0, len(self.stations), self._BY_STATION_THRESHOLD)
+                ]
 
-                async def _fetch_yr(yr, el):
+                async def _fetch_yr(yr: int, el: str, st_batch: List[str]) -> pd.DataFrame:
                     async with semaphore:
-                        return await self._fetch_year_element(yr, el)
+                        return await self._fetch_year_element(yr, el, stations=st_batch)
 
-                tasks = [(_fetch_yr(yr, elem), v) for v, (elem, _) in elem_map.items() for yr in years]
-                results = await asyncio.gather(*(t[0] for t in tasks), return_exceptions=True)
+                tasks_yr = [
+                    (_fetch_yr(yr, elem, st_batch), v, st_batch)
+                    for st_batch in station_batches
+                    for v, (elem, _) in elem_map.items()
+                    for yr in years
+                ]
+                results_yr = await asyncio.gather(*(t[0] for t in tasks_yr), return_exceptions=True)
 
-                for (_, v), res in zip(tasks, results):
+                for (_, v, st_batch), res in zip(tasks_yr, results_yr):
+                    if isinstance(res, BaseException):
+                        raise res
                     if isinstance(res, pd.DataFrame) and not res.empty:
-                        df = res[res["ID"].isin(st_set)].copy()
-                        if not df.empty:
-                            df["variable"] = v
-                            df["DATA_VALUE"] = elem_map[v][1](pd.to_numeric(df["DATA_VALUE"], errors="coerce"))
-                            raw_frames.append(df)
+                        st_set = set(st_batch)
+                        df_part = res[res["ID"].isin(st_set)].copy()
+                        if not df_part.empty:
+                            df_part["variable"] = v
+                            df_part["DATA_VALUE"] = elem_map[v][1](pd.to_numeric(df_part["DATA_VALUE"], errors="coerce"))
+                            raw_frames.append(df_part)
         else:
             ncei_needed_stations = set(self.stations)
 
-        # Fallback to NCEI CSV
         if ncei_needed_stations:
-            async def _fetch_ncei(st):
+            async def _fetch_ncei(st: str) -> pd.DataFrame:
                 async with semaphore:
                     return await self._fetch_ncei_station(st)
 
-            ncei_tasks = [(_fetch_ncei(st), st) for st in ncei_needed_stations]
+            ncei_list = sorted(ncei_needed_stations)
+            ncei_tasks = [(_fetch_ncei(st), st) for st in ncei_list]
             ncei_results = await asyncio.gather(*(t[0] for t in ncei_tasks), return_exceptions=True)
 
             for (_, st), res in zip(ncei_tasks, ncei_results):
+                if isinstance(res, BaseException):
+                    raise res
                 if isinstance(res, pd.DataFrame) and not res.empty:
-                    df = res.copy()
-                    df["DATE"] = df["DATE"].astype(str).str.replace("-", "")
+                    df_ncei = res.copy()
+                    df_ncei["DATE"] = df_ncei["DATE"].astype(str).str.replace("-", "", regex=False)
                     for v, (elem, unit_conv) in elem_map.items():
-                        if elem in df.columns:
+                        if elem in df_ncei.columns:
                             sub = pd.DataFrame()
-                            sub["ID"] = df["STATION"]
-                            sub["DATE"] = df["DATE"]
-                            sub["DATA_VALUE"] = unit_conv(pd.to_numeric(df[elem], errors="coerce"))
+                            sub["ID"] = df_ncei["STATION"]
+                            sub["DATE"] = df_ncei["DATE"]
+                            sub["DATA_VALUE"] = unit_conv(pd.to_numeric(df_ncei[elem], errors="coerce"))
                             flag_col = f"{elem}_ATTRIBUTES"
-                            if flag_col in df.columns:
-                                sub["Q_FLAG"] = df[flag_col].apply(_extract_q_flag)
+                            if flag_col in df_ncei.columns:
+                                sub["Q_FLAG"] = df_ncei[flag_col].apply(_extract_q_flag)
                             else:
                                 sub["Q_FLAG"] = ""
                             sub["variable"] = v
                             raw_frames.append(sub.dropna(subset=["DATA_VALUE"]))
+                elif st in s3_errors:
+                    raise s3_errors[st]
+        elif s3_errors:
+            first_err = next(iter(s3_errors.values()))
+            raise first_err
 
         if not raw_frames:
-            empty_long = pd.DataFrame(columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"])
+            empty_long = pd.DataFrame(
+                columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]
+            )
             if format.lower() == "wide":
                 return to_wide(empty_long, column_key=column_key)
             return empty_long
 
         df = pd.concat(raw_frames, ignore_index=True)
-        # Quality control flag filtering (empty or NaN passed all QC checks)
-        df = df[df["Q_FLAG"].isna() | (df["Q_FLAG"] == "") | (df["Q_FLAG"] == " ")]
+        df = df[df["Q_FLAG"].isna() | (df["Q_FLAG"] == "") | (df["Q_FLAG"] == " ")].copy()
         df["time"] = pd.to_datetime(df["DATE"].astype(str), format="%Y%m%d", errors="coerce")
-        df = df.dropna(subset=["time", "DATA_VALUE"])
+        df = df.dropna(subset=["time", "DATA_VALUE"]).copy()
+        if getattr(df["time"].dt, "tz", None) is not None:
+            df["time"] = df["time"].dt.tz_convert("UTC").dt.tz_localize(None)
 
-        df = df[(df["time"] >= dt_start) & (df["time"] <= dt_end)]
+        df = df[(df["time"] >= dt_start) & (df["time"] <= dt_end)].copy()
 
         meta = self.get_station_metadata(self.cache_dir)[["ID", "LAT", "LON", "ELEV"]].drop_duplicates("ID")
-        df = df.merge(meta, on="ID", how="left").rename(columns={
-            "LAT": "lat", "LON": "lon", "ELEV": "elev", "ID": "station", "DATA_VALUE": "observation"
-        })
+        df = df.merge(meta, on="ID", how="left").rename(
+            columns={"LAT": "lat", "LON": "lon", "ELEV": "elev", "ID": "station", "DATA_VALUE": "observation"}
+        )
 
-        # Smart automatic derivation of t2m from (tmax + tmin) / 2 if TAVG was unpopulated
+        # MW-35: Run quality control sanitization on raw elements BEFORE deriving t2m / dtr
+        df = clean_daily_dataframe(df, apply_qc=qc_active)
+        df = _deduplicate_long_observations(df)
+
+        tmax_var_names = [v for v, (el, _) in elem_map.items() if el == "TMAX"]
+        tmin_var_names = [v for v, (el, _) in elem_map.items() if el == "TMIN"]
+
+        # MW-35: Row-wise backfill of t2m where direct TAVG is absent or NaN
         if needs_derived_t2m:
-            target_t2m_name = next((v for v in requested_vars if v in ["t2m", "t2m_avg", "tavg"]), "t2m")
-            has_direct_tavg = not df[df["variable"] == target_t2m_name].empty
-            if not has_direct_tavg:
-                tmax_sub = df[df["variable"].isin(["t2m_max", "_tmax_helper", "tmax"])][["time", "station", "lat", "lon", "elev", "observation"]].rename(columns={"observation": "tmax_val"})
-                tmin_sub = df[df["variable"].isin(["t2m_min", "_tmin_helper", "tmin"])][["time", "station", "observation"]].rename(columns={"observation": "tmin_val"})
-                if not tmax_sub.empty and not tmin_sub.empty:
-                    derived = tmax_sub.merge(tmin_sub, on=["time", "station"], how="inner")
-                    derived["observation"] = (derived["tmax_val"] + derived["tmin_val"]) / 2.0
-                    derived["variable"] = target_t2m_name
-                    derived = derived[["time", "lat", "lon", "elev", "station", "observation", "variable"]]
+            target_t2m_name = next((v for v in requested_vars if v in t2m_aliases), "t2m")
+            tmax_sub = (
+                df[df["variable"].isin(tmax_var_names)][["time", "station", "lat", "lon", "elev", "observation"]]
+                .rename(columns={"observation": "tmax_val"})
+            )
+            tmin_sub = (
+                df[df["variable"].isin(tmin_var_names)][["time", "station", "observation"]]
+                .rename(columns={"observation": "tmin_val"})
+            )
+            if not tmax_sub.empty and not tmin_sub.empty:
+                derived = tmax_sub.merge(tmin_sub, on=["time", "station"], how="inner")
+                derived["observation"] = (derived["tmax_val"] + derived["tmin_val"]) / 2.0
+                derived["variable"] = target_t2m_name
+                derived = derived[["time", "lat", "lon", "elev", "station", "observation", "variable"]]
+
+                existing_tavg = df[df["variable"] == target_t2m_name][["time", "station"]].drop_duplicates()
+                if not existing_tavg.empty:
+                    derived = derived.merge(existing_tavg, on=["time", "station"], how="left", indicator=True)
+                    derived = derived[derived["_merge"] == "left_only"].drop(columns=["_merge"])
+
+                if not derived.empty:
                     df = pd.concat([df, derived], ignore_index=True)
 
-        # Smart automatic derivation of dtr (diurnal temperature range) from (tmax - tmin)
+        # MW-35: Derive DTR from QC-sanitized TMAX and TMIN
         if needs_derived_dtr:
-            target_dtr_name = next((v for v in requested_vars if v in ["dtr", "diurnal_range", "diurnal_temperature_range"]), "dtr")
-            tmax_sub = df[df["variable"].isin(["t2m_max", "_tmax_helper", "tmax"])][["time", "station", "lat", "lon", "elev", "observation"]].rename(columns={"observation": "tmax_val"})
-            tmin_sub = df[df["variable"].isin(["t2m_min", "_tmin_helper", "tmin"])][["time", "station", "observation"]].rename(columns={"observation": "tmin_val"})
+            target_dtr_name = next((v for v in requested_vars if v in dtr_aliases), "dtr")
+            tmax_sub = (
+                df[df["variable"].isin(tmax_var_names)][["time", "station", "lat", "lon", "elev", "observation"]]
+                .rename(columns={"observation": "tmax_val"})
+            )
+            tmin_sub = (
+                df[df["variable"].isin(tmin_var_names)][["time", "station", "observation"]]
+                .rename(columns={"observation": "tmin_val"})
+            )
             if not tmax_sub.empty and not tmin_sub.empty:
                 derived_dtr = tmax_sub.merge(tmin_sub, on=["time", "station"], how="inner")
                 derived_dtr["observation"] = derived_dtr["tmax_val"] - derived_dtr["tmin_val"]
                 derived_dtr["variable"] = target_dtr_name
                 derived_dtr = derived_dtr[["time", "lat", "lon", "elev", "station", "observation", "variable"]]
-                df = pd.concat([df, derived_dtr], ignore_index=True)
+                derived_dtr = clean_daily_dataframe(derived_dtr, apply_qc=qc_active)
+                if not derived_dtr.empty:
+                    df = pd.concat([df, derived_dtr], ignore_index=True)
 
-        # Remove internal helper variables
-        df = df[~df["variable"].str.startswith("_helper") & ~df["variable"].str.startswith("_tmax") & ~df["variable"].str.startswith("_tmin")].copy()
-
-        # If user did not directly ask for helper variables, filter down to requested variables
+        df = df[~df["variable"].astype(str).str.startswith("_")].copy()
         if requested_vars:
             df = df[df["variable"].isin(set(requested_vars))].copy()
 
-        # Quality control filtering
-        df = clean_daily_dataframe(df, apply_qc=qc_active)
+        df = _deduplicate_long_observations(df)
 
         if df.empty:
-            empty_long = pd.DataFrame(columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"])
+            empty_long = pd.DataFrame(
+                columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]
+            )
             if format.lower() == "wide":
                 return to_wide(empty_long, column_key=column_key)
             return empty_long
 
-        df["lat_lon"] = (
-            np.round(df["lat"], 3).astype(str)
-            + "_"
-            + np.round(df["lon"], 3).astype(str)
+        df["lat"] = pd.to_numeric(df["lat"], errors="coerce")
+        df["lon"] = pd.to_numeric(df["lon"], errors="coerce")
+        df["elev"] = pd.to_numeric(df["elev"], errors="coerce")
+        df["lat_lon"] = np.where(
+            df["lat"].notna() & df["lon"].notna(),
+            np.round(df["lat"], 3).astype(str) + "_" + np.round(df["lon"], 3).astype(str),
+            "nan_nan",
         )
-        long_df = df[["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]].reset_index(drop=True)
+        long_df = df[["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]].reset_index(
+            drop=True
+        )
 
         if format.lower() == "wide":
             return to_wide(long_df, column_key=column_key)
         return long_df
-
-    def fetch_sync(
-        self,
-        variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
-        format: str = "long",
-        column_key: str = "station",
-        apply_qc: Optional[bool] = None,
-    ) -> pd.DataFrame:
-        return self._run_async(self.fetch(variables, start_date, end_date, format=format, column_key=column_key, apply_qc=apply_qc))
-
-    def __call__(
-        self,
-        variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
-        format: str = "long",
-        column_key: str = "station",
-        apply_qc: Optional[bool] = None,
-    ) -> pd.DataFrame:
-        return self.fetch_sync(variables, start_date, end_date, format=format, column_key=column_key, apply_qc=apply_qc)
 
 
 # =====================================================================
 # 6. GHCN-Hourly Engine
 # =====================================================================
 
+
 class GHCNHourly(_GHCNBase):
+    """NOAA GHCN-Hourly ingestion engine (by-year Parquet/PSV + POR fallback)."""
+
     BASE_URL: str = "https://www.ncei.noaa.gov/oa/global-historical-climatology-network"
-    METADATA_URL: str = "https://www.ncei.noaa.gov/oa/global-historical-climatology-network/hourly/doc/ghcnh-station-list.csv"
-    COUNTRIES_URL: str = "https://www.ncei.noaa.gov/oa/global-historical-climatology-network/hourly/doc/ghcn-countries.txt"
+    METADATA_URL: str = (
+        "https://www.ncei.noaa.gov/oa/global-historical-climatology-network/hourly/doc/ghcnh-station-list.csv"
+    )
+    COUNTRIES_URL: str = (
+        "https://www.ncei.noaa.gov/oa/global-historical-climatology-network/hourly/doc/ghcn-countries.txt"
+    )
 
     def __init__(
         self,
-        stations: Optional[List[str]] = None,
+        stations: Optional[Sequence[str]] = None,
         region: Optional[str] = None,
         countries: Optional[Union[str, List[str]]] = None,
         country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
         cache_dir: str = "./ghcn_cache",
         verbose: bool = True,
         async_workers: int = 16,
@@ -1642,57 +1998,47 @@ class GHCNHourly(_GHCNBase):
         apply_qc: bool = True,
         min_year: Optional[int] = None,
         active_only: bool = False,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         self.cache_dir = cache_dir
         self.verbose = verbose
         self.async_workers = async_workers
         self.fetch_mode = fetch_mode or access_method
         self.access_method = (access_method or fetch_mode or "auto").lower()
         self.apply_qc = apply_qc
+        self.min_year = min_year
+        self.active_only = active_only
         os.makedirs(self.cache_dir, exist_ok=True)
 
         self.station_alias_map: Dict[str, str] = {}
         self.requested_stations = list(stations or [])
 
-        # Resolve direct station inputs (supports ICAO codes like HKJK, WMO IDs, or GHCN_IDs)
-        resolved_stations: List[str] = []
-        if stations:
+        resolved_stations: Optional[List[str]] = None
+        if stations is not None:
+            resolved_stations = []
             for s in stations:
                 canon_id, meta = self.resolve_station(s, cache_dir=cache_dir)
                 resolved_stations.append(canon_id)
-                self.station_alias_map[s.upper()] = canon_id
-                self.station_alias_map[canon_id] = s.upper()
+                self.station_alias_map[str(s).upper()] = canon_id
+                self.station_alias_map[canon_id] = str(s).upper()
                 if meta.get("icao"):
-                    self.station_alias_map[meta["icao"].upper()] = canon_id
+                    self.station_alias_map[str(meta["icao"]).upper()] = canon_id
 
-        selected_stations: Set[str] = set(resolved_stations)
-
-        # Dynamic African region / country / bounding box station discovery
-        if region or countries or country_codes:
-            african_df = self.get_african_stations(
-                region=region,
-                countries=countries,
-                country_codes=country_codes,
-                bounds=bounds,
-                cache_dir=cache_dir,
-                min_year=min_year,
-                active_only=active_only,
-            )
-            id_col = "ID" if "ID" in african_df.columns else "GHCN_ID"
-            selected_stations.update(african_df[id_col].dropna().tolist())
-        elif bounds is not None and not stations:
-            bbox_stations = self.get_stations_bbox(bounds, cache_dir=cache_dir)
-            selected_stations.update(bbox_stations)
-
-        self.stations = sorted(list(selected_stations))
+        self.stations = self._resolve_station_selection(
+            stations=resolved_stations,
+            region=region,
+            countries=countries,
+            country_codes=country_codes,
+            bounds=bounds,
+            cache_dir=cache_dir,
+            min_year=min_year,
+            active_only=active_only,
+        )
 
     @classmethod
     def resolve_station(cls, query: str, cache_dir: str = "./ghcn_cache") -> Tuple[str, Dict[str, Any]]:
         """
-        Resolve any station identifier (e.g. ICAO airport code 'HKJK', WMO '63686',
-        or canonical GHCNh ID 'KEI0000HKJK') to its official NOAA GHCN_ID.
-        Returns (canonical_ghcn_id, metadata_dict).
+        Resolve an ICAO airport code, WMO ID, or GHCN_ID to its official NOAA GHCN_ID.
         """
         clean = str(query).strip().upper()
         if clean.startswith("GHCNH_"):
@@ -1705,7 +2051,6 @@ class GHCNHourly(_GHCNBase):
 
         id_col = "ID" if "ID" in meta.columns else "GHCN_ID"
 
-        # 1. Direct GHCN_ID / ID match
         m = meta[meta[id_col].astype(str).str.upper() == clean]
         if not m.empty:
             row = m.iloc[0]
@@ -1715,7 +2060,6 @@ class GHCNHourly(_GHCNBase):
                 "wmo": str(row.get("WMO_ID", "")),
             }
 
-        # 2. ICAO airport code match (e.g. HKJK, HKNW, HKMO, HKEL)
         if "ICAO" in meta.columns:
             m = meta[meta["ICAO"].astype(str).str.upper() == clean]
             if not m.empty:
@@ -1726,7 +2070,6 @@ class GHCNHourly(_GHCNBase):
                     "wmo": str(row.get("WMO_ID", "")),
                 }
 
-        # 3. WMO ID match
         if "WMO_ID" in meta.columns:
             clean_wmo = clean.replace(".0", "")
             m = meta[meta["WMO_ID"].astype(str).str.strip().str.replace(".0", "", regex=False) == clean_wmo]
@@ -1738,7 +2081,6 @@ class GHCNHourly(_GHCNBase):
                     "wmo": str(row.get("WMO_ID", "")),
                 }
 
-        # 4. Partial suffix match (e.g. ID ends with clean query)
         m = meta[meta[id_col].astype(str).str.upper().str.endswith(clean)]
         if not m.empty:
             row = m.iloc[0]
@@ -1752,66 +2094,40 @@ class GHCNHourly(_GHCNBase):
 
     @classmethod
     def get_station_metadata(cls, cache_dir: str = "./ghcn_cache") -> pd.DataFrame:
-        """Load and cache official NOAA GHCN-Hourly station list."""
+        """Load and atomically cache official NOAA GHCN-Hourly station list."""
         os.makedirs(cache_dir, exist_ok=True)
         meta_path = os.path.join(cache_dir, "ghcnh-station-list.csv")
 
         if not os.path.exists(meta_path) or os.path.getsize(meta_path) == 0:
-            req = urllib.request.Request(cls.METADATA_URL, headers={"User-Agent": "MasharikiWeather/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                with open(meta_path, "wb") as f:
-                    f.write(resp.read())
+            payload = http_get_bytes(cls.METADATA_URL, timeout=30.0, max_retries=3)
+            atomic_write_file(payload, meta_path)
 
         df = pd.read_csv(meta_path)
         col_rename = {
-            "GHCN_ID": "ID", "Station_ID": "ID",
-            "NAME": "NAME", "Station_name": "NAME",
-            "LATITUDE": "LAT", "Latitude": "LAT",
-            "LONGITUDE": "LON", "Longitude": "LON",
-            "ELEVATION": "ELEV", "Elevation": "ELEV",
+            "GHCN_ID": "ID",
+            "Station_ID": "ID",
+            "NAME": "NAME",
+            "Station_name": "NAME",
+            "LATITUDE": "LAT",
+            "Latitude": "LAT",
+            "LONGITUDE": "LON",
+            "Longitude": "LON",
+            "ELEVATION": "ELEV",
+            "Elevation": "ELEV",
         }
         for old_c, new_c in col_rename.items():
             if old_c in df.columns and new_c not in df.columns:
                 df[new_c] = df[old_c]
-        if "LAT" not in df.columns and "LATITUDE" in df.columns:
-            df["LAT"] = df["LATITUDE"]
-        if "LON" not in df.columns and "LONGITUDE" in df.columns:
-            df["LON"] = df["LONGITUDE"]
-        if "ELEV" not in df.columns and "ELEVATION" in df.columns:
-            df["ELEV"] = df["ELEVATION"]
-        if "ID" not in df.columns and "GHCN_ID" in df.columns:
-            df["ID"] = df["GHCN_ID"]
 
         df["LAT"] = pd.to_numeric(df["LAT"], errors="coerce")
         df["LON"] = pd.to_numeric(df["LON"], errors="coerce")
         df["ELEV"] = pd.to_numeric(df["ELEV"], errors="coerce")
 
         if "ISO_CODE" in df.columns:
-            df["country_code"] = df["ISO_CODE"].fillna(df["ID"].str[:2])
+            df["country_code"] = df["ISO_CODE"].fillna(df["ID"].astype(str).str[:2])
         else:
-            df["country_code"] = df["ID"].str[:2]
+            df["country_code"] = df["ID"].astype(str).str[:2]
         return df
-
-    @classmethod
-    def get_stations_bbox(
-        cls,
-        bounds: Union[Dict[str, float], Tuple[float, float, float, float]],
-        cache_dir: str = "./ghcn_cache",
-    ) -> List[str]:
-        if isinstance(bounds, dict):
-            min_lat, max_lat = bounds["min_lat"], bounds["max_lat"]
-            min_lon, max_lon = bounds["min_lon"], bounds["max_lon"]
-        else:
-            min_lat, min_lon, max_lat, max_lon = bounds
-
-        meta = cls.get_station_metadata(cache_dir)
-        sub = meta[
-            (meta["LAT"] >= min_lat)
-            & (meta["LAT"] <= max_lat)
-            & (meta["LON"] >= min_lon)
-            & (meta["LON"] <= max_lon)
-        ]
-        return sub["ID"].tolist()
 
     @classmethod
     def get_stations(
@@ -1819,23 +2135,24 @@ class GHCNHourly(_GHCNBase):
         region: Optional[str] = None,
         countries: Optional[Union[str, List[str]]] = None,
         country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
+        bounds: Optional[Union[SpatialBoundingBox, Dict[str, float], Sequence[float], str]] = None,
         cache_dir: str = "./ghcn_cache",
-        active_only: bool = False,
+        include_inventory: bool = True,
         min_year: Optional[int] = None,
-        **kwargs,
+        active_only: bool = False,
+        **kwargs: Any,
     ) -> pd.DataFrame:
         """
-        Dynamically discover and filter GHCN-Hourly stations worldwide or by region.
-        Supports global presets ('europe', 'north_america', 'south_america', 'asia', 'oceania', 'africa'),
-        country names (e.g. 'Netherlands', 'Germany', 'Kenya'), or NOAA country codes.
+        Discover and filter GHCN-Hourly stations worldwide or by region.
+        Applies ``active_only`` / ``min_year`` when lifecycle end-year columns
+        are present, or emits a warning when the hourly catalog lacks them.
         """
         meta = cls.get_station_metadata(cache_dir=cache_dir).copy()
         if "country_code" not in meta.columns:
             if "ISO_CODE" in meta.columns:
-                meta["country_code"] = meta["ISO_CODE"].fillna(meta["ID"].str[:2])
+                meta["country_code"] = meta["ISO_CODE"].fillna(meta["ID"].astype(str).str[:2])
             else:
-                meta["country_code"] = meta["ID"].str[:2]
+                meta["country_code"] = meta["ID"].astype(str).str[:2]
 
         country_meta = GHCNDaily.get_country_metadata(cache_dir=cache_dir)
 
@@ -1862,28 +2179,28 @@ class GHCNHourly(_GHCNBase):
                     target_codes.add(c_clean.upper())
                 else:
                     c_low = c_clean.lower()
-                    matched = country_meta[
-                        country_meta["country_name"].str.lower().str.contains(c_low, regex=False)
-                    ]
-                    if not matched.empty:
-                        target_codes.update(matched["country_code"].tolist())
-                    matched_ids = meta[meta["NAME"].astype(str).str.upper().str.contains(c_clean.upper(), regex=False)]["ID"].tolist()
-                    target_codes.update([m[:2] for m in matched_ids])
+                    if not country_meta.empty:
+                        matched = country_meta[
+                            country_meta["country_name"].str.lower().str.contains(c_low, regex=False)
+                        ]
+                        if not matched.empty:
+                            target_codes.update(matched["country_code"].tolist())
+                    matched_ids = meta[
+                        meta["NAME"].astype(str).str.upper().str.contains(c_clean.upper(), regex=False)
+                    ]["ID"].tolist()
+                    target_codes.update([str(m)[:2] for m in matched_ids])
 
         if target_codes:
             iso_col = meta["ISO_CODE"] if "ISO_CODE" in meta.columns else pd.Series(index=meta.index, dtype=str)
             meta = meta[
                 meta["country_code"].isin(target_codes)
-                | meta["ID"].str[:2].isin(target_codes)
+                | meta["ID"].astype(str).str[:2].isin(target_codes)
                 | iso_col.isin(target_codes)
             ].copy()
 
-        if bounds is not None:
-            if isinstance(bounds, dict):
-                min_lat, max_lat = bounds["min_lat"], bounds["max_lat"]
-                min_lon, max_lon = bounds["min_lon"], bounds["max_lon"]
-            else:
-                min_lat, min_lon, max_lat, max_lon = bounds
+        parsed_bounds = _parse_ghcn_bounds(bounds)
+        if parsed_bounds is not None:
+            min_lat, max_lat, min_lon, max_lon = parsed_bounds
             meta = meta[
                 (meta["LAT"] >= min_lat)
                 & (meta["LAT"] <= max_lat)
@@ -1891,371 +2208,322 @@ class GHCNHourly(_GHCNBase):
                 & (meta["LON"] <= max_lon)
             ].copy()
 
-        return meta.reset_index(drop=True)
+        effective_min_year = (min_year if min_year is not None else 2020) if active_only else min_year
+        if effective_min_year is not None:
+            end_yr_col = next(
+                (
+                    col
+                    for col in ("last_year", "LAST_YEAR", "end_year", "END_YEAR", "POR_END", "END_DATE")
+                    if col in meta.columns
+                ),
+                None,
+            )
+            if end_yr_col is not None:
+                raw_vals = meta[end_yr_col]
+                numeric_yr = pd.to_numeric(raw_vals, errors="coerce")
+                if numeric_yr.isna().all():
+                    dt_vals = pd.to_datetime(raw_vals, errors="coerce")
+                    numeric_yr = dt_vals.dt.year
+                meta = meta[numeric_yr >= effective_min_year].copy()
+            else:
+                msg = (
+                    "GHCN-Hourly station catalog lacks lifecycle end-year columns; "
+                    f"active_only={active_only} / min_year={min_year} filter cannot be applied."
+                )
+                logger.warning(msg)
+                warnings.warn(msg, UserWarning, stacklevel=2)
 
-    @classmethod
-    def get_african_stations(
-        cls,
-        region: Optional[str] = None,
-        countries: Optional[Union[str, List[str]]] = None,
-        country_codes: Optional[Union[str, List[str]]] = None,
-        bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-        cache_dir: str = "./ghcn_cache",
-        active_only: bool = False,
-        min_year: Optional[int] = None,
-        **kwargs,
-    ) -> pd.DataFrame:
-        """
-        Dynamically discover African GHCN-Hourly stations across East, West, North, Southern, and Central Africa.
-        Defaults to all Africa if no regional filters are provided.
-        """
-        if region is None and countries is None and country_codes is None and bounds is None:
-            region = "africa"
-        return cls.get_stations(
-            region=region,
-            countries=countries,
-            country_codes=country_codes,
-            bounds=bounds,
-            cache_dir=cache_dir,
-            active_only=active_only,
-            min_year=min_year,
-            **kwargs,
-        )
+        return meta.reset_index(drop=True)
 
     async def _fetch_station_year(self, station: str, year: int, access_method: str = "auto") -> pd.DataFrame:
         """
         Fetch hourly observations for a station in a specific year.
-        Supports by-year Parquet and by-year PSV with local caching.
+        Supports by-year Parquet and by-year PSV with atomic local caching.
         """
         cache_pq = os.path.join(self.cache_dir, f"h_{station}_{year}.parquet")
         cache_psv = os.path.join(self.cache_dir, f"h_{station}_{year}.psv")
         max_age = _MUTABLE_CACHE_MAX_AGE_S if year >= datetime.now().year else None
 
-        # Check local cache
         if _is_cache_fresh(cache_pq, max_age_s=max_age):
             try:
                 return await asyncio.to_thread(pd.read_parquet, cache_pq)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCNh parquet cache %s (%s); re-fetching.", cache_pq, exc)
         if _is_cache_fresh(cache_psv, max_age_s=max_age):
             try:
                 return await asyncio.to_thread(pd.read_csv, cache_psv, sep="|", low_memory=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCNh PSV cache %s (%s); re-fetching.", cache_psv, exc)
 
-        # Build list of URLs to try
         pq_url = f"{self.BASE_URL}/hourly/access/by-year/{year}/parquet/GHCNh_{station}_{year}.parquet"
         psv_url = f"{self.BASE_URL}/hourly/access/by-year/{year}/psv/GHCNh_{station}_{year}.psv"
 
-        if access_method in ["by_year_psv", "psv"]:
+        if access_method in ("by_year_psv", "psv"):
             urls_to_try = [(psv_url, False)]
-        elif access_method in ["by_year_parquet", "parquet"]:
+        elif access_method in ("by_year_parquet", "parquet"):
             urls_to_try = [(pq_url, True)]
-        else:  # "auto" or "by_year"
-            if HAS_PYARROW:
-                urls_to_try = [(pq_url, True), (psv_url, False)]
-            else:
-                urls_to_try = [(psv_url, False), (pq_url, True)]
+        else:
+            urls_to_try = [(pq_url, True), (psv_url, False)] if HAS_PYARROW else [(psv_url, False), (pq_url, True)]
 
-        def _fetch_sync():
+        def _fetch_sync() -> pd.DataFrame:
+            last_transient_err: Optional[Exception] = None
             for url, is_parquet in urls_to_try:
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        data = resp.read()
-                    if data:
-                        if is_parquet:
-                            try:
-                                return pd.read_parquet(io.BytesIO(data))
-                            except Exception:
-                                continue
-                        else:
-                            return pd.read_csv(io.BytesIO(data), sep="|", low_memory=False)
-                except Exception:
+                    data = http_get_bytes(url, timeout=30.0, max_retries=3)
+                except Exception as exc:
+                    if _is_http_404(exc):
+                        continue
+                    last_transient_err = exc
                     continue
+
+                if not data:
+                    continue
+
+                if is_parquet:
+                    try:
+                        return pd.read_parquet(io.BytesIO(data))
+                    except Exception as exc:
+                        logger.warning("Failed decoding GHCNh Parquet from %s (%s)", url, exc)
+                        last_transient_err = exc
+                        continue
+                else:
+                    return pd.read_csv(io.BytesIO(data), sep="|", low_memory=False)
+
+            if last_transient_err is not None:
+                raise last_transient_err
             return pd.DataFrame()
 
         df = await asyncio.to_thread(_fetch_sync)
         if not df.empty:
-            def _write_cache():
-                saved = False
+            def _write_cache() -> None:
                 if HAS_PYARROW:
                     try:
-                        df.to_parquet(cache_pq, index=False)
-                        saved = True
+                        atomic_write_parquet(df, cache_pq, index=False)
+                        return
                     except Exception:
                         pass
-                if not saved:
-                    try:
-                        df.to_csv(cache_psv, sep="|", index=False)
-                    except Exception:
-                        pass
+                atomic_write_file(lambda p: df.to_csv(p, sep="|", index=False), cache_psv)
+
             await asyncio.to_thread(_write_cache)
         return df
 
     async def _fetch_station_por(self, station: str) -> pd.DataFrame:
-        """
-        Fetch complete Period-of-Record (POR) hourly telemetry for a station.
-        Uses NCEI by-station access endpoint:
-        hourly/access/by-station/GHCNh_{station}_por.psv
-        """
+        """Fetch Period-of-Record hourly telemetry via NCEI by-station PSV endpoint."""
         cache_pq = os.path.join(self.cache_dir, f"h_por_{station}.parquet")
         cache_psv = os.path.join(self.cache_dir, f"h_por_{station}.psv")
 
-        # Check local cache
         if _is_cache_fresh(cache_pq, max_age_s=_MUTABLE_CACHE_MAX_AGE_S):
             try:
                 return await asyncio.to_thread(pd.read_parquet, cache_pq)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCNh POR parquet cache %s (%s); re-fetching.", cache_pq, exc)
         if _is_cache_fresh(cache_psv, max_age_s=_MUTABLE_CACHE_MAX_AGE_S):
             try:
                 return await asyncio.to_thread(pd.read_csv, cache_psv, sep="|", low_memory=False)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Corrupt GHCNh POR PSV cache %s (%s); re-fetching.", cache_psv, exc)
 
         url = f"{self.BASE_URL}/hourly/access/by-station/GHCNh_{station}_por.psv"
-
-        def _fetch_por_sync():
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "MasharikiWeather/1.0"})
-                with urllib.request.urlopen(req, timeout=90) as resp:
-                    return pd.read_csv(resp, sep="|", low_memory=False)
-            except Exception:
+        try:
+            data = await asyncio.to_thread(http_get_bytes, url, timeout=90.0, max_retries=3)
+        except Exception as exc:
+            if _is_http_404(exc):
                 return pd.DataFrame()
+            raise
 
-        df = await asyncio.to_thread(_fetch_por_sync)
+        if not data:
+            return pd.DataFrame()
+
+        df = await asyncio.to_thread(pd.read_csv, io.BytesIO(data), sep="|", low_memory=False)
         if not df.empty:
-            def _write_cache():
-                saved = False
+            def _write_cache() -> None:
                 if HAS_PYARROW:
                     try:
-                        df.to_parquet(cache_pq, index=False)
-                        saved = True
+                        atomic_write_parquet(df, cache_pq, index=False)
+                        return
                     except Exception:
                         pass
-                if not saved:
-                    try:
-                        df.to_csv(cache_psv, sep="|", index=False)
-                    except Exception:
-                        pass
+                atomic_write_file(lambda p: df.to_csv(p, sep="|", index=False), cache_psv)
+
             await asyncio.to_thread(_write_cache)
         return df
 
-    async def fetch(
+    async def _fetch(
         self,
         variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, datetime, pd.Timestamp]] = None,
         format: str = "long",
         column_key: str = "station",
         apply_qc: Optional[bool] = None,
         access_method: Optional[str] = None,
     ) -> pd.DataFrame:
         """
-        Fetch hourly observations across configured stations.
+        Internal async fetch of GHCN-Hourly observations across configured stations.
 
-        Parameters
-        ----------
-        variables : list of str
-            Hourly fields to query (e.g. ['t2m', 'dew_point', 'rh', 'ws10m', 'wd', 'tp']).
-        start_date : str or datetime, optional
-            Start date ('YYYY-MM-DD'). Default '2020-01-01'.
-        end_date : str or datetime, optional
-            End date ('YYYY-MM-DD'). Default today.
-        format : str, default 'long'
-            'long' (Earth2Studio schema) or 'wide' (Date x Stations matrix).
-        column_key : str, default 'station'
-            Header name in wide format ('station' or 'lat_lon').
-        apply_qc : bool, optional
-            Whether to sanitize unphysical artifacts.
-        access_method : str, optional
-            Ingestion method:
-            - 'auto' (default): by-year Parquet with PSV and by-station fallbacks
-            - 'by_year' / 'by_year_parquet': NOAA annual Parquet slices
-            - 'by_year_psv': NOAA annual pipe-separated values
-            - 'by_station' / 'by_station_psv': NOAA full period-of-record (POR)
+        Applies companion ``*_Quality_Code`` filtering and plausibility checks prior
+        to deriving wind components and relative humidity.
+
+        Shape contract:
+        - ``format="long"``: ``(N_records, 8+)`` with tz-naive UTC ``time``.
+        - ``format="wide"``: ``(T_timestamps, N_stations * C_vars)`` with tz-naive
+          UTC ``time`` index and 2-level ``MultiIndex(['station_id', 'parameter'])``.
         """
         if not self.stations:
             raise ValueError("No stations configured.")
 
         method = (access_method or self.access_method or "auto").lower()
         qc_active = self.apply_qc if apply_qc is None else apply_qc
-        dt_start = pd.to_datetime(start_date) if start_date else pd.to_datetime("2020-01-01")
-        if end_date:
-            dt_end = pd.to_datetime(end_date)
-            if isinstance(end_date, str) and len(end_date.strip()) <= 10:
-                dt_end = dt_end.replace(hour=23, minute=59, second=59)
+        raw_start = start_date if start_date is not None else "2020-01-01"
+        if end_date is not None:
+            dt_start, dt_end = parse_date_bounds(raw_start, end_date, inclusive_date_only=True)
         else:
-            dt_end = datetime.now()
+            dt_start = parse_utc_naive(raw_start)
+            dt_end = parse_utc_naive(pd.Timestamp.now("UTC"))
         years = list(range(dt_start.year, dt_end.year + 1))
 
         semaphore = asyncio.Semaphore(self.async_workers)
-        frames = []
+        frames: List[pd.DataFrame] = []
 
-        if method in ["by_station", "by_station_psv"]:
-            async def _bounded_por(st):
+        if method in ("by_station", "by_station_psv"):
+            async def _bounded_por(st: str) -> pd.DataFrame:
                 async with semaphore:
                     return await self._fetch_station_por(st)
 
             tasks = [(_bounded_por(st), st) for st in self.stations]
             results = await asyncio.gather(*(t[0] for t in tasks), return_exceptions=True)
-            frames = [r for r in results if isinstance(r, pd.DataFrame) and not r.empty]
+            for res in results:
+                if isinstance(res, BaseException):
+                    raise res
+                if isinstance(res, pd.DataFrame) and not res.empty:
+                    frames.append(res)
         else:
-            async def _bounded_year(st, yr):
+            async def _bounded_year(st: str, yr: int) -> pd.DataFrame:
                 async with semaphore:
                     return await self._fetch_station_year(st, yr, access_method=method)
 
-            tasks = [(_bounded_year(st, yr), st) for st in self.stations for yr in years]
-            results = await asyncio.gather(*(t[0] for t in tasks), return_exceptions=True)
-            frames = [r for r in results if isinstance(r, pd.DataFrame) and not r.empty]
+            tasks_yr = [(_bounded_year(st, yr), st) for st in self.stations for yr in years]
+            results_yr = await asyncio.gather(*(t[0] for t in tasks_yr), return_exceptions=True)
+            year_errors: Dict[str, BaseException] = {}
+            for (_, st), res in zip(tasks_yr, results_yr):
+                if isinstance(res, BaseException):
+                    year_errors[st] = res
+                    continue
+                if isinstance(res, pd.DataFrame) and not res.empty:
+                    frames.append(res)
 
-            # In auto mode, if any stations yielded no records, fallback to by-station POR
             if method == "auto":
-                seen_stations = {r["STATION"].iloc[0] for r in frames if "STATION" in r.columns and not r.empty}
+                seen_stations = {
+                    str(r["STATION"].iloc[0])
+                    for r in frames
+                    if "STATION" in r.columns and not r.empty
+                }
                 missing_stations = set(self.stations) - seen_stations
                 if missing_stations:
-                    async def _fallback_por(st):
+                    async def _fallback_por(st: str) -> pd.DataFrame:
                         async with semaphore:
                             return await self._fetch_station_por(st)
 
-                    por_tasks = [(_fallback_por(st), st) for st in missing_stations]
+                    por_tasks = [(_fallback_por(st), st) for st in sorted(missing_stations)]
                     por_results = await asyncio.gather(*(t[0] for t in por_tasks), return_exceptions=True)
-                    for r in por_results:
-                        if isinstance(r, pd.DataFrame) and not r.empty:
-                            frames.append(r)
+                    for (_, st), res in zip(por_tasks, por_results):
+                        if isinstance(res, BaseException):
+                            raise res
+                        if isinstance(res, pd.DataFrame) and not res.empty:
+                            frames.append(res)
+            elif year_errors:
+                raise next(iter(year_errors.values()))
 
         if not frames:
-            empty_long = pd.DataFrame(columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"])
+            empty_long = pd.DataFrame(
+                columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]
+            )
             if format.lower() == "wide":
                 return to_wide(empty_long, column_key=column_key)
             return empty_long
 
         df = pd.concat(frames, ignore_index=True)
-        df["DATE"] = pd.to_datetime(df["DATE"])
-        df = df[(df["DATE"] >= dt_start) & (df["DATE"] <= dt_end)]
+        parsed_dates = pd.to_datetime(df["DATE"], utc=True, errors="coerce")
+        df["DATE"] = parsed_dates.dt.tz_convert("UTC").dt.tz_localize(None)
+        df = df.dropna(subset=["DATE"]).copy()
+        df = df[(df["DATE"] >= dt_start) & (df["DATE"] <= dt_end)].copy()
 
-        # Apply meteorological quality control sanitization to raw fields
+        # Filter companion *_Quality_Code flags and plausibility bounds BEFORE derived variables
         df = clean_hourly_dataframe(df, apply_qc=qc_active)
 
-        # Vectorized wind vector decomposition
         if "wind_direction" in df.columns and "wind_speed" in df.columns:
             rad = np.radians(pd.to_numeric(df["wind_direction"], errors="coerce"))
             ws = pd.to_numeric(df["wind_speed"], errors="coerce")
             df["u10m"] = -np.sin(rad) * ws
             df["v10m"] = -np.cos(rad) * ws
 
-        # Derive relative humidity if requested or possible
-        needs_rh = any(resolve_hourly_variable(v)[2] in ["rh", "relative_humidity"] for v in variables)
+        needs_rh = any(resolve_hourly_variable(v)[2] in {"rh", "relative_humidity"} for v in variables)
         if needs_rh:
             if "relative_humidity" not in df.columns or df["relative_humidity"].isna().all():
                 if "temperature" in df.columns and "dew_point_temperature" in df.columns:
-                    df["relative_humidity"] = calculate_relative_humidity(df["temperature"], df["dew_point_temperature"])
+                    df["relative_humidity"] = calculate_relative_humidity(
+                        df["temperature"], df["dew_point_temperature"]
+                    )
 
-        # Melt requested variables to long standard schema
-        long_frames = []
+        for coord_col in ("LATITUDE", "LONGITUDE", "ELEVATION"):
+            if coord_col not in df.columns:
+                df[coord_col] = np.nan
+            else:
+                df[coord_col] = pd.to_numeric(df[coord_col], errors="coerce")
+
+        long_frames: List[pd.DataFrame] = []
         for v in variables:
-            col_name, _, can_v = resolve_hourly_variable(v)
+            col_name, unit_conv, can_v = resolve_hourly_variable(v)
             target_col = col_name if col_name in df.columns else (can_v if can_v in df.columns else None)
             if target_col is not None and target_col in df.columns:
                 sub = df[["DATE", "LATITUDE", "LONGITUDE", "ELEVATION", "STATION", target_col]].copy()
-                sub = sub.rename(columns={
-                    "DATE": "time", "LATITUDE": "lat", "LONGITUDE": "lon",
-                    "ELEVATION": "elev", "STATION": "station", target_col: "observation"
-                })
-                sub["observation"] = pd.to_numeric(sub["observation"], errors="coerce")
+                sub = sub.rename(
+                    columns={
+                        "DATE": "time",
+                        "LATITUDE": "lat",
+                        "LONGITUDE": "lon",
+                        "ELEVATION": "elev",
+                        "STATION": "station",
+                        target_col: "observation",
+                    }
+                )
+                sub["observation"] = unit_conv(pd.to_numeric(sub["observation"], errors="coerce"))
                 sub["variable"] = can_v
                 long_frames.append(sub.dropna(subset=["observation"]))
 
         if not long_frames:
-            empty_long = pd.DataFrame(columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"])
+            empty_long = pd.DataFrame(
+                columns=["time", "lat", "lon", "elev", "station", "observation", "variable", "lat_lon"]
+            )
             if format.lower() == "wide":
                 return to_wide(empty_long, column_key=column_key)
             return empty_long
 
         res_df = pd.concat(long_frames, ignore_index=True).reset_index(drop=True)
-        res_df["lat_lon"] = (
-            np.round(res_df["lat"], 3).astype(str)
-            + "_"
-            + np.round(res_df["lon"], 3).astype(str)
+        res_df["lat"] = pd.to_numeric(res_df["lat"], errors="coerce")
+        res_df["lon"] = pd.to_numeric(res_df["lon"], errors="coerce")
+        res_df["elev"] = pd.to_numeric(res_df["elev"], errors="coerce")
+        res_df["lat_lon"] = np.where(
+            res_df["lat"].notna() & res_df["lon"].notna(),
+            np.round(res_df["lat"], 3).astype(str) + "_" + np.round(res_df["lon"], 3).astype(str),
+            "nan_nan",
         )
 
-        # Store canonical ID and alias metadata
-        res_df.attrs["station_aliases"] = self.station_alias_map
         res_df["ghcn_id"] = res_df["station"]
-
-        # If user queried using specific aliases (e.g. HKJK, HKNW), map station label accordingly
         if self.station_alias_map:
             res_df["station"] = res_df["station"].apply(lambda s: self.station_alias_map.get(s, s))
+
+        res_df = _deduplicate_long_observations(res_df)
+        res_df.attrs["station_aliases"] = self.station_alias_map
 
         if format.lower() == "wide":
             return to_wide(res_df, column_key=column_key)
         return res_df
 
-    def fetch_sync(
-        self,
-        variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
-        format: str = "long",
-        column_key: str = "station",
-        apply_qc: Optional[bool] = None,
-        access_method: Optional[str] = None,
-    ) -> pd.DataFrame:
-        return self._run_async(
-            self.fetch(
-                variables,
-                start_date,
-                end_date,
-                format=format,
-                column_key=column_key,
-                apply_qc=apply_qc,
-                access_method=access_method,
-            )
-        )
-
-    def __call__(
-        self,
-        variables: List[str],
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
-        format: str = "long",
-        column_key: str = "station",
-        apply_qc: Optional[bool] = None,
-        access_method: Optional[str] = None,
-    ) -> pd.DataFrame:
-        return self.fetch_sync(
-            variables,
-            start_date,
-            end_date,
-            format=format,
-            column_key=column_key,
-            apply_qc=apply_qc,
-            access_method=access_method,
-        )
-
 
 # =====================================================================
-# 7. Geostatistical, Wide Reshaping, and Alignment Helpers
+# 7. Canonical Wide Reshaping
 # =====================================================================
-
-def haversine_distance(
-    lat1: np.ndarray,
-    lon1: np.ndarray,
-    lat2: np.ndarray,
-    lon2: np.ndarray,
-) -> np.ndarray:
-    """Computes pairwise great-circle distance between coordinates in kilometers."""
-    R = 6371.0  # Earth's radius in kilometers
-    phi1, phi2 = np.radians(lat1), np.radians(lat2)
-    dphi = np.radians(lat2 - lat1)
-    dlambda = np.radians(lon2 - lon1)
-
-    a = (
-        np.sin(dphi / 2.0) ** 2
-        + np.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2.0) ** 2
-    )
-    return 2.0 * R * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
 
 def to_wide(
@@ -2263,843 +2531,360 @@ def to_wide(
     index_col: str = "time",
     column_key: str = "station",
     value_col: str = "observation",
-    aggfunc: Any = "mean",
+    aggfunc: Any = None,
 ) -> pd.DataFrame:
     """
-    Converts a long observation DataFrame into a wide pivot table
-    indexed by timestamp and columnized by station or lat_lon.
+    Pivot a long observation DataFrame into a canonical 2-level MultiIndex table.
+
+    Shape contract:
+    - Input: ``(N_records, >=4)`` with temporal, station, variable/parameter, and value columns.
+    - Output: ``(T_timestamps, N_stations * C_parameters)`` with tz-naive UTC
+      ``DatetimeIndex`` named ``'time'`` and 2-level column ``MultiIndex``
+      with level names ``['station_id', 'parameter']``.
     """
-    if df.empty:
-        return pd.DataFrame()
+    empty_wide = pd.DataFrame(
+        index=pd.DatetimeIndex([], name="time"),
+        columns=pd.MultiIndex.from_arrays([[], []], names=["station_id", "parameter"]),
+    )
+    if df is None or df.empty:
+        return empty_wide
 
     df_clean = df.copy()
     if index_col not in df_clean.columns and "date" in df_clean.columns:
         index_col = "date"
-    df_clean[index_col] = pd.to_datetime(df_clean[index_col])
+    if index_col not in df_clean.columns:
+        return empty_wide
 
-    col_target = "lat_lon" if column_key == "lat_lon" and "lat_lon" in df_clean.columns else "station"
-    if col_target not in df_clean.columns and "station_id" in df_clean.columns:
+    t_utc = pd.to_datetime(df_clean[index_col], utc=True, errors="coerce")
+    df_clean["time"] = t_utc.dt.tz_convert("UTC").dt.tz_localize(None)
+    df_clean = df_clean.dropna(subset=["time"]).copy()
+    if df_clean.empty:
+        return empty_wide
+
+    if column_key == "lat_lon" and "lat_lon" in df_clean.columns:
+        col_target = "lat_lon"
+    elif "station_id" in df_clean.columns:
         col_target = "station_id"
+    elif "station" in df_clean.columns:
+        col_target = "station"
+    else:
+        return empty_wide
+
+    var_col = "variable" if "variable" in df_clean.columns else ("parameter" if "parameter" in df_clean.columns else None)
+    val_col = value_col if value_col in df_clean.columns else ("value" if "value" in df_clean.columns else df_clean.columns[-1])
+
+    if var_col is None:
+        df_clean["_param"] = "value"
+        var_col = "_param"
+
+    df_clean[col_target] = df_clean[col_target].astype(str)
+    df_clean[var_col] = df_clean[var_col].astype(str)
 
     if isinstance(aggfunc, dict):
-        res_dict = {}
+        parts: List[pd.DataFrame] = []
         for var_name, func in aggfunc.items():
-            sub_df = df_clean[df_clean["variable"] == var_name] if "variable" in df_clean.columns else df_clean
+            sub_df = df_clean[df_clean[var_col] == var_name]
             if not sub_df.empty:
-                res_dict[var_name] = to_wide(
-                    sub_df, index_col=index_col, column_key=column_key, value_col=value_col, aggfunc=func
+                parts.append(
+                    to_wide(sub_df, index_col="time", column_key=column_key, value_col=val_col, aggfunc=func)
                 )
-            else:
-                res_dict[var_name] = pd.DataFrame()
-        return res_dict
-
-    if "variable" in df_clean.columns and df_clean["variable"].nunique() > 1:
-        wide = df_clean.pivot_table(
-            index=index_col,
-            columns=[col_target, "variable"],
-            values=value_col,
-            aggfunc=aggfunc,
-        )
-    else:
-        wide = df_clean.pivot_table(
-            index=index_col,
-            columns=col_target,
-            values=value_col if value_col in df_clean.columns else df_clean.columns[-1],
-            aggfunc=aggfunc,
-        )
-    return wide
-
-
-def align_to_reference_grid(
-    source_df: pd.DataFrame,
-    target_meta: pd.DataFrame,
-    target_name: str = "reference",
-    metric: str = "haversine",
-) -> pd.DataFrame:
-    """
-    Spatially align source stations to reference stations (e.g. TAHMO) or gridded models (ERA5).
-    """
-    def _find_col(df, candidates):
-        for c in candidates:
-            if c in df.columns:
-                return c
-        return None
-
-    source_lat_col = _find_col(source_df, ["latitude", "LAT", "lat"])
-    source_lon_col = _find_col(source_df, ["longitude", "LON", "lon"])
-    source_id_col = _find_col(source_df, ["station", "station_id", "ID", "GHCN_ID"])
-
-    target_lat_col = _find_col(target_meta, ["latitude", "LAT", "lat"])
-    target_lon_col = _find_col(target_meta, ["longitude", "LON", "lon"])
-    target_id_col = _find_col(target_meta, ["lat_lon_label", "station", "station_id", "ID", "grid_id"])
-
-    if not all([source_lat_col, source_lon_col, target_lat_col, target_lon_col]):
-        raise ValueError("Both source and target dataframes must contain latitude and longitude columns.")
-
-    src_clean = source_df.dropna(subset=[source_lat_col, source_lon_col]).copy()
-    tgt_clean = target_meta.dropna(subset=[target_lat_col, target_lon_col]).copy()
-
-    dist_col_name = "distance_km" if metric == "haversine" else "distance_deg"
-
-    if src_clean.empty or tgt_clean.empty:
-        return pd.DataFrame(columns=[
-            "ghcn_station", "lat", "lon", f"{target_name}_nearest_label", dist_col_name
-        ])
-
-    src_lat = src_clean[source_lat_col].to_numpy(dtype=float)
-    src_lon = src_clean[source_lon_col].to_numpy(dtype=float)
-    tgt_lat = tgt_clean[target_lat_col].to_numpy(dtype=float)
-    tgt_lon = tgt_clean[target_lon_col].to_numpy(dtype=float)
-
-    if metric == "haversine":
-        dist_matrix = haversine_distance(src_lat[:, None], src_lon[:, None], tgt_lat[None, :], tgt_lon[None, :])
-    else:
-        source_coords = np.column_stack([src_lat, src_lon])
-        target_coords = np.column_stack([tgt_lat, tgt_lon])
-        dist_matrix = cdist(source_coords, target_coords)
-
-    nearest_idx = np.argmin(dist_matrix, axis=1)
-
-    results = []
-    tgt_labels = tgt_clean[target_id_col].to_numpy() if target_id_col else np.arange(len(tgt_clean))
-    for i, (_, row) in enumerate(src_clean.iterrows()):
-        best_match = nearest_idx[i]
-        results.append({
-            "ghcn_station": row[source_id_col] if source_id_col else f"ST_{i}",
-            "lat": row[source_lat_col],
-            "lon": row[source_lon_col],
-            f"{target_name}_nearest_label": tgt_labels[best_match],
-            dist_col_name: float(dist_matrix[i, best_match]),
-        })
-
-    return pd.DataFrame(results)
-
-
-def find_nearest_stations(
-    source_stations_df: pd.DataFrame,
-    target_metadata_df: pd.DataFrame,
-    target_name: str = "tahmo",
-) -> pd.DataFrame:
-    """Direct drop-in replacement for nearest stations helper."""
-    return align_to_reference_grid(
-        source_df=source_stations_df,
-        target_meta=target_metadata_df,
-        target_name=target_name,
-        metric="haversine",
-    )
-
-
-def find_nearest_grid_point(
-    source_lat: float,
-    source_lon: float,
-    gridded_df: pd.DataFrame,
-    product_name: str = "gridded",
-) -> Tuple[Optional[pd.Series], Optional[str]]:
-    """
-    Finds the grid point closest to source_lat, source_lon.
-    Assumes gridded_df has columns formatted as 'latitude_longitude' and date as index.
-    """
-    min_dist = float("inf")
-    nearest_col = None
-
-    for col in gridded_df.columns:
-        try:
-            parts = str(col).split("_")
-            if len(parts) >= 2:
-                grid_lat, grid_lon = float(parts[0]), float(parts[1])
-                dist = (source_lat - grid_lat)**2 + (source_lon - grid_lon)**2
-                if dist < min_dist:
-                    min_dist = dist
-                    nearest_col = col
-        except ValueError:
-            continue
-
-    if nearest_col is not None:
-        return gridded_df[nearest_col], nearest_col
-    return None, None
-
-
-# =====================================================================
-# 8. Unified Factory & High-Level Convenience Query Functions
-# =====================================================================
-
-def GHCN(
-    resolution: str = "daily",
-    stations: Optional[List[str]] = None,
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    country_codes: Optional[Union[str, List[str]]] = None,
-    bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-    cache_dir: str = "./ghcn_cache",
-    fetch_mode: str = "auto",
-    apply_qc: bool = True,
-    **kwargs,
-) -> Union[GHCNDaily, GHCNHourly]:
-    """
-    Factory creating a Daily or Hourly GHCN pipeline.
-    """
-    if resolution.lower().startswith("hour"):
-        return GHCNHourly(
-            stations=stations,
-            region=region,
-            countries=countries,
-            country_codes=country_codes,
-            bounds=bounds,
-            cache_dir=cache_dir,
-            fetch_mode=fetch_mode,
-            apply_qc=apply_qc,
-            **kwargs,
-        )
-    return GHCNDaily(
-        stations=stations,
-        region=region,
-        countries=countries,
-        country_codes=country_codes,
-        bounds=bounds,
-        cache_dir=cache_dir,
-        fetch_mode=fetch_mode,
-        apply_qc=apply_qc,
-        **kwargs,
-    )
-
-
-def query_ghcn_daily(
-    region: Optional[str] = None,
-    stations: Optional[List[str]] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    format: str = "wide",
-    column_key: str = "station",
-    apply_qc: bool = True,
-    cache_dir: str = "./ghcn_cache",
-    bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-    active_only: bool = False,
-    min_year: Optional[int] = None,
-) -> pd.DataFrame:
-    """
-    High-level, user-friendly function to query cleaned NOAA GHCN-Daily data in one line.
-
-    Parameters
-    ----------
-    region : str, optional
-        Regional preset ('kenya', 'east_africa', 'west_africa', etc.). Defaults to 'kenya'
-        if no stations, countries, or bounds are specified.
-    stations : list of str, optional
-        Direct station IDs.
-    countries : list of str, optional
-        Country names to search (e.g. ['Nigeria', 'Kenya']).
-    variables : list of str, optional
-        Meteorological fields (e.g. ['tp', 't2m_max', 't2m_min', 't2m', 'rain']).
-    start_date : str or datetime, optional
-        Start date ('YYYY-MM-DD'). Default '2020-01-01'.
-    end_date : str or datetime, optional
-        End date ('YYYY-MM-DD'). Default today.
-    format : str, default 'wide'
-        'wide' (Date x Stations matrix) or 'long' (Earth2Studio schema).
-    column_key : str, default 'station'
-        Column headers in wide format ('station' or 'lat_lon').
-    apply_qc : bool, default True
-        Automatically clean physical impossibilities and missing value sentinels.
-    active_only : bool, default False
-        If True, only queries stations with active telemetry (2020 or later).
-    min_year : int, optional
-        Filter stations with observations recorded in or after this year.
-
-    Examples
-    --------
-    >>> import masharikiweather as mw
-    >>> df = mw.query_ghcn_daily(countries='Nigeria', variables=['rain'], start_date='2024-07-01')
-    """
-    if stations is None and region is None and countries is None and bounds is None:
-        region = "africa"
-
-    vars_to_fetch = variables or ["tp", "t2m_max", "t2m_min"]
-    pipeline = GHCNDaily(
-        stations=stations,
-        region=region,
-        countries=countries,
-        bounds=bounds,
-        cache_dir=cache_dir,
-        apply_qc=apply_qc,
-        active_only=active_only,
-        min_year=min_year,
-    )
-
-    # Validate observation lifecycle date ranges & variable coverage
-    cov_df = pd.DataFrame()
-    try:
-        cov_df = pipeline.validate_station_coverage(
-            variables=vars_to_fetch,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        invalid_st = cov_df[~cov_df["is_reporting_in_window"] | ~cov_df["has_requested_elements"]]
-        for _, row in invalid_st.iterrows():
-            print(
-                f"[GHCN-Daily Notice] Station '{row['station']}' ({row.get('name', '')}): "
-                f"{row['validity_status']}. Operational window: {row['data_coverage']} "
-                f"[{row['elements_available']}]. Requested: {start_date or '1980-01-01'} to {end_date or 'today'}."
+        if not parts:
+            return empty_wide
+        wide = pd.concat(parts, axis=1)
+    elif aggfunc is None:
+        # Physically conservative aggregation per variable (sum for precip, max for gust, mean for states)
+        parts = []
+        for var_name, grp in df_clean.groupby(var_col, sort=False):
+            method = get_aggregation_method(str(var_name), default="mean")
+            fn = "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
+            piv = grp.pivot_table(
+                index="time",
+                columns=[col_target, var_col],
+                values=val_col,
+                aggfunc=fn,
             )
-    except Exception:
-        pass
-
-    # Validate independent variable activeness lifecycle
-    var_lifecycle_df = pd.DataFrame()
-    try:
-        var_lifecycle_df = pipeline.validate_variable_activeness(
-            variables=vars_to_fetch,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        problem_vars = var_lifecycle_df[~var_lifecycle_df["is_reporting_in_window"]]
-        if not problem_vars.empty:
-            for st, st_group in problem_vars.groupby("station"):
-                st_name = st_group["name"].iloc[0]
-                lines = [f"  • '{r['variable']}': {r['query_status']}" for _, r in st_group.iterrows()]
-                print(
-                    f"[GHCN Sensor Notice] Station '{st}' ({st_name}):\n"
-                    + "\n".join(lines)
-                )
-    except Exception:
-        pass
-
-    res = pipeline(
-        variables=vars_to_fetch,
-        start_date=start_date,
-        end_date=end_date,
-        format=format,
-        column_key=column_key,
-        apply_qc=apply_qc,
-    )
-
-    # Attach rich station coverage report to DataFrame attributes (JSON-serializable for Parquet)
-    if not cov_df.empty:
-        res.attrs["station_coverage"] = cov_df.to_dict(orient="records")
-        try:
-            st_meta_df = pipeline.get_stations_dataframe(include_inventory=True)
-            res.attrs["stations_metadata"] = st_meta_df.to_dict(orient="records")
-        except Exception:
-            pass
-
-    # Update variable lifecycle with actual returned data observations and last date
-    if not var_lifecycle_df.empty:
-        try:
-            lifecycle_rows = []
-            for _, r in var_lifecycle_df.iterrows():
-                st = r["station"]
-                var = r["variable"]
-                s = get_station_series(res, station=st, variable=var)
-                rec_count = len(s)
-                last_date = s.index.max().strftime("%Y-%m-%d") if rec_count > 0 else "None"
-                r_dict = dict(r)
-                r_dict["records_returned"] = rec_count
-                r_dict["last_recorded_date"] = last_date
-                lifecycle_rows.append(r_dict)
-            res.attrs["variable_lifecycle"] = lifecycle_rows
-        except Exception:
-            res.attrs["variable_lifecycle"] = var_lifecycle_df.to_dict(orient="records")
-
-    return res
-
-
-def check_station_coverage(
-    stations: List[str],
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    cache_dir: str = "./ghcn_cache",
-) -> pd.DataFrame:
-    """
-    Check operational observation date ranges and element availability for target stations.
-    Returns a diagnostics DataFrame with validity status, operational windows, and recommendations.
-    """
-    pipeline = GHCNDaily(stations=stations, cache_dir=cache_dir)
-    return pipeline.validate_station_coverage(variables=variables, start_date=start_date, end_date=end_date)
-
-
-def check_variable_activeness(
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    stations: Optional[List[str]] = None,
-    cache_dir: str = "./ghcn_cache",
-) -> pd.DataFrame:
-    """
-    Check independent operational status and date windows for every meteorological
-    variable (rain, tmax, tmin, tavg) across stations in a country or region.
-    """
-    return GHCNDaily.get_stations_variable_activeness(
-        region=region,
-        countries=countries,
-        stations=stations,
-        cache_dir=cache_dir,
-    )
-
-
-def get_stations_variable_activeness(
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    stations: Optional[List[str]] = None,
-    cache_dir: str = "./ghcn_cache",
-) -> pd.DataFrame:
-    """
-    Convenience alias for check_variable_activeness.
-    """
-    return GHCNDaily.get_stations_variable_activeness(
-        region=region,
-        countries=countries,
-        stations=stations,
-        cache_dir=cache_dir,
-    )
-
-
-def get_variable_lifecycle(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Retrieve the independent variable lifecycle and sensor operational status table
-    from a GHCN DataFrame. Shows which sensors are active vs ended and their exact last dates.
-    """
-    if df is not None and "variable_lifecycle" in getattr(df, "attrs", {}):
-        vl = df.attrs["variable_lifecycle"]
-        if isinstance(vl, pd.DataFrame):
-            return vl
-        if isinstance(vl, list):
-            return pd.DataFrame(vl)
-    return pd.DataFrame()
-
-
-def get_station_series(
-    df: pd.DataFrame,
-    station: str,
-    variable: Optional[str] = None,
-) -> pd.Series:
-    """
-    Safely extract a 1D observation Series for a station and variable from a GHCN DataFrame.
-    Guarantees no KeyError if a station was decommissioned or not present in results.
-    Supports station aliases (e.g. matching 'HKJK' to 'KEI0000HKJK').
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        DataFrame returned by query_ghcn_daily or query_ghcn_hourly (wide or long format).
-    station : str
-        Target station ID or alias (case-insensitive, e.g. 'HKJK', 'KEI0000HKJK', 'NIM00065201', 'BC000068032').
-    variable : str, optional
-        Target variable name (e.g. 'rain', 'prcp', 'tp', 'tmax', 'tmin', 't2m', 'rh').
-
-    Returns
-    -------
-    pd.Series
-        Cleaned, non-empty pandas Series indexed by DatetimeIndex, or an empty Series if unavailable.
-    """
-    st_clean = str(station).strip().upper()
-    aliases: Set[str] = {st_clean}
-
-    # Inspect station alias metadata dictionary attached to DataFrame
-    if df is not None and "station_aliases" in getattr(df, "attrs", {}):
-        alias_map = df.attrs["station_aliases"]
-        if isinstance(alias_map, dict):
-            if st_clean in alias_map:
-                aliases.add(str(alias_map[st_clean]).upper())
-            for k, v in alias_map.items():
-                if str(v).upper() == st_clean:
-                    aliases.add(str(k).upper())
-
-    res_s = None
-
-    if df is None or df.empty:
-        res_s = pd.Series(dtype=float, name=f"{st_clean}_{variable}" if variable else st_clean)
-    elif isinstance(df.columns, pd.MultiIndex):
-        matched_stations = [c for c in df.columns.levels[0] if str(c).upper() in aliases]
-        if not matched_stations:
-            res_s = pd.Series(dtype=float, name=f"{st_clean}_{variable}" if variable else st_clean)
-        else:
-            st_sub = df[matched_stations[0]]
-            if variable:
-                try:
-                    _, _, can_var = resolve_daily_variable(variable)
-                except Exception:
-                    can_var = str(variable).lower()
-
-                target_cols = [c for c in st_sub.columns if str(c).lower() in (str(variable).lower(), can_var)]
-                if target_cols:
-                    res_s = st_sub[target_cols[0]].dropna()
-                elif st_sub.shape[1] == 1:
-                    res_s = st_sub.iloc[:, 0].dropna()
-                else:
-                    res_s = pd.Series(dtype=float, name=f"{st_clean}_{variable}" if variable else st_clean)
-            else:
-                res_s = st_sub.iloc[:, 0].dropna()
+            parts.append(piv)
+        wide = pd.concat(parts, axis=1) if parts else empty_wide
     else:
-        st_matches = [c for c in df.columns if str(c).upper() in aliases]
-        if st_matches:
-            res_s = df[st_matches[0]].dropna()
-        else:
-            st_col = "station" if "station" in df.columns else ("station_id" if "station_id" in df.columns else None)
-            if st_col and "observation" in df.columns:
-                sub = df[df[st_col].astype(str).str.upper().isin(aliases)]
-                if sub.empty and "ghcn_id" in df.columns:
-                    sub = df[df["ghcn_id"].astype(str).str.upper().isin(aliases)]
-
-                if variable and "variable" in sub.columns:
-                    try:
-                        _, _, can_var = resolve_daily_variable(variable)
-                    except Exception:
-                        can_var = str(variable).lower()
-                    sub = sub[sub["variable"].str.lower().isin([str(variable).lower(), can_var])]
-
-                time_col = "time" if "time" in sub.columns else ("date" if "date" in sub.columns else None)
-                if time_col and not sub.empty:
-                    res_s = pd.Series(
-                        sub["observation"].values,
-                        index=pd.to_datetime(sub[time_col]),
-                        name=f"{st_clean}_{variable}" if variable else st_clean,
-                    ).dropna()
-
-    if res_s is None:
-        res_s = pd.Series(dtype=float, name=f"{st_clean}_{variable}" if variable else st_clean)
-
-    # Attach rich variable lifecycle metadata attributes
-    if df is not None and "variable_lifecycle" in getattr(df, "attrs", {}):
-        vl = df.attrs["variable_lifecycle"]
-        if isinstance(vl, list):
-            vl = pd.DataFrame(vl)
-        if isinstance(vl, pd.DataFrame) and not vl.empty:
-            sub_vl = vl[vl["station"].astype(str).str.upper().isin(aliases)]
-            if variable:
-                try:
-                    _, _, can_v = resolve_daily_variable(variable)
-                except Exception:
-                    can_v = str(variable).lower()
-                sub_vl = sub_vl[sub_vl["variable"].str.lower().isin([str(variable).lower(), can_v])]
-            if not sub_vl.empty:
-                v_row = sub_vl.iloc[0]
-                res_s.attrs["variable_status"] = v_row.get("sensor_lifecycle", "Unknown")
-                res_s.attrs["query_status"] = v_row.get("query_status", "Unknown")
-                res_s.attrs["coverage_window"] = v_row.get("coverage_window", "Unknown")
-                res_s.attrs["last_recorded_date"] = v_row.get("last_recorded_date", "None")
-
-    return res_s
-
-
-def query_ghcn_hourly(
-    stations: Optional[List[str]] = None,
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    format: str = "wide",
-    column_key: str = "station",
-    apply_qc: bool = True,
-    access_method: str = "auto",
-    fetch_mode: str = "auto",
-    cache_dir: str = "./ghcn_cache",
-    **kwargs,
-) -> pd.DataFrame:
-    """
-    High-level, user-friendly function to query cleaned NOAA GHCN-Hourly (GHCNh) data.
-
-    Parameters
-    ----------
-    stations : list of str, optional
-        Hourly station IDs or airport ICAO codes (e.g. ['HKJK', 'HKNW'] or ['KEI0000HKJK', 'KEI0000HKNW']).
-    region : str, optional
-        Region to discover hourly stations in (e.g. 'kenya', 'east_africa').
-    countries : list of str, optional
-        Country names or ISO codes to discover stations in.
-    variables : list of str, optional
-        Target fields: ['t2m', 'dew_point', 'rh', 'ws10m', 'wd', 'tp'].
-    start_date : str or datetime, optional
-        Start date. Default '2024-01-01'.
-    end_date : str or datetime, optional
-        End date.
-    format : str, default 'wide'
-        'wide' (Date x Stations matrix) or 'long' (standard spatiotemporal table).
-    column_key : str, default 'station'
-        Header name in wide format ('station' or 'lat_lon').
-    apply_qc : bool, default True
-        Automatically filter negative tropical temperature anomalies, impossible dew points, and wind spikes.
-    access_method : str, default 'auto'
-        NCEI ingestion method:
-        - 'auto': by-year Parquet with PSV and by-station fallbacks
-        - 'by_year' / 'by_year_parquet': NOAA annual Parquet slices
-        - 'by_year_psv': NOAA annual pipe-separated values
-        - 'by_station' / 'by_station_psv': NOAA full period-of-record (POR)
-    cache_dir : str, default './ghcn_cache'
-        Local directory for caching downloaded NOAA archives.
-    """
-    if stations is None and region is None and countries is None:
-        region = "africa"
-
-    vars_to_fetch = variables or ["t2m", "ws10m", "dew_point"]
-    pipeline = GHCNHourly(
-        stations=stations,
-        region=region,
-        countries=countries,
-        cache_dir=cache_dir,
-        apply_qc=apply_qc,
-        access_method=access_method,
-        fetch_mode=fetch_mode,
-        **kwargs,
-    )
-    return pipeline(
-        variables=vars_to_fetch,
-        start_date=start_date,
-        end_date=end_date,
-        format=format,
-        column_key=column_key,
-        apply_qc=apply_qc,
-        access_method=access_method,
-    )
-
-
-def check_ghcn_availability(
-    resolution: str = "daily",
-    region: Optional[str] = None,
-    stations: Optional[List[str]] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    variables: Optional[List[str]] = None,
-    cache_dir: str = "./ghcn_cache",
-) -> pd.DataFrame:
-    """
-    Diagnostics function checking observation date ranges, record counts, and latest active status.
-    """
-    if stations is None and region is None and countries is None:
-        region = "africa"
-    pipeline = GHCN(resolution=resolution, region=region, stations=stations, countries=countries, cache_dir=cache_dir)
-    if hasattr(pipeline, "validate_station_coverage"):
-        return pipeline.validate_station_coverage(variables=variables)
-    return pipeline.get_stations_dataframe()
-
-
-def get_stations(
-    resolution: str = "daily",
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    country_codes: Optional[Union[str, List[str]]] = None,
-    bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-    cache_dir: str = "./ghcn_cache",
-    include_inventory: bool = True,
-    min_year: Optional[int] = None,
-    active_only: bool = False,
-) -> pd.DataFrame:
-    """
-    Dynamically discover weather stations anywhere in the world or by region/country.
-    Defaults to African coverage when no location parameters are specified, while fully
-    supporting global discovery for any country (e.g. 'Netherlands', 'Germany', 'USA'),
-    continent presets ('europe', 'north_america', 'south_america', 'asia', 'oceania', 'africa'),
-    or bounding box coordinates worldwide.
-
-    Parameters
-    ----------
-    resolution : str, default 'daily'
-        'daily' (GHCN-Daily) or 'hourly' (GHCN-Hourly).
-    region : str, optional
-        Preset region or continent ('kenya', 'east_africa', 'africa', 'europe', 'north_america', 'asia', etc.).
-    countries : str or list of str, optional
-        Country name(s) (e.g. 'Netherlands', 'Kenya', ['Germany', 'France']).
-    country_codes : str or list of str, optional
-        NOAA 2-letter country code(s) (e.g. 'NL', 'GM', 'KE').
-    bounds : dict or tuple, optional
-        Bounding box coordinates (min_lat, min_lon, max_lat, max_lon) or dict with keys.
-    cache_dir : str, default './ghcn_cache'
-        Local directory for metadata and station list caching.
-    include_inventory : bool, default True
-        If True, enriches daily stations with observation lifecycle (active status, start/end years).
-    min_year : int, optional
-        Only return stations active in or after this year (e.g. 2020).
-    active_only : bool, default False
-        Filter to actively reporting stations.
-
-    Returns
-    -------
-    pd.DataFrame
-        DataFrame of matching stations with metadata and operational coordinates.
-    """
-    res = str(resolution).lower().strip()
-    if res in ("hourly", "ghcnh"):
-        return GHCNHourly.get_stations(
-            region=region,
-            countries=countries,
-            country_codes=country_codes,
-            bounds=bounds,
-            cache_dir=cache_dir,
-            active_only=active_only,
-            min_year=min_year,
+        wide = df_clean.pivot_table(
+            index="time",
+            columns=[col_target, var_col],
+            values=val_col,
+            aggfunc=aggfunc,
         )
-    return GHCNDaily.get_stations(
-        region=region,
-        countries=countries,
-        country_codes=country_codes,
-        bounds=bounds,
-        cache_dir=cache_dir,
-        include_inventory=include_inventory,
-        min_year=min_year,
-        active_only=active_only,
-    )
+
+    if wide.empty:
+        return empty_wide
+
+    if isinstance(wide.index, pd.DatetimeIndex) and wide.index.tz is not None:
+        wide.index = wide.index.tz_convert("UTC").tz_localize(None)
+    wide.index = pd.DatetimeIndex(wide.index, name="time")
+    if not isinstance(wide.columns, pd.MultiIndex):
+        wide.columns = pd.MultiIndex.from_tuples(
+            [(str(c), "value") for c in wide.columns],
+            names=["station_id", "parameter"],
+        )
+    else:
+        wide.columns.names = ["station_id", "parameter"]
+
+    return wide.sort_index(axis=0).sort_index(axis=1)
 
 
-def get_african_stations(
-    resolution: str = "daily",
-    region: Optional[str] = None,
-    countries: Optional[Union[str, List[str]]] = None,
-    country_codes: Optional[Union[str, List[str]]] = None,
-    bounds: Optional[Union[Dict[str, float], Tuple[float, float, float, float]]] = None,
-    cache_dir: str = "./ghcn_cache",
-    include_inventory: bool = True,
-    min_year: Optional[int] = None,
-    active_only: bool = False,
-) -> pd.DataFrame:
-    """
-    Discover African weather stations across East, West, North, Southern, and Central Africa.
-    Defaults to all Africa if no regional filters are provided.
-    """
-    return get_stations(
-        resolution=resolution,
-        region=region or "africa",
-        countries=countries,
-        country_codes=country_codes,
-        bounds=bounds,
-        cache_dir=cache_dir,
-        include_inventory=include_inventory,
-        min_year=min_year,
-        active_only=active_only,
-    )
+# =====================================================================
+# 8. Unified BaseStationExtractor & SourceRegistry Integration
+# =====================================================================
 
 
+def _build_default_ghcn_parameters() -> List[Dict[str, Any]]:
+    """Build canonical GHCN parameter catalog aligned with ``SourceRegistry``."""
+    spec = SourceRegistry.get("ghcn")
+    records: List[Dict[str, Any]] = []
+    for var_spec in spec.variables.values():
+        records.append({
+            "parameter_id": var_spec.canonical_name,
+            "parameter": var_spec.canonical_name,
+            "canonical_name": var_spec.canonical_name,
+            "standard_name": var_spec.cf_standard_name or var_spec.canonical_name,
+            "units": var_spec.canonical_unit,
+            "physical_type": var_spec.physical_type,
+            "resampling_method": var_spec.aggregation,
+            "description": var_spec.description,
+            "source": "ghcn",
+        })
+    return records
 
 
+def _build_ghcn_supported_variables() -> Set[str]:
+    """Collect all valid GHCN variable names, aliases, and NOAA element codes."""
+    pool: Set[str] = set()
+    spec = SourceRegistry.get("ghcn")
+    for key, var_spec in spec.variables.items():
+        pool.add(key)
+        pool.add(key.lower())
+        pool.add(var_spec.canonical_name)
+        pool.add(var_spec.canonical_name.lower())
+        for alias in var_spec.aliases:
+            pool.add(alias)
+            pool.add(alias.lower())
+            pool.add(alias.lower().replace("-", "_"))
+    pool.update(GHCNDailyLexicon.keys())
+    pool.update(GHCNHourlyLexicon.keys())
+    pool.update({
+        "TMAX", "TMIN", "TAVG", "PRCP", "MDPR", "DAPR", "EVAP",
+        "AWND", "WSFG", "TOBS", "SNOW", "SNWD", "WT03", "WT08", "DTR",
+    })
+    return pool
 
-# ==============================================================================
-# Unified BaseExtractor Integration
-# ==============================================================================
 
-from .base import BaseExtractor, SpatialBoundingBox, AFRICA_BBOX, clamp_max_workers
-from .resilience import ExtractionEstimate, get_available_memory_mb, stream_merge_parquet
+DEFAULT_GHCN_PARAMETERS: List[Dict[str, Any]] = _build_default_ghcn_parameters()
+_GHCN_SUPPORTED_VARIABLES: Set[str] = _build_ghcn_supported_variables()
 
-# Standard parameters catalog inventory for NOAA GHCN
-DEFAULT_GHCN_PARAMETERS: List[Dict[str, Any]] = [
-    {
-        "parameter": "t2m_max",
-        "canonical_name": "2m_temperature_maximum",
-        "standard_name": "air_temperature_maximum",
-        "units": "degC",
-        "physical_type": "PHYSICAL",
-        "resampling_method": "max",
-        "description": "Maximum daily air temperature at ~2m elevation.",
-    },
-    {
-        "parameter": "t2m_min",
-        "canonical_name": "2m_temperature_minimum",
-        "standard_name": "air_temperature_minimum",
-        "units": "degC",
-        "physical_type": "PHYSICAL",
-        "resampling_method": "min",
-        "description": "Minimum daily air temperature at ~2m elevation.",
-    },
-    {
-        "parameter": "t2m_mean",
-        "canonical_name": "2m_temperature",
-        "standard_name": "air_temperature",
-        "units": "degC",
-        "physical_type": "PHYSICAL",
-        "resampling_method": "mean",
-        "description": "Mean daily air temperature at ~2m elevation.",
-    },
-    {
-        "parameter": "precipitation",
-        "canonical_name": "total_precipitation",
-        "standard_name": "precipitation_amount",
-        "units": "mm",
-        "physical_type": "PRECIPITATION",
-        "resampling_method": "sum",
-        "description": "Daily total liquid and water-equivalent precipitation amount.",
-    },
-    {
-        "parameter": "snowfall",
-        "canonical_name": "snowfall",
-        "standard_name": "fresh_snow_thickness",
-        "units": "mm",
-        "physical_type": "PRECIPITATION",
-        "resampling_method": "sum",
-        "description": "Daily snowfall accumulation depth.",
-    },
-    {
-        "parameter": "snow_depth",
-        "canonical_name": "snow_depth",
-        "standard_name": "surface_snow_thickness",
-        "units": "mm",
-        "physical_type": "PHYSICAL",
-        "resampling_method": "mean",
-        "description": "Total snow depth on the ground.",
-    },
-]
 
-class GHCNExtractor(BaseExtractor):
+@register_source(SourceRegistry.get("ghcn"), overwrite=True)
+class GHCNExtractor(BaseStationExtractor):
     """
     NOAA Global Historical Climatology Network (GHCN) Extraction Engine.
-    Implements the unified BaseExtractor interface for daily and hourly weather station observations.
+
+    Implements ``BaseStationExtractor`` and registers with ``SourceRegistry`` for
+    both GHCN-Daily and GHCN-Hourly ground observations.
     """
 
     extractor_name: str = "ghcnd"
     network_name: str = "ghcn"
+    modality = "station"
+    supported_variables: Optional[Set[str]] = _GHCN_SUPPORTED_VARIABLES
 
     def __init__(
         self,
         output_dir: Union[str, pathlib.Path] = "./mashariki-data/obs/ghcn",
         resolution: str = "daily",
         region: Optional[str] = "africa",
-        stations: Optional[List[str]] = None,
+        stations: Optional[Sequence[str]] = None,
         apply_qc: bool = True,
         max_workers: Optional[int] = None,
+        show_progress: bool = True,
+        resume: bool = True,
+        overwrite: bool = False,
+        keep_cache: bool = False,
     ) -> None:
         self.output_dir = pathlib.Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.resolution = resolution
         self.region = region
-        self.stations = stations
+        self.stations = [str(s).strip() for s in stations] if stations is not None else None
         self.apply_qc = apply_qc
         self.max_workers = clamp_max_workers(max_workers, default=4, source="ghcnd")
+        self.show_progress = bool(show_progress)
+        self.resume = bool(resume)
+        self.overwrite = bool(overwrite)
+        self.keep_cache = bool(keep_cache)
+
+    def get_stations(
+        self,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        """Discover GHCN station metadata filtered by optional ``bbox`` or region."""
+        parsed_bbox = self.parse_bbox(bbox) if bbox is not None else None
+        bounds_dict = _bounds_to_dict(parsed_bbox)
+        cls: Union[type[GHCNDaily], type[GHCNHourly]] = (
+            GHCNHourly if self.resolution.lower().startswith("hour") else GHCNDaily
+        )
+        region_arg = kwargs.pop("region", None if bounds_dict is not None else self.region)
+        cache_dir = str(kwargs.pop("cache_dir", self.output_dir / "cache"))
+        return cls.get_stations(
+            region=region_arg,
+            bounds=bounds_dict,
+            cache_dir=cache_dir,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _to_canonical_semi_wide(
+        df: pd.DataFrame,
+        *,
+        harmonize: bool = True,
+        requested_vars: Optional[Sequence[str]] = None,
+    ) -> pd.DataFrame:
+        """
+        Convert a fetched GHCN long or wide DataFrame into canonical semi-wide
+        Parquet format ``['time', 'station_id', <vars>]`` with tz-naive UTC ``time``.
+
+        Shape contract:
+            Input: long ``(N_records, >=4)`` or wide ``(T, N_stations * C_vars)``.
+            Output: ``(T * N_stations, 2 + C_vars)`` with columns ``['time', 'station_id', ...vars]``.
+        """
+        canon_cols: List[str] = []
+        if requested_vars:
+            for v in requested_vars:
+                c_name = canonicalize_variable_name(v) if harmonize else str(v)
+                if c_name not in canon_cols:
+                    canon_cols.append(c_name)
+
+        if df is None or df.empty:
+            empty_df = pd.DataFrame(columns=["time", "station_id"] + canon_cols)
+            empty_df["time"] = pd.to_datetime(empty_df["time"])
+            return empty_df
+
+        if isinstance(df.columns, pd.MultiIndex):
+            stacked = df.stack(level=0, future_stack=True)
+            stacked.index.names = ["time", "station_id"]
+            semi = stacked.reset_index()
+        else:
+            work = df.copy()
+            if "station" in work.columns and "station_id" not in work.columns:
+                work = work.rename(columns={"station": "station_id"})
+            if "variable" in work.columns and "observation" in work.columns:
+                work["time"] = pd.to_datetime(work["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
+                if harmonize:
+                    work["variable"] = work["variable"].map(lambda x: canonicalize_variable_name(str(x)))
+                work = _deduplicate_long_observations(
+                    work,
+                    time_col="time",
+                    station_col="station_id",
+                    variable_col="variable",
+                    value_col="observation",
+                )
+                semi = work.pivot(index=["time", "station_id"], columns="variable", values="observation").reset_index()
+                semi.columns.name = None
+            else:
+                semi = work
+
+        if "time" in semi.columns:
+            semi["time"] = pd.to_datetime(semi["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
+        if "station_id" in semi.columns:
+            semi["station_id"] = semi["station_id"].astype(str)
+
+        if harmonize:
+            rename_map: Dict[str, str] = {}
+            for col in semi.columns:
+                if col not in ("time", "station_id"):
+                    canon = canonicalize_variable_name(str(col))
+                    if canon != col:
+                        rename_map[col] = canon
+            if rename_map:
+                semi = semi.rename(columns=rename_map)
+
+        var_cols = [c for c in semi.columns if c not in ("time", "station_id")]
+        ordered_cols = ["time", "station_id"] + sorted(dict.fromkeys(var_cols))
+        semi = semi[ordered_cols].sort_values(by=["time", "station_id"]).reset_index(drop=True)
+        return semi
+
+    @staticmethod
+    def _harmonize_long_frame(df: pd.DataFrame, *, harmonize: bool = True) -> pd.DataFrame:
+        """Ensure tz-naive UTC ``time``, canonical ``station_id``, and optional canonical variable names."""
+        if df is None or df.empty:
+            empty = pd.DataFrame(
+                columns=["time", "lat", "lon", "elev", "station_id", "station", "observation", "variable", "lat_lon"]
+            )
+            empty["time"] = pd.to_datetime(empty["time"])
+            return empty
+        out = df.copy()
+        if "time" in out.columns:
+            out["time"] = pd.to_datetime(out["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
+        if "station" in out.columns and "station_id" not in out.columns:
+            out["station_id"] = out["station"].astype(str)
+        if harmonize and "variable" in out.columns:
+            out["variable"] = out["variable"].map(lambda x: canonicalize_variable_name(str(x)))
+            out = _deduplicate_long_observations(out)
+        return out
+
+    def _cleanup_caches(self, cache: Any, *, keep_cache: bool) -> None:
+        """Clean both ExtractionCache and temporary raw GHCN cache when ``keep_cache=False``."""
+        if keep_cache:
+            return
+        removed = cache.cleanup(keep_on_failure=True)
+        raw_cache = self.output_dir / "cache"
+        if removed and raw_cache.exists():
+            shutil.rmtree(raw_cache, ignore_errors=True)
 
     def extract(
         self,
         start_date: Union[str, datetime, pd.Timestamp],
         end_date: Union[str, datetime, pd.Timestamp],
-        bbox: Optional[SpatialBoundingBox] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
         variables: Optional[Sequence[str]] = None,
         stations: Optional[Sequence[str]] = None,
         format: str = "wide",
         save_parquet: bool = True,
-        show_progress: bool = True,
-        resume: bool = True,
-        overwrite: bool = False,
-        keep_cache: bool = False,
+        show_progress: Optional[bool] = None,
+        resume: Optional[bool] = None,
+        overwrite: Optional[bool] = None,
+        keep_cache: Optional[bool] = None,
         dry_run: bool = False,
+        harmonize: bool = True,
         **kwargs: Any,
     ) -> Union[pd.DataFrame, pathlib.Path, ExtractionEstimate]:
         """
-        Execute GHCN observation extraction and optionally save to Parquet.
+        Execute GHCN observation extraction and optionally persist canonical Parquet.
 
-        Mathematical docstring:
-        Output shape:
-        - Wide format: (T_timestamps, N_stations * C_variables)
-        - Long format: (N_records, 6) where columns are [time, station, lat, lon, variable, value].
+        Shape contract:
+        - ``save_parquet=True``: writes canonical semi-wide Parquet
+          ``(T_rows, 2 + C_vars)`` with columns ``['time', 'station_id', <vars>]``
+          and returns its ``Path``.
+        - ``save_parquet=False, format='wide'``: returns ``(T_timestamps, N_stations * C_vars)``
+          DataFrame with tz-naive UTC ``time`` index and 2-level
+          ``MultiIndex(['station_id', 'parameter'])`` columns.
+        - ``save_parquet=False, format='long'``: returns normalized long DataFrame.
+        - ``dry_run=True``: returns ``ExtractionEstimate`` without network calls.
         """
-        target_bounds = (
-            {
-                "min_lat": bbox.lat_min,
-                "max_lat": bbox.lat_max,
-                "min_lon": bbox.lon_min,
-                "max_lon": bbox.lon_max,
-            }
-            if bbox is not None
-            else None
+        eff_progress = self.show_progress if show_progress is None else bool(show_progress)
+        eff_resume = self.resume if resume is None else bool(resume)
+        eff_overwrite = self.overwrite if overwrite is None else bool(overwrite)
+        eff_keep_cache = self.keep_cache if keep_cache is None else bool(keep_cache)
+
+        parsed_bbox = self.parse_bbox(bbox) if bbox is not None else None
+        target_bounds = _bounds_to_dict(parsed_bbox)
+
+        explicit_stations: Optional[List[str]] = (
+            [str(s).strip() for s in stations if str(s).strip()]
+            if stations is not None
+            else (list(self.stations) if self.stations is not None else None)
         )
-        target_stations = list(stations) if stations is not None else self.stations
+
         t_range = self.validate_temporal_range(start_date, end_date)
-        if target_stations:
-            self.validate_stations(target_stations, strict=True)
+        if explicit_stations:
+            self.validate_stations(explicit_stations, strict=True)
         if variables is not None:
             self.validate_variables(variables, strict=True)
         self.validate_temporal_bounds(t_range, strict=False)
@@ -3108,190 +2893,290 @@ class GHCNExtractor(BaseExtractor):
 
         if dry_run:
             return self.estimate_extraction(
-                start_date=start_date,
-                end_date=end_date,
-                bbox=bbox,
+                start_date=t_range.start,
+                end_date=t_range.end,
+                bbox=parsed_bbox,
                 variables=vars_to_fetch,
-                stations=target_stations,
+                stations=explicit_stations,
             )
 
-        s_str = pd.to_datetime(start_date).strftime("%Y%m%d")
-        e_str = pd.to_datetime(end_date).strftime("%Y%m%d")
         res_str = self.resolution.lower()
-        out_file = self.output_dir / f"ghcn_{res_str}_{s_str}_{e_str}.parquet"
+        is_hourly = res_str.startswith("hour")
+        ghcn_cls: Union[type[GHCNDaily], type[GHCNHourly]] = GHCNHourly if is_hourly else GHCNDaily
+        ghcn_cache_dir = str(self.output_dir / "cache")
+
+        # MW-06 & MW-21: Resolve station list upfront (intersecting explicit stations & bbox if both provided;
+        # never defaulting to AFRICA_BBOX when explicit stations are passed without bbox).
+        if explicit_stations is not None:
+            if target_bounds is not None:
+                resolved_inst = ghcn_cls(
+                    stations=explicit_stations,
+                    region=None,
+                    bounds=target_bounds,
+                    cache_dir=ghcn_cache_dir,
+                    apply_qc=self.apply_qc,
+                    async_workers=self.max_workers,
+                )
+                resolved_stations = list(resolved_inst.stations)
+            elif is_hourly:
+                resolved_stations = [
+                    GHCNHourly.resolve_station(s, cache_dir=ghcn_cache_dir)[0] for s in explicit_stations
+                ]
+            else:
+                resolved_stations = list(dict.fromkeys(explicit_stations))
+        else:
+            if target_bounds is not None:
+                resolved_stations = sorted(set(ghcn_cls.get_stations_bbox(target_bounds, cache_dir=ghcn_cache_dir)))
+            else:
+                disc = ghcn_cls.get_african_stations(region=self.region or "africa", cache_dir=ghcn_cache_dir)
+                id_col = "ID" if "ID" in disc.columns else ("GHCN_ID" if "GHCN_ID" in disc.columns else "Station_ID")
+                resolved_stations = sorted(disc[id_col].dropna().astype(str).unique().tolist())
+
+        s_str = t_range.start.strftime("%Y%m%d")
+        e_str = t_range.end.strftime("%Y%m%d")
+        param_hash = compute_parameter_hash(
+            {
+                "start_date": t_range.start.isoformat(),
+                "end_date": t_range.end.isoformat(),
+                "bbox": parsed_bbox,
+                "stations": sorted(resolved_stations),
+                "variables": vars_to_fetch,
+                "resolution": res_str,
+                "region": self.region if explicit_stations is None and parsed_bbox is None else None,
+                "apply_qc": self.apply_qc,
+                "harmonize": harmonize,
+                "version": "v2",
+            },
+            length=12,
+        )
+        out_file = self.output_dir / f"ghcn_{res_str}_{s_str}_{e_str}_{param_hash}.parquet"
 
         cache = self.create_cache(
             self.output_dir,
             request_params={
-                "start_date": s_str,
-                "end_date": e_str,
-                "bbox": bbox,
+                "start_date": t_range.start.isoformat(),
+                "end_date": t_range.end.isoformat(),
+                "bbox": parsed_bbox,
                 "variables": vars_to_fetch,
-                "stations": sorted(target_stations) if target_stations is not None else None,
+                "stations": sorted(resolved_stations),
                 "resolution": self.resolution,
-                "region": self.region,
+                "region": self.region if explicit_stations is None and parsed_bbox is None else None,
                 "format": format,
                 "apply_qc": self.apply_qc,
+                "harmonize": harmonize,
+                "version": "v2",
             },
-            resume=resume,
-            overwrite=overwrite,
+            resume=eff_resume,
+            overwrite=eff_overwrite,
         )
 
-        if save_parquet and resume and not overwrite and out_file.exists() and cache.is_done("ghcn_data"):
+        if save_parquet and eff_resume and not eff_overwrite and out_file.exists() and cache.is_done("ghcn_data"):
             cache.record_hit("ghcn_data")
-            if not keep_cache:
-                cache.cleanup(keep_on_failure=True)
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return out_file
 
         if cache.is_done("ghcn_data") and not save_parquet:
             cache.record_hit("ghcn_data")
-            df = cache.load_parquet("ghcn_data")
-            if not keep_cache:
-                cache.cleanup(keep_on_failure=True)
-            return df
+            if cache.get_status("ghcn_data") == "empty":
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return to_wide(pd.DataFrame()) if format.lower() == "wide" else self._harmonize_long_frame(pd.DataFrame(), harmonize=harmonize)
+            cached_df = cache.load_parquet("ghcn_data")
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+            if format.lower() == "wide":
+                if isinstance(cached_df.columns, pd.MultiIndex):
+                    cached_df.columns.names = ["station_id", "parameter"]
+                    if isinstance(cached_df.index, pd.DatetimeIndex) and cached_df.index.tz is not None:
+                        cached_df.index = cached_df.index.tz_convert("UTC").tz_localize(None)
+                    cached_df.index.name = "time"
+                    return cached_df
+                return to_wide(cached_df)
+            return self._harmonize_long_frame(cached_df, harmonize=harmonize)
+
+        if not resolved_stations:
+            cache.mark_empty("ghcn_data")
+            if save_parquet:
+                empty_semi = self._to_canonical_semi_wide(
+                    pd.DataFrame(), harmonize=harmonize, requested_vars=vars_to_fetch
+                )
+                atomic_write_parquet(empty_semi, out_file, index=False)
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return out_file
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+            return to_wide(pd.DataFrame()) if format.lower() == "wide" else self._harmonize_long_frame(pd.DataFrame(), harmonize=harmonize)
 
         avail_mb = get_available_memory_mb()
         batch_size = 10 if (avail_mb is not None and avail_mb < 8000.0) else 25
-        start_str = str(pd.to_datetime(start_date).strftime("%Y-%m-%d"))
-        end_str = str(pd.to_datetime(end_date).strftime("%Y-%m-%d"))
 
-        def _prepare_parquet_df(frame: pd.DataFrame) -> pd.DataFrame:
-            if isinstance(frame.columns, pd.MultiIndex):
-                flat_cols = ["_".join(str(c) for c in col).strip("_") for col in frame.columns]
-                flat_df = frame.copy()
-                flat_df.columns = flat_cols
-                return flat_df.reset_index()
-            return frame.reset_index()
-
-        if save_parquet and target_stations and len(target_stations) > batch_size:
+        # MW-21: Batch resolved stations whenever count exceeds batch_size (even when stations=None originally)
+        if len(resolved_stations) > batch_size:
             batch_paths: List[pathlib.Path] = []
+            batch_frames: List[pd.DataFrame] = []
             with self.progress_bar(
-                total=len(target_stations),
+                total=len(resolved_stations),
                 unit="station",
-                show_progress=show_progress,
+                show_progress=eff_progress,
             ) as pbar:
-                for batch_idx in range(0, len(target_stations), batch_size):
-                    batch_stations = target_stations[batch_idx : batch_idx + batch_size]
+                for batch_idx in range(0, len(resolved_stations), batch_size):
+                    batch_stations = resolved_stations[batch_idx : batch_idx + batch_size]
                     batch_key = f"batch_{batch_idx:04d}"
                     pbar.set_postfix(resolution=self.resolution, batch=batch_idx // batch_size + 1)
 
                     if cache.is_done(batch_key):
                         cache.record_hit(batch_key)
-                        cached_p = cache.get_path(batch_key)
-                        if cached_p is not None:
-                            batch_paths.append(cached_p)
+                        if cache.get_status(batch_key) != "empty":
+                            cached_p = cache.get_path(batch_key)
+                            if cached_p is not None:
+                                if save_parquet:
+                                    batch_paths.append(cached_p)
+                                else:
+                                    batch_frames.append(pd.read_parquet(cached_p))
                         pbar.update(len(batch_stations))
                         continue
 
-                    ghcn_batch = GHCN(
-                        resolution=self.resolution,
+                    ghcn_batch = ghcn_cls(
                         region=None,
                         stations=batch_stations,
                         bounds=target_bounds,
-                        cache_dir=str(self.output_dir / "cache"),
+                        cache_dir=ghcn_cache_dir,
                         apply_qc=self.apply_qc,
                         async_workers=self.max_workers,
                     )
                     try:
-                        batch_df = ghcn_batch(
-                            variables=vars_to_fetch,
-                            start_date=start_str,
-                            end_date=end_str,
-                            format=format,
-                            apply_qc=self.apply_qc,
-                            **kwargs,
+                        batch_long = ghcn_batch._run_async(
+                            ghcn_batch._fetch(
+                                variables=vars_to_fetch,
+                                start_date=t_range.start,
+                                end_date=t_range.end,
+                                format="long",
+                                apply_qc=self.apply_qc,
+                                **kwargs,
+                            )
                         )
                     except Exception as exc:
                         cache.mark_failed(batch_key, exc)
                         raise
 
-                    if batch_df.empty:
+                    if batch_long.empty:
                         cache.mark_empty(batch_key)
                     else:
-                        flat_batch = _prepare_parquet_df(batch_df)
-                        saved_batch = cache.save_parquet(batch_key, flat_batch)
-                        batch_paths.append(saved_batch)
-                        del flat_batch
+                        if save_parquet:
+                            semi_batch = self._to_canonical_semi_wide(
+                                batch_long, harmonize=harmonize, requested_vars=vars_to_fetch
+                            )
+                            saved_batch = cache.save_parquet(batch_key, semi_batch)
+                            batch_paths.append(saved_batch)
+                            del semi_batch
+                        else:
+                            norm_long = self._harmonize_long_frame(batch_long, harmonize=harmonize)
+                            cache.save_parquet(batch_key, norm_long)
+                            batch_frames.append(norm_long)
 
-                    del batch_df, ghcn_batch
+                    del batch_long, ghcn_batch
                     gc.collect()
                     pbar.update(len(batch_stations))
 
-            stream_merge_parquet(
-                batch_paths,
-                out_file,
-                batch_size=batch_size,
-                delete_inputs=False,
-            )
-            if not keep_cache:
-                cache.cleanup(keep_on_failure=True)
-            return out_file
+            if save_parquet:
+                if batch_paths:
+                    stream_merge_parquet(
+                        batch_paths,
+                        out_file,
+                        batch_size=batch_size,
+                        delete_inputs=False,
+                    )
+                else:
+                    empty_semi = self._to_canonical_semi_wide(
+                        pd.DataFrame(), harmonize=harmonize, requested_vars=vars_to_fetch
+                    )
+                    atomic_write_parquet(empty_semi, out_file, index=False)
+                    cache.mark_empty("ghcn_data")
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return out_file
 
-        ghcn_inst = GHCN(
-            resolution=self.resolution,
-            region=self.region if not target_stations and not target_bounds else None,
-            stations=target_stations,
+            if not batch_frames:
+                cache.mark_empty("ghcn_data")
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return to_wide(pd.DataFrame()) if format.lower() == "wide" else self._harmonize_long_frame(pd.DataFrame(), harmonize=harmonize)
+
+            combined_long = pd.concat(batch_frames, ignore_index=True)
+            combined_long = _deduplicate_long_observations(combined_long)
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+            if format.lower() == "wide":
+                return to_wide(combined_long)
+            return combined_long
+
+        ghcn_inst = ghcn_cls(
+            region=None,
+            stations=resolved_stations,
             bounds=target_bounds,
-            cache_dir=str(self.output_dir / "cache"),
+            cache_dir=ghcn_cache_dir,
             apply_qc=self.apply_qc,
             async_workers=self.max_workers,
         )
 
-        total_units = len(target_stations) if target_stations else None
+        total_units = len(resolved_stations)
         with self.progress_bar(
             total=total_units,
             unit="station",
-            show_progress=show_progress,
+            show_progress=eff_progress,
         ) as pbar:
             pbar.set_postfix(resolution=self.resolution, phase="fetching")
             try:
-                df = ghcn_inst(
-                    variables=vars_to_fetch,
-                    start_date=start_str,
-                    end_date=end_str,
-                    format=format,
-                    apply_qc=self.apply_qc,
-                    **kwargs,
+                raw_long = ghcn_inst._run_async(
+                    ghcn_inst._fetch(
+                        variables=vars_to_fetch,
+                        start_date=t_range.start,
+                        end_date=t_range.end,
+                        format="long",
+                        apply_qc=self.apply_qc,
+                        **kwargs,
+                    )
                 )
             except Exception as exc:
                 cache.mark_failed("ghcn_data", exc)
                 raise
 
             n_stations_done = (
-                len(target_stations)
-                if target_stations
-                else (
-                    int(df["station"].nunique())
-                    if "station" in df.columns
-                    else max(1, len(df.columns))
-                )
+                int(raw_long["station"].nunique())
+                if not raw_long.empty and "station" in raw_long.columns
+                else total_units
             )
-            if total_units is None:
-                pbar.total = n_stations_done
-                pbar.refresh()
             pbar.set_postfix(resolution=self.resolution, stations=n_stations_done)
-            pbar.update(total_units if total_units is not None else n_stations_done)
+            pbar.update(total_units)
 
-        if df.empty:
+        norm_long = self._harmonize_long_frame(raw_long, harmonize=harmonize)
+
+        if norm_long.empty:
             cache.mark_empty("ghcn_data")
-        else:
-            try:
-                cache.save_parquet("ghcn_data", df)
-            except Exception:
-                pass
+            if save_parquet:
+                empty_semi = self._to_canonical_semi_wide(
+                    pd.DataFrame(), harmonize=harmonize, requested_vars=vars_to_fetch
+                )
+                atomic_write_parquet(empty_semi, out_file, index=False)
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return out_file
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+            return to_wide(pd.DataFrame()) if format.lower() == "wide" else norm_long
 
         if save_parquet:
-            flat_df = _prepare_parquet_df(df)
-            flat_df.to_parquet(out_file, index=False)
-            del flat_df, df
+            semi_df = self._to_canonical_semi_wide(
+                norm_long, harmonize=harmonize, requested_vars=vars_to_fetch
+            )
+            cache.save_parquet("ghcn_data", semi_df)
+            atomic_write_parquet(semi_df, out_file, index=False)
+            del semi_df, norm_long, raw_long
             gc.collect()
-            if not keep_cache:
-                cache.cleanup(keep_on_failure=True)
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return out_file
 
-        if not keep_cache:
-            cache.cleanup(keep_on_failure=True)
-        return df
+        if format.lower() == "wide":
+            wide_df = to_wide(norm_long)
+            cache.save_parquet("ghcn_data", wide_df)
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+            return wide_df
+
+        cache.save_parquet("ghcn_data", norm_long)
+        self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+        return norm_long
 
     def generate_metadata_catalogs(
         self,
@@ -3300,42 +3185,23 @@ class GHCNExtractor(BaseExtractor):
         bbox: Optional[SpatialBoundingBox] = None,
     ) -> Tuple[pathlib.Path, pathlib.Path]:
         """
-        Generate standardized metadata catalogs for GHCN stations:
-        - installation.parquet: Station inventory (station_id, station_name, latitude, longitude, elevation, network, country)
-        - parameters.parquet: Meteorological parameters registry (parameter, canonical_name, units, etc.)
+        Generate standardized ``installation.parquet`` and ``parameters.parquet``
+        metadata catalogs via ``MetadataCatalogWriter``.
 
-        Mathematical docstring:
-        Output catalogs:
-          installation: (N_stations, C_metadata) -> {output_dir}/metadata/installation.parquet
-          parameters: (N_parameters, C_param_info) -> {output_dir}/metadata/parameters.parquet
-
-        Parameters
-        ----------
-        stations_df : Optional[pd.DataFrame]
-            Pre-queried station metadata DataFrame. If None, queries get_stations().
-        output_dir : Optional[Union[str, Path]]
-            Target directory for metadata files. Defaults to self.output_dir / "metadata".
-        bbox : Optional[SpatialBoundingBox]
-            Spatial bounding box for station filtering if querying dynamically.
-
-        Returns
-        -------
-        Tuple[Path, Path]
-            Paths to (installation.parquet, parameters.parquet).
+        Shape contract:
+            installation: ``(N_stations, 8 + C_extra)`` -> ``{meta_dir}/installation.parquet``
+            parameters: ``(N_parameters, 8 + C_extra)`` -> ``{meta_dir}/parameters.parquet``
         """
         meta_dir = pathlib.Path(output_dir) if output_dir is not None else (self.output_dir / "metadata")
         meta_dir.mkdir(parents=True, exist_ok=True)
 
         if stations_df is None:
-            bounds_dict = {
-                "min_lat": bbox.lat_min,
-                "max_lat": bbox.lat_max,
-                "min_lon": bbox.lon_min,
-                "max_lon": bbox.lon_max,
-            } if bbox is not None else None
+            bounds_dict = _bounds_to_dict(bbox)
+            cls: Union[type[GHCNDaily], type[GHCNHourly]] = (
+                GHCNHourly if self.resolution.lower().startswith("hour") else GHCNDaily
+            )
             try:
-                stations_df = get_stations(
-                    resolution=self.resolution,
+                stations_df = cls.get_stations(
                     region=self.region,
                     bounds=bounds_dict,
                     cache_dir=str(self.output_dir / "cache"),
@@ -3344,88 +3210,52 @@ class GHCNExtractor(BaseExtractor):
                 logger.warning("Dynamic GHCN station lookup exception (%s); using fallback schema.", exc)
                 stations_df = pd.DataFrame()
 
-        install_rows: List[Dict[str, Any]] = []
+        prepared_stations: Optional[pd.DataFrame] = None
         if stations_df is not None and not stations_df.empty:
-            for _, row in stations_df.iterrows():
-                st_id = str(row.get("ID") or row.get("station") or row.get("station_id") or "")
-                country_code = st_id[:2] if len(st_id) >= 2 else "XX"
-                elev_val = row.get("ELEV")
-                if elev_val is None or pd.isna(elev_val):
-                    elev_val = row.get("elevation")
-                if elev_val is None or pd.isna(elev_val):
-                    elev_val = row.get("elev")
-                try:
-                    f_elev = float(elev_val)
-                    elevation_clean = 0.0 if np.isnan(f_elev) else f_elev
-                except (ValueError, TypeError):
-                    elevation_clean = 0.0
+            work = stations_df.copy()
+            if "country_name" in work.columns and "country" not in work.columns:
+                work["country"] = work["country_name"]
+            if "element_count" in work.columns and "sensor_count" not in work.columns:
+                work["sensor_count"] = pd.to_numeric(work["element_count"], errors="coerce")
 
-                row_dict: Dict[str, Any] = {
-                    "station_id": st_id,
-                    "station_name": str(row.get("NAME") or row.get("name") or st_id),
-                    "latitude": float(row.get("LAT") or row.get("latitude") or 0.0),
-                    "longitude": float(row.get("LON") or row.get("longitude") or 0.0),
-                    "elevation": elevation_clean,
-                    "network": f"ghcn_{self.resolution.lower()}",
-                    "country": str(row.get("country") or country_code),
-                    "sensor_count": int(row.get("element_count") or 3),
-                }
-                first_y = row.get("first_year")
-                last_y = row.get("last_year")
-                if first_y and pd.notna(first_y) and str(first_y).strip() != "":
-                    fy_str = str(int(float(first_y))) if str(first_y).strip().isdigit() else str(first_y)
-                    if fy_str.isdigit() and len(fy_str) == 4:
-                        fy_str = f"{fy_str}-01-01"
-                    row_dict["start_date"] = pd.to_datetime(fy_str, errors="coerce")
-                if last_y and pd.notna(last_y) and str(last_y).strip() != "":
-                    ly_str = str(int(float(last_y))) if str(last_y).strip().isdigit() else str(last_y)
-                    if ly_str.isdigit() and len(ly_str) == 4:
-                        ly_str = f"{ly_str}-12-31"
-                    row_dict["end_date"] = pd.to_datetime(ly_str, errors="coerce")
+            for yr_col, date_col, suffix in (
+                ("first_year", "start_date", "-01-01"),
+                ("last_year", "end_date", "-12-31"),
+            ):
+                if yr_col in work.columns and date_col not in work.columns:
+                    yr_num = pd.to_numeric(work[yr_col], errors="coerce")
+                    yr_str = yr_num.dropna().astype(int).astype(str) + suffix
+                    parsed_dates = pd.Series(pd.NaT, index=work.index, dtype="datetime64[ns]")
+                    if not yr_str.empty:
+                        parsed_dates.loc[yr_str.index] = pd.to_datetime(yr_str, errors="coerce")
+                    work[date_col] = parsed_dates
+            prepared_stations = work
 
-                install_rows.append(row_dict)
-
-        if install_rows:
-            install_df = pd.DataFrame(install_rows).drop_duplicates(subset=["station_id"])
-            if "start_date" in install_df.columns and install_df["start_date"].isna().all():
-                install_df = install_df.drop(columns=["start_date"])
-            if "end_date" in install_df.columns and install_df["end_date"].isna().all():
-                install_df = install_df.drop(columns=["end_date"])
-        else:
-            install_df = pd.DataFrame(
-                columns=["station_id", "station_name", "latitude", "longitude", "elevation", "network", "country", "sensor_count"]
-            )
-        install_path = meta_dir / "installation.parquet"
-        install_df.to_parquet(install_path, index=False)
-
-        param_df = pd.DataFrame(DEFAULT_GHCN_PARAMETERS)
-        param_path = meta_dir / "parameters.parquet"
-        param_df.to_parquet(param_path, index=False)
-
-        logger.info(
-            "Generated GHCN metadata catalogs at %s: installation.parquet (%d stations), parameters.parquet (%d variables)",
-            meta_dir, len(install_df), len(param_df),
+        writer = MetadataCatalogWriter(root_dir=self.output_dir)
+        return writer.write_catalogs(
+            source_key="ghcn",
+            stations_df=prepared_stations,
+            parameters_df=DEFAULT_GHCN_PARAMETERS,
+            network=f"ghcn_{self.resolution.lower()}",
+            merge=False,
+            output_dir=meta_dir,
         )
-        return install_path, param_path
 
-
-ghcn_daily = query_ghcn_daily
-ghcn_hourly = query_ghcn_hourly
 
 __all__ = [
-    'GHCNDaily',
-    'GHCNHourly',
-    'GHCN',
-    'GHCNExtractor',
-    'query_ghcn_daily',
-    'query_ghcn_hourly',
-    'ghcn_daily',
-    'ghcn_hourly',
-    'check_ghcn_availability',
-    'get_stations',
-    'get_african_stations',
-    'DEFAULT_KENYA_BOUNDS',
-    'AFRICAN_REGIONS',
-    'CONTINENT_REGIONS',
-    'GLOBAL_REGIONS',
+    "AFRICAN_REGIONS",
+    "CONTINENT_REGIONS",
+    "DEFAULT_GHCN_PARAMETERS",
+    "DEFAULT_KENYA_BOUNDS",
+    "GHCNDaily",
+    "GHCNDailyLexicon",
+    "GHCNExtractor",
+    "GHCNHourly",
+    "GHCNHourlyLexicon",
+    "GLOBAL_REGIONS",
+    "clean_daily_dataframe",
+    "clean_hourly_dataframe",
+    "resolve_daily_variable",
+    "resolve_hourly_variable",
+    "to_wide",
 ]

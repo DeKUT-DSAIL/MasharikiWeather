@@ -708,12 +708,14 @@ class TestSourceRegistryAndSpecs:
             "tropomi",
         }.issubset(point_sources)
 
-        # Every built-in spec is a frozen SourceSpec with lazy string extractor_cls
+        # Every built-in spec is a frozen SourceSpec with lazy string extractor_cls or bound class
         for src in expected_13:
             spec = SourceRegistry.get(src)
             assert isinstance(spec, SourceSpec)
             assert spec.name == src
-            assert isinstance(spec.extractor_cls, str) and ":" in spec.extractor_cls
+            assert (isinstance(spec.extractor_cls, str) and ":" in spec.extractor_cls) or isinstance(
+                spec.extractor_cls, type
+            )
             assert len(spec.variables) > 0
             assert SourceRegistry.has(src)
 

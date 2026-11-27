@@ -605,13 +605,14 @@ class TestExtractorIntegration:
             start_date: Any,
             end_date: Any,
             variables: Any = None,
+            **kwargs: Any,
         ) -> pd.DataFrame:
             called_run1.append(station_code)
             if station_code == "TA00003":
                 raise ValueError("Persistent station error")
             return _make_df(1.0 if station_code == "TA00001" else 2.0)
 
-        monkeypatch.setattr(ext, "extract_station", _fake_extract_run1)
+        monkeypatch.setattr(ext, "_extract_station", _fake_extract_run1)
 
         res1 = ext.extract(
             start_date="2023-01-01",
@@ -642,11 +643,12 @@ class TestExtractorIntegration:
             start_date: Any,
             end_date: Any,
             variables: Any = None,
+            **kwargs: Any,
         ) -> pd.DataFrame:
             called_run2.append(station_code)
             return _make_df(3.0)
 
-        monkeypatch.setattr(ext, "extract_station", _fake_extract_run2)
+        monkeypatch.setattr(ext, "_extract_station", _fake_extract_run2)
 
         res2 = ext.extract(
             start_date="2023-01-01",

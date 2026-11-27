@@ -9,12 +9,15 @@ Scientific Mandates:
 - Deterministic synthetic fixtures with network isolation.
 """
 
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 import xarray as xr
 
 from masharikiweather.dataset import (
@@ -22,12 +25,19 @@ from masharikiweather.dataset import (
     MasharikiWeatherDataset,
     canonicalize_variable_name,
 )
+from masharikiweather.extract.apis.base import KENYA_BBOX, BaseStationExtractor
+from masharikiweather.extract.apis.credentials import CredentialsError
+from masharikiweather.extract.apis.registry import SourceRegistry
+from masharikiweather.extract.apis.resilience import ExtractionCache
 from masharikiweather.extract.apis.tahmo import (
     DEFAULT_TAHMO_PARAMETERS,
+    SENSOR_COL_PATTERN,
     TAHMO_CANONICAL_TO_SHORT,
     TAHMO_SHORT_TO_CANONICAL,
     TAHMOExtractor,
+    _split_sensor_column,
 )
+from masharikiweather.extract.apis.units import get_aggregation_method, resolve_variable_spec
 
 EXPECTED_33_TAHMO_CODES: List[str] = [
     "ap", "cp", "dw", "ec", "ew", "ht", "lb", "ld", "le", "lp",
@@ -516,3 +526,520 @@ class TestTahmoMetadata:
         # Station with distinct ground-truth elevation preserves ground-truth while dem is present
         assert ds.stations_table.loc["TA00002", "elevation"] == 1500.0
         assert ds.stations_table.loc["TA00002", "dem"] == 1680.0
+
+
+class TestTahmoPhase2Remediation:
+    """
+    Comprehensive test suite for TAHMO API trimming, plugin registration,
+    single-layer resilience, InfluxDB/corrupt cache recovery, inclusive dates,
+    bbox/per-station coverage, uv_index regex safety, unit harmonization,
+    ordinal-slot Zarr schema, atomic writes, and unknown country handling.
+    """
+
+    def test_tahmo_api_trimming_and_registry_contract(self, tmp_path: Path) -> None:
+        """
+        Verify dead methods are deleted, extract_station is private, and TAHMOExtractor
+        subclasses BaseStationExtractor and registers with SourceRegistry.
+        """
+        assert not hasattr(TAHMOExtractor, "_parse_measurements_payload")
+        assert not hasattr(TAHMOExtractor, "_build_non_destructive_dataframe")
+        assert not hasattr(TAHMOExtractor, "extract_station")
+        assert callable(getattr(TAHMOExtractor, "_extract_station"))
+        assert issubclass(TAHMOExtractor, BaseStationExtractor)
+        assert SourceRegistry.resolve_extractor_class("tahmo") is TAHMOExtractor
+        assert getattr(TAHMOExtractor, "source_spec").name == "tahmo"
+
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
+        assert isinstance(ext, BaseStationExtractor)
+        ext.close()
+
+    def test_tahmo_single_retry_layer_and_fail_fast_ssl(self, tmp_path: Path) -> None:
+        """
+        Verify retries and RateLimiter run once per chunk in _request(), fail fast on
+        SSLError, CredentialsError, and non-429 4xx, parse HTTP-date Retry-After headers,
+        support custom ca_bundle, and close thread-local sessions cleanly.
+        """
+        ca_file = tmp_path / "custom_ca.pem"
+        ca_file.write_text("DUMMY_CERT", encoding="utf-8")
+
+        ext = TAHMOExtractor(
+            output_dir=tmp_path,
+            api_key="k",
+            api_secret="s",
+            request_delay=0.0,
+            transient_retry_delay=0.0,
+            retry_delay=0.0,
+            retries=2,
+            ca_bundle=ca_file,
+        )
+
+        # 1. Single retry layer: retries=2 means 2 HTTP attempts across 1 chunk (not 2*3=6)
+        mock_session = MagicMock()
+        mock_session.get.side_effect = requests.exceptions.ConnectionError("transient drop")
+        ext._local.session = mock_session
+
+        with patch("time.sleep"):
+            results = ext.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-01",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+                keep_cache=True,
+            )
+        assert mock_session.get.call_count == 2
+        assert "TA00001" in ext.failed_stations
+        assert results == {}
+
+        # Verify ca_bundle passed as verify argument
+        _, call_kwargs = mock_session.get.call_args
+        assert call_kwargs["verify"] == str(ca_file)
+
+        # 2. Fail fast on SSLError (1 attempt, 0 sleeps)
+        mock_session.reset_mock()
+        mock_session.get.side_effect = requests.exceptions.SSLError("bad cert")
+        with patch("time.sleep") as mock_sleep:
+            with pytest.raises(requests.exceptions.SSLError):
+                ext._request("services/assets/v2/stations")
+        assert mock_session.get.call_count == 1
+        mock_sleep.assert_not_called()
+
+        # 3. Fail fast on non-429 4xx (e.g. HTTP 404) and HTTP 401 CredentialsError
+        for status_code, expected_exc in [(404, requests.HTTPError), (401, CredentialsError)]:
+            mock_session.reset_mock()
+            resp_err = MagicMock()
+            resp_err.status_code = status_code
+            resp_err.raise_for_status.side_effect = requests.HTTPError(
+                f"HTTP {status_code}", response=resp_err
+            )
+            mock_session.get.side_effect = None
+            mock_session.get.return_value = resp_err
+            with patch("time.sleep") as mock_sleep:
+                with pytest.raises(expected_exc):
+                    ext._request("services/assets/v2/stations")
+            assert mock_session.get.call_count == 1
+            mock_sleep.assert_not_called()
+
+        # 4. HTTP 429 parses HTTP-date Retry-After without float() crash
+        mock_session.reset_mock()
+        resp_429 = MagicMock()
+        resp_429.status_code = 429
+        resp_429.headers = {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}
+        resp_200 = MagicMock()
+        resp_200.status_code = 200
+        resp_200.content = b'{"data": []}'
+        resp_200.json.return_value = {"data": []}
+        mock_session.get.side_effect = [resp_429, resp_200]
+        with patch("time.sleep") as mock_sleep:
+            out = ext._request("services/assets/v2/stations")
+        assert out == {"data": []}
+        assert mock_session.get.call_count == 2
+        mock_sleep.assert_called_once()
+
+        # 5. Tracked sessions are closed on close()
+        ext._local = type(ext._local)()
+        real_sess = ext._get_thread_session()
+        with patch.object(real_sess, "close", wraps=real_sess.close) as close_spy:
+            ext.close()
+        close_spy.assert_called_once()
+
+    def test_tahmo_influx_error_and_corrupt_parquet_rebuild(self, tmp_path: Path) -> None:
+        """
+        Verify InfluxDB error payloads raise and mark cache failed (not empty),
+        confirmed 200 OK empty responses mark empty, and corrupt yearly Parquets
+        are rebuilt on resume rather than skipped.
+        """
+        ext = TAHMOExtractor(
+            output_dir=tmp_path,
+            api_key="k",
+            api_secret="s",
+            request_delay=0.0,
+            transient_retry_delay=0.0,
+            retries=1,
+        )
+
+        # 1. Series error payload raises in _parse_measurements_fast
+        err_payload = {"results": [{"error": "database timeout"}]}
+        with pytest.raises(RuntimeError, match="database timeout"):
+            ext._parse_measurements_fast(err_payload)
+
+        # 2. Failed request marks cache failed (not empty) so resume=True retries it
+        with patch.object(ext, "_request", side_effect=RuntimeError("InfluxDB error")):
+            ext.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+                keep_cache=True,
+            )
+        assert "TA00001" in ext.failed_stations
+
+        # Confirm cache recorded 'failed' and NOT 'empty'
+        cache_dirs = list((tmp_path / ".extract_cache" / "tahmo").glob("*"))
+        assert len(cache_dirs) == 1
+        manifest = pd.read_json(cache_dirs[0] / "manifest.json")
+        part_entry = manifest["partitions"]["2024/TA00001"]
+        assert part_entry["status"] == "failed"
+
+        # 3. Confirmed 200 OK empty response marks cache 'empty'
+        ext2 = TAHMOExtractor(
+            output_dir=tmp_path / "empty_case",
+            api_key="k",
+            api_secret="s",
+            request_delay=0.0,
+        )
+        with patch.object(ext2, "_request", return_value={"results": [{"series": []}]}):
+            ext2.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+                keep_cache=True,
+            )
+        cache_dirs2 = list((tmp_path / "empty_case" / ".extract_cache" / "tahmo").glob("*"))
+        assert len(cache_dirs2) == 1
+        manifest2 = pd.read_json(cache_dirs2[0] / "manifest.json")
+        assert manifest2["partitions"]["2024/TA00001"]["status"] == "empty"
+
+        # 4. Corrupt existing yearly Parquet triggers rebuild on resume=True
+        corrupt_dir = tmp_path / "corrupt_case"
+        corrupt_dir.mkdir(parents=True)
+        corrupt_parquet = corrupt_dir / "2024.parquet"
+        corrupt_parquet.write_bytes(b"NOT_A_VALID_PARQUET")
+        assert TAHMOExtractor._inspect_existing_yearly_parquet(corrupt_parquet) is None
+
+        ext3 = TAHMOExtractor(
+            output_dir=corrupt_dir,
+            api_key="k",
+            api_secret="s",
+            request_delay=0.0,
+        )
+        valid_payload = {
+            "results": [
+                {
+                    "series": [
+                        {
+                            "columns": ["time", "quality", "variable", "sensor", "value"],
+                            "values": [["2024-01-01T12:00:00Z", 1, "te", "S1", 23.5]],
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(ext3, "_request", return_value=valid_payload):
+            res = ext3.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-02",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+                resume=True,
+            )
+        assert "2024" in res
+        rebuilt_df = pd.read_parquet(res["2024"])
+        assert len(rebuilt_df) == 1
+        assert float(rebuilt_df["te"].iloc[0]) == pytest.approx(23.5)
+
+    def test_tahmo_inclusive_single_day_and_utc_naive(self, tmp_path: Path) -> None:
+        """
+        Verify single-day s_date == e_date queries succeed, expand date-only end
+        bounds to 23:59:59.999999, and emit tz-naive UTC timestamps from non-UTC offsets.
+        """
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+        captured_params: List[Dict[str, Any]] = []
+
+        def _mock_req(endpoint: str, params: Any = None, **kwargs: Any) -> Dict[str, Any]:
+            captured_params.append(dict(params or {}))
+            return {
+                "results": [
+                    {
+                        "series": [
+                            {
+                                "columns": ["time", "quality", "variable", "sensor", "value"],
+                                "values": [
+                                    ["2024-01-15T00:00:00+03:00", 1, "te", "S1", 19.0],
+                                    ["2024-01-15T23:55:00Z", 1, "te", "S1", 21.0],
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+
+        with patch.object(ext, "_request", side_effect=_mock_req):
+            df_day = ext._extract_station("TA00001", "2024-01-15", "2024-01-15")
+            assert len(captured_params) == 1
+            assert captured_params[0]["start"] == "2024-01-15T00:00:00Z"
+            assert captured_params[0]["end"] == "2024-01-15T23:59:59Z"
+            assert df_day.index.tz is None
+            assert pd.Timestamp("2024-01-15 23:55:00") in df_day.index
+            # 00:00+03:00 converted to 2024-01-14 21:00 UTC is clipped outside [Jan 15 00:00, Jan 15 23:59:59]
+            assert pd.Timestamp("2024-01-14 21:00:00") not in df_day.index
+
+            # Exact identical timestamp bounds also succeed
+            df_instant = ext._extract_station("TA00001", "2024-01-15T23:55:00Z", "2024-01-15T23:55:00Z")
+            assert len(df_instant) == 1
+
+    def test_tahmo_bbox_with_stations_per_station_coverage_and_hashes(self, tmp_path: Path) -> None:
+        """
+        Verify bbox filtering applies even when explicit stations are passed,
+        per-station coverage in _inspect_existing_yearly_parquet detects stations
+        ending early, and Zarr filenames / cache keys embed parameter hashes.
+        """
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+
+        # 1. Enforce bbox even when stations is supplied
+        mock_bbox_stations = pd.DataFrame([
+            {"station_code": "TA00001", "name": "Nairobi", "lat": -1.28, "lon": 36.82, "elevation": 1680.0, "country": "KE", "status": 1, "start_date": pd.Timestamp("2018-01-01")},
+        ])
+        called_stations: List[Tuple[str, str, str]] = []
+
+        def _fake_station(
+            station_code: str,
+            start_date: Any,
+            end_date: Any,
+            variables: Any = None,
+            **kwargs: Any,
+        ) -> pd.DataFrame:
+            s_str = pd.Timestamp(start_date).strftime("%Y-%m-%d")
+            e_str = pd.Timestamp(end_date).strftime("%Y-%m-%d")
+            called_stations.append((station_code, s_str, e_str))
+            idx = pd.date_range(s_str, e_str, freq="D")
+            return pd.DataFrame({"te_S1": np.full(len(idx), 22.0, dtype=np.float32)}, index=idx)
+
+        with patch.object(ext, "get_stations", return_value=mock_bbox_stations), \
+             patch.object(ext, "_extract_station", side_effect=_fake_station):
+            res = ext.extract(
+                start_date="2023-01-01",
+                end_date="2023-01-05",
+                stations=["TA00001", "TA99999"],  # TA99999 outside KENYA_BBOX
+                bbox=KENYA_BBOX,
+                save_zarr=True,
+                generate_metadata=False,
+                show_progress=False,
+            )
+
+        assert [c[0] for c in called_stations] == ["TA00001"]
+        assert "TA99999" not in [c[0] for c in called_stations]
+        # Zarr filename includes deterministic 8-char request hash suffix
+        assert "_zarr" in res
+        zarr_name = Path(res["_zarr"]).name
+        assert zarr_name.startswith("tahmo_stations_20230101_20230105_")
+        assert len(zarr_name.replace("tahmo_stations_20230101_20230105_", "").replace(".zarr", "")) == 8
+
+        # 2. Per-station coverage: TA00001 covers Jan 1-10, TA00002 ends early at Jan 5
+        inc_dir = tmp_path / "per_station_cov"
+        ext_inc = TAHMOExtractor(output_dir=inc_dir, api_key="k", api_secret="s", request_delay=0.0)
+        seed_df = pd.concat(
+            [
+                pd.DataFrame(
+                    {
+                        "time": pd.date_range("2023-01-01", "2023-01-10", freq="D"),
+                        "station_id": "TA00001",
+                        "sensor_id": "S1",
+                        "te": np.float32(20.0),
+                    }
+                ),
+                pd.DataFrame(
+                    {
+                        "time": pd.date_range("2023-01-01", "2023-01-05", freq="D"),
+                        "station_id": "TA00002",
+                        "sensor_id": "S1",
+                        "te": np.float32(21.0),
+                    }
+                ),
+            ],
+            ignore_index=True,
+        )
+        seed_df.to_parquet(inc_dir / "2023.parquet", index=False)
+
+        inspected = TAHMOExtractor._inspect_existing_yearly_parquet(inc_dir / "2023.parquet")
+        assert inspected is not None
+        _, _, st_set, _, per_st_bounds = inspected
+        assert st_set == {"TA00001", "TA00002"}
+        assert per_st_bounds["TA00001"] == (pd.Timestamp("2023-01-01"), pd.Timestamp("2023-01-10"))
+        assert per_st_bounds["TA00002"] == (pd.Timestamp("2023-01-01"), pd.Timestamp("2023-01-05"))
+
+        called_stations.clear()
+        with patch.object(ext_inc, "_extract_station", side_effect=_fake_station):
+            res_inc = ext_inc.extract(
+                start_date="2023-01-01",
+                end_date="2023-01-10",
+                stations=["TA00001", "TA00002"],
+                variables=["te"],
+                generate_metadata=False,
+                show_progress=False,
+            )
+
+        # Only TA00002 should be fetched for uncovered Jan 6-10
+        assert called_stations == [("TA00002", "2023-01-06", "2023-01-10")]
+        merged = pd.read_parquet(res_inc["2023"])
+        ta2_max = pd.to_datetime(merged.loc[merged["station_id"] == "TA00002", "time"]).max()
+        assert ta2_max == pd.Timestamp("2023-01-10")
+
+    def test_tahmo_sensor_pattern_uv_index_and_33_vars_resolution(self) -> None:
+        """
+        Verify SENSOR_COL_PATTERN does not misclassify uv_index as variable='uv', sensor='index',
+        and verify all 33 TAHMO variables resolve through registry.py and units.py.
+        """
+        assert SENSOR_COL_PATTERN.match("uv_index") is None
+        assert _split_sensor_column("uv_index") == ("uv_index", None)
+        assert _split_sensor_column("te_S001402") == ("te", "S001402")
+        assert _split_sensor_column("2m_temperature_S001") == ("2m_temperature", "S001")
+
+        idx = pd.date_range("2024-01-01", periods=2, freq="h")
+        df_uv = pd.DataFrame({"uv_index": [3.5, 4.0], "te_S001": [22.0, 23.0]}, index=idx)
+        semi = TAHMOExtractor._station_df_to_semi_wide(df_uv, "TA00001")
+        assert "uv_index" in semi.columns
+        assert "uv" not in semi.columns
+        assert set(semi["sensor_id"].unique()) == {"primary", "S001"}
+        assert "index" not in set(semi["sensor_id"].unique())
+
+        for code in EXPECTED_33_TAHMO_CODES:
+            spec_reg = SourceRegistry.resolve_variable("tahmo", code)
+            assert spec_reg is not None
+            assert resolve_variable_spec(code) is not None or spec_reg.canonical_name in (
+                "permittivity_pore_water",
+                "temperature_probe",
+            )
+
+    def test_tahmo_unit_conversion_hpa_to_pa_and_sr_flux(self, tmp_path: Path) -> None:
+        """
+        Verify hPa -> Pa conversion for ap, lp, vp and W m-2 flux / J m**-2 integration
+        for sr via units.py.
+        """
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+        payload = {
+            "results": [
+                {
+                    "series": [
+                        {
+                            "columns": ["time", "quality", "variable", "sensor", "value"],
+                            "values": [
+                                ["2024-04-01T09:00:00Z", 1, "ap", "S1", 850.0],
+                                ["2024-04-01T09:05:00Z", 1, "ap", "S1", 851.0],
+                                ["2024-04-01T09:00:00Z", 1, "lp", None, 845.0],
+                                ["2024-04-01T09:05:00Z", 1, "lp", None, 846.0],
+                                ["2024-04-01T09:00:00Z", 1, "vp", "S2", 15.0],
+                                ["2024-04-01T09:05:00Z", 1, "vp", "S2", 16.0],
+                                ["2024-04-01T09:00:00Z", 1, "sr", None, 500.0],
+                                ["2024-04-01T09:05:00Z", 1, "sr", None, 600.0],
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+
+        with patch.object(ext, "_request", return_value=payload):
+            df_flux = ext._extract_station("TA00001", "2024-04-01", "2024-04-01")
+            np.testing.assert_allclose(df_flux["ap_S1"].to_numpy(), [85000.0, 85100.0], rtol=1e-5)
+            np.testing.assert_allclose(df_flux["lp"].to_numpy(), [84500.0, 84600.0], rtol=1e-5)
+            np.testing.assert_allclose(df_flux["vp_S2"].to_numpy(), [1500.0, 1600.0], rtol=1e-5)
+            # sr kept in W m**-2 intensive flux by default
+            np.testing.assert_allclose(df_flux["sr"].to_numpy(), [500.0, 600.0], rtol=1e-5)
+            assert get_aggregation_method("surface_downwelling_shortwave_flux") == "mean"
+
+            # Optional integration over inferred 300s step -> J m**-2
+            df_energy = ext._extract_station(
+                "TA00001",
+                "2024-04-01",
+                "2024-04-01",
+                integrate_radiation=True,
+            )
+            np.testing.assert_allclose(
+                df_energy["sr"].to_numpy(),
+                [500.0 * 300.0, 600.0 * 300.0],
+                rtol=1e-5,
+            )
+
+    def test_tahmo_ordinal_slot_zarr_and_atomic_writes_and_dataset_cache_key(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ordinal-slot Zarr schema (time, station, {var}_slot) + {var}_sensor_id,
+        atomic preservation on Zarr write failure, and dataset ('controlled'/'raw') cache isolation.
+        """
+        idx = pd.date_range("2024-01-01", periods=3, freq="h")
+        dataframes = {
+            "TA00001": pd.DataFrame(
+                {
+                    "te_S1": np.array([20.0, 21.0, 22.0], dtype=np.float32),
+                    "te_S2": np.array([20.5, 21.5, 22.5], dtype=np.float32),
+                    "ap": np.array([85000.0, 85100.0, 85200.0], dtype=np.float32),
+                    "uv_index": np.array([2.0, 3.0, 4.0], dtype=np.float32),
+                },
+                index=idx,
+            ),
+            "TA00002": pd.DataFrame(
+                {
+                    "te_S3": np.array([24.0, 25.0, 26.0], dtype=np.float32),
+                    "ap": np.array([88000.0, 88100.0, 88200.0], dtype=np.float32),
+                },
+                index=idx,
+            ),
+        }
+
+        zarr_path = tmp_path / "ordinal_test.zarr"
+        written = TAHMOExtractor._write_zarr_ordinal_slots(zarr_path, dataframes=dataframes)
+        assert written == zarr_path
+
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
+        ds = ext.open_zarr(zarr_path)
+        assert ds["te"].dims == ("time", "station", "te_slot")
+        assert ds["te_sensor_id"].dims == ("station", "te_slot")
+        assert ds["ap"].dims == ("time", "station")
+        assert ds["ap"].attrs["units"] == "Pa"
+        assert ds["uv_index"].dims == ("time", "station")
+        assert pd.DatetimeIndex(ds["time"].values).tz is None
+
+        # Atomic rollback: if a subsequent Zarr write raises mid-flight, original store remains intact
+        with patch("xarray.Dataset.to_zarr", side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                TAHMOExtractor._write_zarr_ordinal_slots(zarr_path, dataframes=dataframes)
+        ds_after = ext.open_zarr(zarr_path)
+        assert "te" in ds_after and "ap" in ds_after
+
+        # Dataset tier ('controlled' vs 'raw') produces distinct cache request hashes
+        c_ctrl = ExtractionCache(
+            tmp_path,
+            source="tahmo",
+            request_params={"start_date": "2024-01-01", "end_date": "2024-01-02", "dataset": "controlled"},
+        )
+        c_raw = ExtractionCache(
+            tmp_path,
+            source="tahmo",
+            request_params={"start_date": "2024-01-01", "end_date": "2024-01-02", "dataset": "raw"},
+        )
+        assert c_ctrl.request_hash != c_raw.request_hash
+
+    def test_tahmo_unknown_country_defaults_to_none_not_ke(self, tmp_path: Path) -> None:
+        """
+        Verify unknown station country defaults to None (never 'KE') and unknown
+        elevation defaults to NaN (never 0.0) in get_stations and MetadataCatalogWriter.
+        """
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
+        mock_raw = {
+            "data": [
+                {
+                    "code": "TA00777",
+                    "name": "No Country Station",
+                    "status": 1,
+                    "location": {"latitude": 1.25, "longitude": 32.5},
+                }
+            ]
+        }
+        with patch.object(ext, "_request", return_value=mock_raw):
+            st_df = ext.get_stations()
+
+        assert len(st_df) == 1
+        assert st_df["country"].iloc[0] is None
+        assert pd.isna(st_df["elevation"].iloc[0])
+
+        inst_p, _ = ext.generate_metadata_catalogs(stations_df=st_df)
+        inst_df = pd.read_parquet(inst_p)
+        assert inst_df["country"].iloc[0] is None
+        assert pd.isna(inst_df["elevation"].iloc[0])
+

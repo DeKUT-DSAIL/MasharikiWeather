@@ -26,10 +26,10 @@ from masharikiweather.extract.apis.base import (
 )
 from masharikiweather.extract.apis.cds_insitu import (
     CDSInSituExtractor,
+    _parse_cds_insitu_dataset,
     canonicalize_cds_insitu_variable,
     cds_insitu_canonical_to_raw,
     parse_cds_insitu_dataframe,
-    parse_cds_insitu_dataset,
 )
 from masharikiweather.extract.apis.credentials import (
     CredentialsError,
@@ -683,23 +683,29 @@ class TestTAHMOExtractor:
     """Test non-destructive multi-sensor data preservation and quality filtering."""
 
     def test_non_destructive_sensor_preservation(self, tmp_path: Path):
-        extractor = TAHMOExtractor(output_dir=tmp_path, api_key="dummy", api_secret="dummy")
-
-        # Simulate two collocated relative humidity sensors on same station
-        holder = {
-            "rh": [
-                ("2024-01-01T00:00:00Z", 65.0, "S001402", 1),
-                ("2024-01-01T01:00:00Z", 68.0, "S001402", 1),
-                ("2024-01-01T00:00:00Z", 64.5, "S001403", 1),
-                ("2024-01-01T01:00:00Z", 67.5, "S001403", 1),
-            ],
-            "te": [
-                ("2024-01-01T00:00:00Z", 22.0, "S000100", 1),
-                ("2024-01-01T01:00:00Z", 23.0, "S000100", 1),
-            ],
+        extractor = TAHMOExtractor(output_dir=tmp_path, api_key="dummy", api_secret="dummy", request_delay=0.0)
+        payload = {
+            "results": [
+                {
+                    "series": [
+                        {
+                            "columns": ["time", "quality", "variable", "sensor", "value"],
+                            "values": [
+                                ["2024-01-01T00:00:00Z", 1, "rh", "S001402", 65.0],
+                                ["2024-01-01T01:00:00Z", 1, "rh", "S001402", 68.0],
+                                ["2024-01-01T00:00:00Z", 1, "rh", "S001403", 64.5],
+                                ["2024-01-01T01:00:00Z", 1, "rh", "S001403", 67.5],
+                                ["2024-01-01T00:00:00Z", 1, "te", "S000100", 22.0],
+                                ["2024-01-01T01:00:00Z", 1, "te", "S000100", 23.0],
+                            ],
+                        }
+                    ]
+                }
+            ]
         }
 
-        df = extractor._build_non_destructive_dataframe(holder)
+        with patch.object(extractor, "_request", return_value=payload):
+            df = extractor._extract_station("TA00001", "2024-01-01", "2024-01-01")
         # Verify that both sensors exist as distinct columns without averaging
         assert "rh_S001402" in df.columns
         assert "rh_S001403" in df.columns
@@ -723,10 +729,9 @@ class TestTAHMOExtractor:
                 }
             ]
         }
-        holder = {}
-        extractor._parse_measurements_payload(payload, variables=["te"], series_holder=holder)
-        assert holder["te"][0][1] == 20.0
-        assert np.isnan(holder["te"][1][1])  # Converted to NaN
+        flat_df = extractor._parse_measurements_fast(payload, variables=["te"])
+        assert flat_df["value"].iloc[0] == pytest.approx(20.0)
+        assert np.isnan(flat_df["value"].iloc[1])  # Converted to NaN
 
     def test_generate_metadata_catalogs(self, tmp_path: Path):
         extractor = TAHMOExtractor(output_dir=tmp_path, api_key="dummy", api_secret="dummy")
@@ -844,15 +849,15 @@ class TestTAHMOExtractor:
         extractor = TAHMOExtractor(output_dir=tahmo_dir, api_key="dummy", api_secret="dummy", request_delay=0.0)
         assert extractor.request_delay == 0.0
 
-        # Mock extract_station to succeed for TA00001 and fail for TA00002
-        def mock_extract(station_code, start_date, end_date, variables=None):
+        # Mock _extract_station to succeed for TA00001 and fail for TA00002
+        def mock_extract(station_code, start_date, end_date, variables=None, **kwargs):
             if station_code == "TA00001":
                 idx = pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC")
                 return pd.DataFrame({"te_S1": [20.0, 21.0, 22.0]}, index=idx)
             raise RuntimeError("Legacy server timeout")
 
         with patch.object(extractor, "get_stations") as mock_get_st, \
-             patch.object(extractor, "extract_station", side_effect=mock_extract):
+             patch.object(extractor, "_extract_station", side_effect=mock_extract):
             mock_get_st.return_value = pd.DataFrame([
                 {"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"},
                 {"station_code": "TA00002", "name": "St2", "lat": -1.3, "lon": 36.9, "country": "KE"},
@@ -880,7 +885,7 @@ class TestTAHMOExtractor:
         tahmo_dir = tmp_path / "obs" / "tahmo"
         extractor = TAHMOExtractor(output_dir=tahmo_dir, api_key="dummy", api_secret="dummy", request_delay=0.0)
 
-        def mock_extract(station_code, start_date, end_date, variables=None):
+        def mock_extract(station_code, start_date, end_date, variables=None, **kwargs):
             idx = pd.date_range(start_date, end_date, freq="12h", tz="UTC")
             if len(idx) == 0:
                 return pd.DataFrame()
@@ -897,7 +902,7 @@ class TestTAHMOExtractor:
             return pd.DataFrame({"rh_S3": np.arange(len(idx), dtype=np.float32) + 50.0}, index=idx)
 
         with patch.object(extractor, "get_stations") as mock_get_st, \
-             patch.object(extractor, "extract_station", side_effect=mock_extract):
+             patch.object(extractor, "_extract_station", side_effect=mock_extract):
             mock_get_st.return_value = pd.DataFrame([
                 {"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"},
                 {"station_code": "TA00002", "name": "St2", "lat": -1.3, "lon": 36.9, "country": "KE"},
@@ -942,7 +947,7 @@ class TestTAHMOExtractor:
         station_dir = tmp_path / "station_mode"
         ext_station = TAHMOExtractor(output_dir=station_dir, api_key="dummy", api_secret="dummy", request_delay=0.0)
         with patch.object(ext_station, "get_stations") as mock_get_st2, \
-             patch.object(ext_station, "extract_station", side_effect=mock_extract):
+             patch.object(ext_station, "_extract_station", side_effect=mock_extract):
             mock_get_st2.return_value = pd.DataFrame([
                 {"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"},
             ])
@@ -1002,7 +1007,7 @@ class TestTAHMOExtractor:
         )
         cached_df.to_parquet(cache_dir / "TA00001.parquet", index=False)
 
-        with patch.object(extractor, "extract_station") as mock_extract:
+        with patch.object(extractor, "_extract_station") as mock_extract:
             results = extractor.extract(
                 start_date="2024-01-01",
                 end_date="2024-01-02",
@@ -1035,7 +1040,7 @@ class TestTAHMOExtractor:
         mock_df = pd.DataFrame({"te_S1": [20.0, 21.0, 22.0]}, index=idx)
 
         with patch.object(default_ext, "get_stations") as mock_get_st, \
-             patch.object(default_ext, "extract_station", return_value=mock_df) as mock_st, \
+             patch.object(default_ext, "_extract_station", return_value=mock_df) as mock_st, \
              patch("concurrent.futures.ThreadPoolExecutor", wraps=concurrent.futures.ThreadPoolExecutor) as mock_pool:
             mock_get_st.return_value = pd.DataFrame([
                 {"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"},
@@ -1064,7 +1069,7 @@ class TestTAHMOExtractor:
 
         # Test pull_station_data forwards max_workers to TAHMOExtractor and extract
         with patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor.get_stations") as mock_ps_st, \
-             patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor.extract_station", return_value=mock_df), \
+             patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor._extract_station", return_value=mock_df), \
              patch("concurrent.futures.ThreadPoolExecutor", wraps=concurrent.futures.ThreadPoolExecutor) as mock_pool_ps:
             mock_ps_st.return_value = pd.DataFrame([
                 {"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"},
@@ -1123,8 +1128,8 @@ class TestTAHMOExtractor:
 
     def test_tahmo_request_retry_and_ssl_passthrough(self, tmp_path: Path) -> None:
         """
-        Verify that _request respects retry_delay across retries, passes verify_ssl to session.get,
-        and halts immediately on non-retryable 401 authentication errors.
+        Verify that _request respects retry_delay across transient retries, passes verify_ssl
+        to session.get, and halts immediately on SSLError and non-retryable 401 auth errors.
 
         Mathematical docstring:
         Input: Mocked requests session and mocked time.sleep.
@@ -1163,11 +1168,11 @@ class TestTAHMOExtractor:
             verify=False,
         )
 
-        # 2. Network error retried with retry_delay
+        # 2. Transient network error retried with exponential backoff, while SSLError fails fast
         mock_session.reset_mock()
         mock_session.get.side_effect = [
-            requests.exceptions.SSLError("certificate has expired"),
-            requests.exceptions.SSLError("certificate has expired"),
+            requests.exceptions.Timeout("read timed out"),
+            requests.exceptions.ConnectionError("connection reset"),
             mock_resp_success,
         ]
 
@@ -1175,9 +1180,16 @@ class TestTAHMOExtractor:
             res_retry = extractor._request("test/endpoint")
             assert res_retry == {"status": "ok"}
             assert mock_session.get.call_count == 3
-            # Two transient retries use exponential backoff (5.0s, 15.0s)
             assert mock_sleep.call_count == 2
             mock_sleep.assert_called_with(15.0)
+
+        mock_session.reset_mock()
+        mock_session.get.side_effect = requests.exceptions.SSLError("certificate has expired")
+        with patch("time.sleep") as mock_sleep_ssl:
+            with pytest.raises(requests.exceptions.SSLError):
+                extractor._request("test/endpoint")
+            assert mock_session.get.call_count == 1
+            mock_sleep_ssl.assert_not_called()
 
         # 3. Exhausted retries raises exception
         mock_session.reset_mock()
@@ -1203,7 +1215,7 @@ class TestTAHMOExtractor:
         # 5. pull_station_data forwards verify_ssl and retry_delay
         mock_df = pd.DataFrame({"te_S1": [20.0]}, index=pd.date_range("2024-01-01", periods=1, freq="h"))
         with patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor.get_stations") as mock_ps_st, \
-             patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor.extract_station", return_value=mock_df), \
+             patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor._extract_station", return_value=mock_df), \
              patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor.__init__", return_value=None) as mock_ext_init:
             try:
                 pull_station_data(
@@ -1362,13 +1374,13 @@ class TestTAHMOExtractor:
             assert "station_name" not in df_st.columns
 
             st1 = df_st[df_st["station_code"] == "TA00001"].iloc[0]
-            assert pd.to_datetime(st1["start_date"]) == pd.Timestamp("2015-06-01 00:00:00+0000", tz="UTC")
+            assert pd.to_datetime(st1["start_date"]) == pd.Timestamp("2015-06-01 00:00:00")
 
             st2 = df_st[df_st["station_code"] == "TA00002"].iloc[0]
             assert pd.to_datetime(st2["start_date"]) == pd.Timestamp("2018-03-15")
 
             st3 = df_st[df_st["station_code"] == "TA00003"].iloc[0]
-            assert pd.to_datetime(st3["start_date"]) == pd.Timestamp("2019-01-01 12:00:00+0000", tz="UTC")
+            assert pd.to_datetime(st3["start_date"]) == pd.Timestamp("2019-01-01 12:00:00")
 
             st4 = df_st[df_st["station_code"] == "TA00004"].iloc[0]
             assert pd.to_datetime(st4["start_date"]) == pd.Timestamp("2020-01-01")
@@ -1434,13 +1446,12 @@ class TestTAHMOExtractor:
         df_inst = pd.read_parquet(inst_p)
         assert len(df_inst) == 3
         assert "start_date" in df_inst.columns
-        assert "name" in df_inst.columns
-        assert "station_name" not in df_inst.columns
+        assert "station_name" in df_inst.columns
         assert "end_date" not in df_inst.columns
         assert "sensor_count" not in df_inst.columns
 
         r1 = df_inst[df_inst["station_id"] == "TA00001"].iloc[0]
-        assert pd.to_datetime(r1["start_date"]) == pd.Timestamp("2016-01-01 00:00:00+0000", tz="UTC")
+        assert pd.to_datetime(r1["start_date"]) == pd.Timestamp("2016-01-01 00:00:00")
 
         r2 = df_inst[df_inst["station_id"] == "TA00002"].iloc[0]
         assert pd.to_datetime(r2["start_date"]).strftime("%Y-%m-%d") == "2018-05-10"
@@ -1470,7 +1481,7 @@ class TestTAHMOExtractor:
         extractor = TAHMOExtractor(output_dir=tmp_path, api_key="dummy", api_secret="dummy")
         recorded_params = []
 
-        def mock_request(endpoint, params=None):
+        def mock_request(endpoint, params=None, **kwargs):
             recorded_params.append(dict(params or {}))
             return {
                 "results": [
@@ -1490,16 +1501,16 @@ class TestTAHMOExtractor:
 
         with patch.object(extractor, "_request", side_effect=mock_request):
             # 1. Querying all variables: 'variable' param must be omitted for 33x throughput
-            extractor.extract_station("TA00001", "2024-01-01", "2024-01-02", variables=None)
+            extractor._extract_station("TA00001", "2024-01-01", "2024-01-02", variables=None)
             assert len(recorded_params) > 0
             assert "variable" not in recorded_params[-1]
 
             # 2. Querying 'all': 'variable' param must also be omitted
-            extractor.extract_station("TA00001", "2024-01-01", "2024-01-02", variables="all")
+            extractor._extract_station("TA00001", "2024-01-01", "2024-01-02", variables="all")
             assert "variable" not in recorded_params[-1]
 
             # 3. Explicit single variable requested: 'variable' param should be included
-            extractor.extract_station("TA00001", "2024-01-01", "2024-01-02", variables=["2m_temperature"])
+            extractor._extract_station("TA00001", "2024-01-01", "2024-01-02", variables=["2m_temperature"])
             assert "variable" in recorded_params[-1]
             assert recorded_params[-1]["variable"] == "te"
 
@@ -1544,18 +1555,14 @@ class TestTAHMOExtractor:
             st2 = df_st[df_st["station_code"] == "TA00002"].iloc[0]
             assert st2["name"] == "Station With City Only"
 
-            # Check generate_metadata_catalogs writes human-readable names to both installation and stations parquet
+            # Check generate_metadata_catalogs writes human-readable names to canonical installation.parquet
             inst_p, param_p = extractor.generate_metadata_catalogs(stations_df=df_st, output_dir=tmp_path / "meta_naming")
             assert inst_p.exists()
-            stations_p = tmp_path / "meta_naming" / "stations.parquet"
-            assert stations_p.exists()
+            assert param_p.exists()
 
             df_inst = pd.read_parquet(inst_p)
-            assert df_inst[df_inst["station_id"] == "TA00001"]["name"].iloc[0] == "Benso Senior High School"
-            assert "station_name" not in df_inst.columns
-            df_stations = pd.read_parquet(stations_p)
-            assert df_stations[df_stations["station_id"] == "TA00001"]["name"].iloc[0] == "Benso Senior High School"
-            assert "station_name" not in df_stations.columns
+            assert df_inst[df_inst["station_id"] == "TA00001"]["station_name"].iloc[0] == "Benso Senior High School"
+            assert df_inst[df_inst["station_id"] == "TA00002"]["station_name"].iloc[0] == "Station With City Only"
 
 
 # ==============================================================================
@@ -1636,29 +1643,27 @@ class TestCDSInSituExtractor:
                 b"air_temperature",
                 b"accumulated_precipitation",
             ],
-            "observation_value": [21.5, 0.2, 18.0, 1.4],
+            "observation_value": [294.65, 0.0002, 291.15, 0.0014],
             "quality_flag": [0, 0, 0, 0],
         }
         raw_df = pd.DataFrame(raw_data)
         parsed = parse_cds_insitu_dataframe(raw_df, harmonize=True)
 
-        # Verify un-nested columns
+        # Verify un-nested observation columns and excluded metadata columns
         assert "station_id" in parsed.columns
-        assert "station_name" in parsed.columns
-        assert "elevation" in parsed.columns
         assert "2m_temperature" in parsed.columns
         assert "total_precipitation" in parsed.columns
+        for meta_col in ("station_name", "elevation", "latitude", "longitude"):
+            assert meta_col not in parsed.columns
 
         # Verify byte-strings are decoded
         assert parsed["station_id"].iloc[0] == "TA0001"
-        assert parsed["station_name"].iloc[0] == "Station Alpha"
 
-        # Verify pivoted row count: 2 stations at 1 timestamp = 2 rows
+        # Verify pivoted row count: 2 stations at 1 timestamp = 2 rows, and default K->degC, m->mm conversion
         assert len(parsed) == 2
         row_alpha = parsed[parsed["station_id"] == "TA0001"].iloc[0]
         assert row_alpha["2m_temperature"] == pytest.approx(21.5)
         assert row_alpha["total_precipitation"] == pytest.approx(0.2)
-        assert row_alpha["elevation"] == pytest.approx(1680.0)
 
     def test_cds_insitu_canonical_mapping(self):
         assert canonicalize_cds_insitu_variable("air_temperature") == "2m_temperature"
@@ -2503,6 +2508,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
         start_date: Any,
         end_date: Any,
         variables: Any = None,
+        **kwargs: Any,
     ) -> pd.DataFrame:
         s_str = pd.Timestamp(start_date).strftime("%Y-%m-%d")
         e_str = pd.Timestamp(end_date).strftime("%Y-%m-%d")
@@ -2510,7 +2516,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
         dates = pd.date_range(s_str, e_str, freq="D")
         return pd.DataFrame({"te_S001": np.full(len(dates), 21.0)}, index=pd.DatetimeIndex(dates, name="time"))
 
-    monkeypatch.setattr(ext, "extract_station", _fake_extract_station)
+    monkeypatch.setattr(ext, "_extract_station", _fake_extract_station)
     monkeypatch.setattr(ext, "generate_metadata_catalogs", lambda **kw: None)
 
     # 1. Initial pull: TA00001 for Jan 1 - Jan 10
@@ -2650,10 +2656,10 @@ def test_cds_insitu_separates_daily_and_sub_daily_filenames(tmp_path: Path, monk
     monkeypatch.setattr(ext_daily, "_get_client", lambda **kw: _FakeClient())
     monkeypatch.setattr(ext_sub, "_get_client", lambda **kw: _FakeClient())
 
-    p_daily = ext_daily.extract_year(2023)
-    p_sub = ext_sub.extract_year(2023)
+    p_daily = ext_daily._extract_year(2023)
+    p_sub = ext_sub._extract_year(2023)
 
-    assert p_daily.name == "insitu_surface_daily_2023.parquet"
-    assert p_sub.name == "insitu_surface_sub_daily_2023.parquet"
+    assert p_daily.name.startswith("insitu_surface_daily_2023_") and p_daily.suffix == ".parquet"
+    assert p_sub.name.startswith("insitu_surface_sub_daily_2023_") and p_sub.suffix == ".parquet"
     assert p_daily != p_sub
     assert retrieved == ["daily", "sub_daily"]
