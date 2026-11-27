@@ -43,10 +43,10 @@ EARTHDATA_PASSWORD="your-earthdata-password"
 ### Step 2: Extract Weather Data (In-Situ & Gridded)
 Data extraction runs first, populating the local target directory (`./mashariki_data`):
 ```python
-from masharikiweather.dataset import extract_station, extract_gridded
+from masharikiweather.dataset import extract_stations, extract_gridded
 
 # 1. Extract TAHMO weather stations (all 33 parameters, 1-year chunks)
-extract_station(
+extract_stations(
     source="tahmo",
     start_date="2023-01-01",
     end_date="2023-12-31",
@@ -105,21 +105,4 @@ docs/
 |-- extraction.md         # Step 2: Data Extraction Pipelines (TAHMO, ERA5, Satellites)
 |-- dataset_user_guide.md # Step 3: Dataset Ingestion, Metadata & Data Interface
 \-- architecture.md       # Step 4: System Architecture, Physical Conservation & CF Standards
-```
-
----
-
-## Citation
-
-If you use MasharikiWeather in your academic research, please cite:
-
-```bibtex
-@misc{masharikiweather2026,
-  author = {Teofilo Ligawa and Samuel Mbugua and James Muiru and Hilda Muthoni and Ciira {wa Maina}},
-  title = {MasharikiWeather: A Machine-Learning-Ready Weather and Climate Dataset for Africa},
-  year = {2026},
-  institution = {Centre for Data Science and Artificial Intelligence (DSAIL), Dedan Kimathi University of Technology},
-  publisher = {Dedan Kimathi University of Technology},
-  url = {https://github.com/DeKUT-DSAIL/MasharikiWeather}
-}
 ```

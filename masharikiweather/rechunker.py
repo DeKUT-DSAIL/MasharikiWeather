@@ -1,7 +1,15 @@
-import xarray as xr
+from contextlib import nullcontext
 import os
 import shutil
-from dask.diagnostics import ProgressBar
+
+import xarray as xr
+
+try:
+    from dask.diagnostics import ProgressBar
+    HAS_DASK_PROGRESS_BAR = True
+except ImportError:
+    ProgressBar = None  # type: ignore[assignment]
+    HAS_DASK_PROGRESS_BAR = False
 
 DEFAULT_TIME_CHUNKS = 24
 
@@ -70,7 +78,8 @@ def rechunk_dataset(input_path: str, output_path: str, time_chunks: int = DEFAUL
         shutil.rmtree(temp_path)
         
     try:
-        with ProgressBar():
+        progress_ctx = ProgressBar() if ProgressBar is not None else nullcontext()
+        with progress_ctx:
             ds_rechunked.to_zarr(temp_path, mode='w', encoding=encoding, zarr_format=3)
         
         # Rename tmp to final

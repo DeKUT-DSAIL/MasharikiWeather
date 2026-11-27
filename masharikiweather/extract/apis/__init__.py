@@ -11,67 +11,7 @@ Exposes production-ready, CF-compliant extraction engines across:
 from __future__ import annotations
 
 import importlib
-from typing import Any, List
-
-from .base import (
-    AFRICA_BBOX,
-    EAST_AFRICA_BBOX,
-    EASTERN_AFRICA_BBOX,
-    EAST_AFRICA_COUNTRIES,
-    EASTERN_AFRICA_COUNTRIES,
-    GHCN_MAX_WORKERS_CAP,
-    KENYA_BBOX,
-    MAX_WORKERS_CAP,
-    PAN_AFRICA_BBOX,
-    SOURCE_MAX_WORKERS_CAPS,
-    SOURCE_PROGRESS_PROFILES,
-    TAHMO_MAX_WORKERS_CAP,
-    WGS84_CF_ATTRIBUTES,
-    BaseExtractor,
-    CRSComplianceError,
-    CRSValidationResult,
-    ExtractionCache,
-    ExtractionEstimate,
-    ExtractionManifestSummary,
-    ExtractionValidationError,
-    GLOBAL_EXTRACTOR_VARIABLE_REGISTRY,
-    RateLimiter,
-    SpatialBoundingBox,
-    SpatialCoverageError,
-    StationNotFoundError,
-    StationValidationResult,
-    TemporalCoverageError,
-    TemporalRange,
-    TemporalValidationResult,
-    VariableNotAvailableError,
-    VariableValidationResult,
-    allocate_worker_budget,
-    append_to_zarr,
-    clamp_max_workers,
-    detect_station_network_heuristic,
-    enforce_wgs84_crs,
-    estimate_extraction,
-    find_spatial_dimensions,
-    get_available_memory_mb,
-    is_eastern_africa_country,
-    make_progress_bar,
-    parse_spatial_bbox,
-    retry_with_backoff,
-    stream_merge_parquet,
-    suggest_extractor_for_variable,
-    validate_crs_compliance,
-    validate_station_identifiers,
-    validate_temporal_coverage,
-    validate_variables,
-)
-from .credentials import (
-    CredentialsError,
-    CredentialsManager,
-    get_cds_api_key,
-    get_credentials,
-    parse_date,
-    parse_date_range,
-)
+from typing import Any, Dict, List
 
 __all__: List[str] = [
     # Base and Credentials
@@ -205,7 +145,64 @@ __all__: List[str] = [
     "write_station_metadata_parquets",
 ]
 
-_LAZY_MODULE_MAPPING = {
+_LAZY_MODULE_MAPPING: Dict[str, str] = {
+    # Base and Resilience
+    "AFRICA_BBOX": ".base",
+    "EAST_AFRICA_BBOX": ".base",
+    "EASTERN_AFRICA_BBOX": ".base",
+    "EAST_AFRICA_COUNTRIES": ".base",
+    "EASTERN_AFRICA_COUNTRIES": ".base",
+    "GHCN_MAX_WORKERS_CAP": ".base",
+    "KENYA_BBOX": ".base",
+    "MAX_WORKERS_CAP": ".base",
+    "PAN_AFRICA_BBOX": ".base",
+    "SOURCE_MAX_WORKERS_CAPS": ".base",
+    "SOURCE_PROGRESS_PROFILES": ".base",
+    "TAHMO_MAX_WORKERS_CAP": ".base",
+    "WGS84_CF_ATTRIBUTES": ".base",
+    "BaseExtractor": ".base",
+    "CRSComplianceError": ".base",
+    "CRSValidationResult": ".base",
+    "ExtractionCache": ".base",
+    "ExtractionEstimate": ".base",
+    "ExtractionManifestSummary": ".base",
+    "ExtractionValidationError": ".base",
+    "GLOBAL_EXTRACTOR_VARIABLE_REGISTRY": ".base",
+    "RateLimiter": ".base",
+    "SpatialBoundingBox": ".base",
+    "SpatialCoverageError": ".base",
+    "StationNotFoundError": ".base",
+    "StationValidationResult": ".base",
+    "TemporalCoverageError": ".base",
+    "TemporalRange": ".base",
+    "TemporalValidationResult": ".base",
+    "VariableNotAvailableError": ".base",
+    "VariableValidationResult": ".base",
+    "allocate_worker_budget": ".base",
+    "append_to_zarr": ".base",
+    "clamp_max_workers": ".base",
+    "detect_station_network_heuristic": ".base",
+    "enforce_wgs84_crs": ".base",
+    "estimate_extraction": ".base",
+    "find_spatial_dimensions": ".base",
+    "get_available_memory_mb": ".base",
+    "is_eastern_africa_country": ".base",
+    "make_progress_bar": ".base",
+    "parse_spatial_bbox": ".base",
+    "retry_with_backoff": ".base",
+    "stream_merge_parquet": ".base",
+    "suggest_extractor_for_variable": ".base",
+    "validate_crs_compliance": ".base",
+    "validate_station_identifiers": ".base",
+    "validate_temporal_coverage": ".base",
+    "validate_variables": ".base",
+    # Credentials
+    "CredentialsError": ".credentials",
+    "CredentialsManager": ".credentials",
+    "get_cds_api_key": ".credentials",
+    "get_credentials": ".credentials",
+    "parse_date": ".credentials",
+    "parse_date_range": ".credentials",
     # Dagster
     "defs": ".dagster_pipeline",
     "materialize_extraction": ".dagster_pipeline",
@@ -288,10 +285,17 @@ def __getattr__(name: str) -> Any:
         mod_name = _LAZY_MODULE_MAPPING[name]
         try:
             mod = importlib.import_module(mod_name, package=__package__)
-            return getattr(mod, name)
+            value = getattr(mod, name)
+            globals()[name] = value
+            return value
         except ImportError as err:
             raise ImportError(
                 f"Failed to import '{name}' from '{mod_name}'. "
                 f"Verify that optional dependencies are installed. Underlying error: {err}"
             ) from err
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+
+def __dir__() -> List[str]:
+    """Return public and loaded attributes for interactive discovery."""
+    return sorted(set(globals().keys()) | set(__all__))

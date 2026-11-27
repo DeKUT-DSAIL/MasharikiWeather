@@ -325,7 +325,7 @@ class TestERA5Extractor:
                 with caplog.at_level("WARNING"):
                     available = check_grib_dependencies()
                     assert available is False
-                    assert "docker build -t masharikiweather ." in caplog.text
+                    assert "docker build -f docs/Dockerfile -t masharikiweather ." in caplog.text
                     assert "conda" not in caplog.text.lower()
 
     def test_era5_variable_harmonization(self):

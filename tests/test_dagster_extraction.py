@@ -8,7 +8,7 @@ Verifies:
 4. Byte decoding and nested observed_variable unpacking for CDS In-Situ.
 5. Station metadata parquet generation (installation.parquet and parameters.parquet).
 6. Programmatic materialization using materialize_extraction.
-7. Clean imports from both masharikiweather.extract.apis.dagster_pipeline and extract.apis.dagster_pipeline.
+7. Clean imports from masharikiweather.extract.apis.dagster_pipeline and absence of root extract symlink.
 """
 
 from __future__ import annotations
@@ -48,24 +48,26 @@ from masharikiweather.extract.apis.dagster_pipeline import (
 
 
 def test_imports_cleanliness() -> None:
-    """Verify clean imports from both top-level and namespaced packages."""
+    """Verify clean imports from masharikiweather.extract and absence of stray root extract symlink."""
+    import masharikiweather.extract as mw_extract
     from masharikiweather.extract.apis.dagster_pipeline import (
         ParquetStationIOManager as P1,
         ZarrGriddedIOManager as Z1,
         materialize_extraction as M1,
     )
-    from extract.apis.dagster_pipeline import (
-        ParquetStationIOManager as P2,
-        ZarrGriddedIOManager as Z2,
-        materialize_extraction as M2,
-    )
 
-    assert P1.__name__ == P2.__name__ == "ParquetStationIOManager"
-    assert Z1.__name__ == Z2.__name__ == "ZarrGriddedIOManager"
-    assert M1.__name__ == M2.__name__ == "materialize_extraction"
+    repo_root = Path(__file__).resolve().parent.parent
+    root_extract = repo_root / "extract"
+    assert not root_extract.is_symlink(), "Stray POSIX root 'extract' symlink should not exist."
+    assert not root_extract.exists(), "Stray root 'extract' entry should not exist."
+
+    assert mw_extract is not None
+    assert P1.__name__ == "ParquetStationIOManager"
+    assert Z1.__name__ == "ZarrGriddedIOManager"
+    assert M1.__name__ == "materialize_extraction"
     assert issubclass(P1, dg.ConfigurableIOManager)
     assert issubclass(Z1, dg.ConfigurableIOManager)
-    assert callable(M1) and callable(M2)
+    assert callable(M1)
 
 
 def test_parquet_station_io_manager(tmp_path: Path) -> None:

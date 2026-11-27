@@ -571,8 +571,8 @@ def check_grib_dependencies() -> bool:
         logger.warning(
             "ecCodes / cfgrib C-bindings are not available in the current environment: %s. "
             "GRIB-based ERA5 CDS decoding will not function. "
-            "Please build and run your environment using the MasharikiWeather Dockerfile "
-            "(docker build -t masharikiweather .), which includes precompiled ecCodes C-libraries.",
+            "Please build and run your environment using docs/Dockerfile "
+            "(docker build -f docs/Dockerfile -t masharikiweather .), which includes precompiled ecCodes C-libraries.",
             err,
         )
         return False
@@ -866,8 +866,8 @@ def open_era5_grib(
         raise ImportError(
             f"ecCodes / cfgrib C-bindings are not available in the current environment: {exc}. "
             "GRIB-based ERA5 CDS decoding will not function. "
-            "Please build and run your environment using the MasharikiWeather Dockerfile "
-            "(docker build -t masharikiweather .), which includes precompiled ecCodes C-libraries."
+            "Please build and run your environment using docs/Dockerfile "
+            "(docker build -f docs/Dockerfile -t masharikiweather .), which includes precompiled ecCodes C-libraries."
         ) from exc
 
     file_list = [Path(p) for p in paths] if isinstance(paths, (list, tuple)) else [Path(paths)]
@@ -1010,7 +1010,7 @@ class ERA5Extractor(BaseExtractor):
         use_legacy: Optional[bool] = None,
         use_cds_arco: Optional[bool] = None,
         use_google_arco: Optional[bool] = None,
-        data_format: str = "grib",
+        data_format: str = "netcdf4",
         arco_url: str = DEFAULT_GOOGLE_ARCO_URL,
         cds_arco_url: Optional[str] = None,
         chunking: Optional[str] = None,
@@ -1254,7 +1254,13 @@ class ERA5Extractor(BaseExtractor):
                 "obstore is required for CDS ARCO Zarr loading. "
                 "Please install it with: pip install obstore>=0.10.0 or pip install 'masharikiweather[arco]'"
             ) from exc
-        from zarr.storage import ObjectStore
+        try:
+            from zarr.storage import ObjectStore
+        except ImportError as exc:
+            raise ImportError(
+                "zarr>=3.0.0 with zarr.storage.ObjectStore is required for CDS ARCO Zarr loading. "
+                "Please install it with: pip install 'zarr>=3.0.0' or pip install 'masharikiweather[arco]'"
+            ) from exc
 
         cdsapi_key = get_cds_api_key(key=cds_key or self.cds_key, rc_file=self.cds_rc_file)
 
@@ -1488,7 +1494,7 @@ class ERA5Extractor(BaseExtractor):
         data_levels: str = "both",
         n_days_per_chunk: int = 5,
         time_interval: int = 1,
-        data_format: str = "grib",
+        data_format: str = "netcdf4",
         cds_key: Optional[str] = None,
         cds_url: Optional[str] = None,
     ) -> List[Path]:
@@ -2061,7 +2067,7 @@ class ERA5Extractor(BaseExtractor):
                 # Fallback 1: CDS Legacy API
                 cds_legacy_err_msg = ""
                 try:
-                    fmt = (data_format or self.data_format or "grib").lower().strip()
+                    fmt = (data_format or self.data_format or "netcdf4").lower().strip()
                     logger.info("Priority cascade [2/3]: Attempting CDS Legacy API extraction (format: %s)...", fmt)
                     pbar.set_postfix(phase="downloading", backend="cds_legacy")
                     downloaded = self.extract_cds_slice(
@@ -2162,7 +2168,7 @@ class ERA5Extractor(BaseExtractor):
                 return _finalize_dataset(ds_slice)
 
             # 3. Legacy CDS API Backend
-            fmt = (data_format or self.data_format or "grib").lower().strip()
+            fmt = (data_format or self.data_format or "netcdf4").lower().strip()
             logger.info("Executing ERA5 extraction via legacy CDS API backend (format: %s)...", fmt)
             pbar.set_postfix(phase="downloading", backend="cds_legacy")
             downloaded = self.extract_cds_slice(

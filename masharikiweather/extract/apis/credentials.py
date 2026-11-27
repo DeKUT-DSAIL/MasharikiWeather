@@ -168,19 +168,13 @@ class CredentialsManager:
         """
         Generate candidate search paths for environment files.
         Checks direct env_file if provided, followed by .env in current
-        working directory, AI4weather sibling repositories, and user home directory.
+        working directory and user home directory.
         Never enforces a required file path.
         """
         candidates: List[Path] = []
         if env_file is not None:
             candidates.append(Path(env_file).expanduser().resolve())
         candidates.append(Path.cwd() / ".env")
-        # Multi-repo layout: check AI4weather sibling directory
-        candidates.append(Path.cwd().parent / "AI4weather" / ".env")
-        candidates.append(Path.cwd().parent / "AI4weather" / "notebooks" / ".env")
-        # User home directory locations
-        candidates.append(Path.home() / "AI4weather" / ".env")
-        candidates.append(Path.home() / "AI4weather" / "notebooks" / ".env")
         candidates.append(Path.home() / ".env")
         return candidates
 

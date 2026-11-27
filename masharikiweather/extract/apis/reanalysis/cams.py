@@ -552,8 +552,10 @@ class CAMS(_BaseDatasetWrapper):
 
         try:
             import pvlib
-        except ImportError:
-            raise ImportError("pvlib is required for CAMS Solar & McClear. Install with: pip install pvlib")
+        except ImportError as exc:
+            raise ImportError(
+                "pvlib is required for CAMS Solar & McClear. Install with: pip install pvlib"
+            ) from exc
 
         df_cams, _ = pvlib.iotools.get_cams(
             latitude=lat,

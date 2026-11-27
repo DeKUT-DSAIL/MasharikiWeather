@@ -23,11 +23,13 @@ def synthetic_topography_zarr(tmp_path: Path) -> Path:
     lats = np.linspace(1.0, -1.0, 10)
     lons = np.linspace(35.0, 37.0, 10)
 
+    rng = np.random.default_rng(42)
+
     data_vars = {
         "dem": (["lat", "lon"], (1500.0 + 300.0 * np.outer(np.sin(lats), np.cos(lons))).astype(np.float32)),
         "Slope": (["lat", "lon"], np.abs(5.0 * np.outer(np.cos(lats), np.sin(lons))).astype(np.float32)),
         "Aspect": (["lat", "lon"], (180.0 + 170.0 * np.outer(np.sin(lats), np.sin(lons))).astype(np.float32)),
-        "LandCover": (["lat", "lon"], np.random.choice([10, 20, 30, 40, 50], size=(10, 10)).astype(np.float32)),
+        "LandCover": (["lat", "lon"], rng.choice([10, 20, 30, 40, 50], size=(10, 10)).astype(np.float32)),
         "DistanceToWater": (["lat", "lon"], np.full((10, 10), 12500.0, dtype=np.float32)),
         "ASPECT_2000M_SIGRATIO1": (["lat", "lon"], (120.0 + 50.0 * np.outer(np.cos(lats), np.cos(lons))).astype(np.float32)),
         "ASPECT_10000M_SIGRATIO1": (["lat", "lon"], (130.0 + 40.0 * np.outer(np.cos(lats), np.cos(lons))).astype(np.float32)),
@@ -246,6 +248,7 @@ class TestTopographyOOPInterface:
 class TestRemoteHuggingFaceTopographyStreaming:
     """Verification of remote Hugging Face streaming for africa_topography.zarr."""
 
+    @pytest.mark.integration
     def test_remote_huggingface_zarr_connection(self) -> None:
         """Verify lazy opening and chunk sampling of africa_topography.zarr from Hugging Face."""
         token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")

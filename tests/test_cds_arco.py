@@ -263,6 +263,7 @@ def test_extract_cds_arco_slice_obstore_headers(monkeypatch: pytest.MonkeyPatch)
 # 4. Live ECMWF ARCO Endpoint Connection Test
 # ==============================================================================
 
+@pytest.mark.integration
 def test_live_ecmwf_cds_arco_obstore_connection() -> None:
     """
     CRITICAL: Validates live obstore connection to ECMWF CADL ARCO Zarr store.

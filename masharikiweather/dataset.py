@@ -1987,17 +1987,23 @@ class MasharikiWeatherDataset:
             local_zip = local_path_1
         elif os.path.exists(local_path_2):
             local_zip = local_path_2
-            
+        elif os.path.exists(rel_path):
+            local_zip = rel_path
+
         if local_zip:
-            zip_mapper = fsspec.get_mapper(f"zip://::file://{os.path.abspath(local_zip)}")
+            zip_uri = f"zip://::{Path(local_zip).resolve().as_uri()}"
+            zip_mapper = fsspec.get_mapper(zip_uri)
             chunks = {} if lazy else None
             try:
-                ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=True, decode_timedelta=False, zarr_format=2)
+                ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=3)
             except Exception:
                 try:
-                    ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=2)
+                    ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=True, decode_timedelta=False, zarr_format=2)
                 except Exception:
-                    ds = xr.open_zarr(zip_mapper, chunks=chunks, decode_timedelta=False)
+                    try:
+                        ds = xr.open_zarr(zip_mapper, chunks=chunks, consolidated=False, decode_timedelta=False, zarr_format=2)
+                    except Exception:
+                        ds = xr.open_zarr(zip_mapper, chunks=chunks, decode_timedelta=False)
             return self._standardize_coordinates(ds)
 
         # 2. Fallback to Hugging Face Remote Streaming if enabled
@@ -4449,7 +4455,7 @@ def extract_gridded(
     use_legacy: Optional[bool] = None,
     use_cds_arco: Optional[bool] = None,
     use_google_arco: Optional[bool] = None,
-    data_format: str = "grib",
+    data_format: str = "netcdf4",
     use_arco: Optional[bool] = None,
     force_cds: Optional[bool] = None,
     chunk_days: int = 5,
@@ -4772,7 +4778,7 @@ def pull_gridded_data(
     use_legacy: Optional[bool] = None,
     use_cds_arco: Optional[bool] = None,
     use_google_arco: Optional[bool] = None,
-    data_format: str = "grib",
+    data_format: str = "netcdf4",
     use_arco: Optional[bool] = None,
     force_cds: Optional[bool] = None,
     chunk_days: int = 5,

@@ -108,20 +108,3 @@ extraction
 dataset_user_guide
 architecture
 ```
-
----
-
-## Citation
-
-If you use MasharikiWeather in your academic research, please cite:
-
-```bibtex
-@misc{masharikiweather2026,
-  author = {Teofilo Ligawa and Samuel Mbugua and James Muiru and Hilda Muthoni and Ciira {wa Maina}},
-  title = {MasharikiWeather: A Machine-Learning-Ready Weather and Climate Dataset for Africa},
-  year = {2026},
-  institution = {Centre for Data Science and Artificial Intelligence (DSAIL), Dedan Kimathi University of Technology},
-  publisher = {Dedan Kimathi University of Technology},
-  url = {https://github.com/DeKUT-DSAIL/MasharikiWeather}
-}
-```

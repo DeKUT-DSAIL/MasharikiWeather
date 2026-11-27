@@ -1042,7 +1042,9 @@ def get_available_memory_mb() -> Optional[float]:
 
     try:
         import psutil  # type: ignore[import-not-found]
-
+    except ImportError:
+        return None
+    try:
         return float(psutil.virtual_memory().available) / (1024.0 * 1024.0)
     except Exception:
         return None
