@@ -1,9 +1,12 @@
 """
-Extraction Resilience, Progress Reporting, Rate Limiting, Caching, and Dry-Run Estimation.
+Extraction Resilience, HTTP Client, Atomic I/O, Caching, and Coverage Inspection.
 
-Provides thread-safe checkpointing/manifest caching, token-bucket rate limiting,
-exponential backoff with Retry-After support, source-aware progress bars, and
-zero-network pre-flight extraction estimation for MasharikiWeather.
+Provides thread-safe checkpointing/manifest caching (schema_version=2),
+token-bucket rate limiting, exponential backoff with UTC Retry-After handling,
+fail-fast HTTP client utilities, atomic Parquet/Zarr/file writers, safe ZIP
+unpacking, sub-daily Zarr coverage and internal gap detection, source-aware
+progress bars, and zero-network pre-flight extraction estimation for
+MasharikiWeather.
 """
 
 from __future__ import annotations
@@ -17,12 +20,16 @@ import os
 import random
 import re
 import shutil
+import ssl
+import subprocess
+import sys
 import threading
 import time
 import uuid
 import warnings
+import zipfile
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import (
@@ -42,6 +49,7 @@ from typing import (
     Union,
 )
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -60,6 +68,36 @@ SOURCE_MAX_WORKERS_CAPS: Dict[str, Optional[int]] = {
     "ghcn_daily": GHCN_MAX_WORKERS_CAP,
     "ghcn_hourly": GHCN_MAX_WORKERS_CAP,
 }
+
+CACHE_MANIFEST_SCHEMA_VERSION: int = 2
+
+_WARNED_LEGACY_MANIFEST_LOCK = threading.Lock()
+_WARNED_LEGACY_MANIFEST_DIRS: Set[Path] = set()
+
+_PRUNE_LOCKS_GUARD = threading.Lock()
+_PRUNE_LOCKS: Dict[Path, threading.Lock] = {}
+
+
+def _get_package_version() -> str:
+    """Resolve the installed MasharikiWeather package version without eager heavy imports."""
+    try:
+        from masharikiweather import __version__ as pkg_version
+
+        if pkg_version:
+            return str(pkg_version)
+    except Exception:
+        pass
+    try:
+        from importlib.metadata import version as _pkg_meta_version
+
+        return str(_pkg_meta_version("masharikiweather"))
+    except Exception:
+        return "0.0.0"
+
+
+def get_default_user_agent() -> str:
+    """Return the honest MasharikiWeather HTTP User-Agent header string."""
+    return f"MasharikiWeather/{_get_package_version()}"
 
 
 def clamp_max_workers(
@@ -104,8 +142,10 @@ def clamp_max_workers(
         return effective_cap
     return val
 
+
 SOURCE_PROGRESS_PROFILES: Dict[str, Dict[str, str]] = {
     "tahmo": {"unit": "station", "label": "TAHMO stations"},
+    "ghcn": {"unit": "station", "label": "GHCN stations"},
     "ghcnd": {"unit": "station", "label": "GHCN stations"},
     "cds_insitu": {"unit": "chunk", "label": "CDS in-situ chunks"},
     "era5": {"unit": "chunk", "label": "ERA5 chunks"},
@@ -190,8 +230,14 @@ class _NoOpProgressBar:
 
 
 def _normalize_source_name(source: str) -> str:
-    src = source.lower().strip()
-    return _SOURCE_ALIASES.get(src, src)
+    """Delegate source name normalization lazily to registry.normalize_source_name."""
+    try:
+        from .registry import normalize_source_name as _registry_normalize
+
+        return _registry_normalize(source)
+    except ImportError:
+        src = source.lower().strip()
+        return _SOURCE_ALIASES.get(src, src)
 
 
 def make_progress_bar(
@@ -221,8 +267,11 @@ def make_progress_bar(
     Returns:
         Configured tqdm progress bar or _NoOpProgressBar fallback.
     """
+    raw_source = source.lower().strip()
     norm_source = _normalize_source_name(source)
-    profile = SOURCE_PROGRESS_PROFILES.get(norm_source, {"unit": "item", "label": f"{source} items"})
+    profile = SOURCE_PROGRESS_PROFILES.get(raw_source) or SOURCE_PROGRESS_PROFILES.get(
+        norm_source, {"unit": "item", "label": f"{source} items"}
+    )
 
     resolved_unit = unit if unit is not None else profile["unit"]
     resolved_desc = desc if desc is not None else profile["label"]
@@ -313,37 +362,111 @@ class RateLimiter:
         return False
 
 
-def _extract_retry_after_seconds(exc: BaseException) -> Optional[float]:
-    """Parse HTTP Retry-After header from an exception's response attribute if present."""
-    response = getattr(exc, "response", None)
-    if response is None:
+def _lookup_header_case_insensitive(headers: Any, target_name: str) -> Optional[str]:
+    """Retrieve a header value case-insensitively from dict-like or email.message headers."""
+    if not headers:
         return None
-    headers = getattr(response, "headers", None)
+    target_lower = target_name.lower()
+    if hasattr(headers, "get"):
+        for candidate in (target_name, target_lower, target_name.upper()):
+            val = headers.get(candidate)
+            if val is not None:
+                return str(val)
+    if hasattr(headers, "items"):
+        try:
+            for k, v in headers.items():
+                if str(k).lower() == target_lower and v is not None:
+                    return str(v)
+        except Exception:
+            pass
+    return None
+
+
+def _extract_retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """
+    Parse HTTP Retry-After header from an exception's response or direct headers.
+
+    Supports both ``requests.HTTPError`` (``exc.response.headers``) and
+    ``urllib.error.HTTPError`` (``exc.headers``), parsing numeric delta-seconds
+    and RFC 7231 HTTP-date values (interpreting naive parsed dates explicitly as UTC).
+    """
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if not headers:
+        headers = getattr(exc, "headers", None)
     if not headers:
         return None
 
-    raw_val = None
-    for key in ("Retry-After", "retry-after"):
-        if hasattr(headers, "get"):
-            raw_val = headers.get(key)
-            if raw_val is not None:
-                break
+    raw_val = _lookup_header_case_insensitive(headers, "Retry-After")
     if raw_val is None:
         return None
 
     text = str(raw_val).strip()
+    if not text:
+        return None
+
     try:
         seconds = float(text)
-        return max(0.0, seconds)
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+        return None
     except ValueError:
         pass
 
     try:
         target_dt = parsedate_to_datetime(text)
+        if target_dt is None:
+            return None
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=timezone.utc)
         now_ts = time.time()
         return max(0.0, target_dt.timestamp() - now_ts)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _extract_http_status_code(exc: BaseException) -> Optional[int]:
+    """Extract an integer HTTP status code from a requests, urllib, or custom exception."""
+    response = getattr(exc, "response", None)
+    candidates = [
+        getattr(response, "status_code", None) if response is not None else None,
+        getattr(response, "status", None) if response is not None else None,
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+    ]
+    for cand in candidates:
+        if isinstance(cand, int) and not isinstance(cand, bool):
+            return cand
+    return None
+
+
+def _is_non_retryable_exception(exc: BaseException) -> bool:
+    """
+    Return True for deterministic errors that must fail fast without retrying:
+    - SSL / TLS certificate or handshake errors (``SSLError``)
+    - Credential / authentication configuration errors (``CredentialsError``)
+    - Non-429 HTTP 4xx client errors (400..499 excluding 429)
+    """
+    seen: Set[int] = set()
+    cur: Optional[BaseException] = exc
+    depth = 0
+    while cur is not None and id(cur) not in seen and depth < 8:
+        seen.add(id(cur))
+        depth += 1
+
+        if isinstance(cur, ssl.SSLError):
+            return True
+
+        mro_names = {cls.__name__ for cls in type(cur).__mro__}
+        if "SSLError" in mro_names or "CredentialsError" in mro_names:
+            return True
+
+        status_code = _extract_http_status_code(cur)
+        if status_code is not None and 400 <= status_code < 500 and status_code != 429:
+            return True
+
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 def retry_with_backoff(
@@ -359,6 +482,10 @@ def retry_with_backoff(
 ) -> T:
     """
     Execute a callable with exponential backoff, jitter, and Retry-After handling.
+
+    Deterministic client/configuration failures (``SSLError``, ``CredentialsError``,
+    and non-429 4xx HTTP errors) always fail fast on the first attempt without
+    sleeping or retrying, even when ``retry_on`` matches a broad base exception.
 
     Args:
         func: Zero-argument callable to execute.
@@ -383,7 +510,7 @@ def retry_with_backoff(
         try:
             return func()
         except retry_on as exc:
-            if attempt >= max_retries:
+            if _is_non_retryable_exception(exc) or attempt >= max_retries:
                 raise
 
             delay = min(max_delay, base_delay * (2 ** attempt))
@@ -399,6 +526,317 @@ def retry_with_backoff(
 
             time.sleep(delay)
             attempt += 1
+
+
+def _extract_response_body_snippet(resp: Any, max_chars: int = 500) -> str:
+    """Safely extract a compact error response body snippet for diagnostics."""
+    body = ""
+    try:
+        raw_text = getattr(resp, "text", None)
+        if isinstance(raw_text, str) and raw_text.strip():
+            body = raw_text.strip()
+        else:
+            raw_content = getattr(resp, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+                body = bytes(raw_content[: max_chars * 2]).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+    if len(body) > max_chars:
+        return body[:max_chars] + "..."
+    return body
+
+
+def http_get_bytes(
+    url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = 30.0,
+    session: Optional[Any] = None,
+    max_retries: int = 3,
+    rate_limiter: Optional[RateLimiter] = None,
+    verify: Union[bool, str, Path] = True,
+) -> bytes:
+    """
+    Fetch raw bytes from an HTTP/HTTPS endpoint via ``requests.Session`` with
+    structured retries, rate limiting, and honest MasharikiWeather User-Agent.
+
+    Fails fast on non-429 4xx responses, ``SSLError``, and ``CredentialsError``.
+    Retries HTTP 429, 5xx, connection, and timeout failures using
+    ``retry_with_backoff`` while preserving response error body details in
+    raised ``requests.HTTPError`` messages.
+
+    Args:
+        url: Target HTTP/HTTPS URL.
+        params: Optional query string parameters.
+        headers: Optional request headers merged over the default User-Agent.
+        timeout: Connection and read timeout in seconds.
+        session: Optional existing ``requests.Session`` to reuse (not closed).
+        max_retries: Maximum retry attempts after the initial call.
+        rate_limiter: Optional ``RateLimiter`` acquired before each attempt.
+        verify: TLS verification flag or path to a custom CA bundle.
+
+    Returns:
+        Response payload as ``bytes``.
+    """
+    import requests
+
+    req_headers: Dict[str, str] = {"User-Agent": get_default_user_agent()}
+    if headers:
+        req_headers.update(headers)
+
+    verify_arg: Union[bool, str] = str(verify) if isinstance(verify, Path) else verify
+
+    owned_session = session is None
+    active_session = requests.Session() if owned_session else session
+
+    def _do_get() -> bytes:
+        resp = active_session.get(
+            url,
+            params=params,
+            headers=req_headers,
+            timeout=timeout,
+            verify=verify_arg,
+        )
+        status_code = getattr(resp, "status_code", 200)
+        if isinstance(status_code, int) and status_code >= 400:
+            reason = str(getattr(resp, "reason", "") or "").strip()
+            body_snippet = _extract_response_body_snippet(resp)
+            status_part = f"HTTP {status_code}" + (f" {reason}" if reason else "")
+            if body_snippet:
+                msg = f"{status_part} for {url}: {body_snippet}"
+            else:
+                msg = f"{status_part} for {url}"
+            raise requests.HTTPError(msg, response=resp)
+        content = getattr(resp, "content", b"")
+        return bytes(content)
+
+    try:
+        return retry_with_backoff(
+            _do_get,
+            max_retries=max_retries,
+            retry_on=(requests.RequestException, ConnectionError, TimeoutError, OSError),
+            rate_limiter=rate_limiter,
+        )
+    finally:
+        if owned_session:
+            active_session.close()
+
+
+# =====================================================================
+# Atomic I/O Writers & Safe ZIP Unpacking (MW-37, MW-41, MW-55)
+# =====================================================================
+
+
+def atomic_write_file(
+    data_or_writer: Union[bytes, bytearray, memoryview, str, Callable[[Path], Any]],
+    target_path: Union[str, Path],
+    *,
+    encoding: str = "utf-8",
+) -> Path:
+    """
+    Atomically write bytes, text, or a custom writer callback to ``target_path``.
+
+    Stages output into a sibling UUID ``.tmp`` file inside ``target_path.parent``
+    (never ``/tmp``) and swaps it into place via ``os.replace``. On any failure,
+    cleans up the temporary file without modifying an existing ``target_path``.
+
+    Args:
+        data_or_writer: Raw bytes, text string, or callable accepting the staged
+            temporary ``Path`` and writing to it.
+        target_path: Final destination file path.
+        encoding: Text encoding when ``data_or_writer`` is a ``str``.
+
+    Returns:
+        Resolved ``Path`` to ``target_path``.
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f"{target.name}.{uuid.uuid4().hex}.tmp"
+
+    try:
+        if callable(data_or_writer):
+            data_or_writer(tmp_path)
+        elif isinstance(data_or_writer, (bytes, bytearray, memoryview)):
+            with open(tmp_path, "wb") as fh:
+                fh.write(data_or_writer)
+                fh.flush()
+        elif isinstance(data_or_writer, str):
+            with open(tmp_path, "w", encoding=encoding) as fh:
+                fh.write(data_or_writer)
+                fh.flush()
+        else:
+            raise TypeError(
+                f"data_or_writer must be bytes, str, or callable(Path), got {type(data_or_writer).__name__}"
+            )
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return target
+
+
+def atomic_write_parquet(
+    df: pd.DataFrame,
+    target_path: Union[str, Path],
+    **to_parquet_kwargs: Any,
+) -> Path:
+    """
+    Atomically write a pandas DataFrame to a Parquet file via sibling UUID ``.tmp``.
+
+    Stages inside ``target_path.parent`` (never ``/tmp``) and swaps via
+    ``os.replace``. Existing ``target_path`` is preserved intact on failure.
+
+    Args:
+        df: DataFrame to serialize.
+        target_path: Final Parquet destination path.
+        **to_parquet_kwargs: Extra keyword arguments forwarded to ``df.to_parquet``.
+
+    Returns:
+        ``Path`` to the written Parquet file.
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f"{target.name}.{uuid.uuid4().hex}.tmp"
+
+    try:
+        df.to_parquet(tmp_path, **to_parquet_kwargs)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    return target
+
+
+def atomic_write_zarr(
+    ds: xr.Dataset,
+    target_path: Union[str, Path],
+    **to_zarr_kwargs: Any,
+) -> Path:
+    """
+    Atomically write an xarray Dataset to a Zarr directory store with rollback.
+
+    Stages into a sibling UUID ``.tmp.zarr`` directory inside ``target_path.parent``
+    (never ``/tmp``), defaults ``zarr_format=3`` with ``consolidated=False`` to
+    avoid Zarr v3 consolidated metadata warnings, and performs an atomic sibling
+    backup + ``os.replace`` swap with automatic rollback if replacement fails.
+
+    Args:
+        ds: Dataset to persist.
+        target_path: Final Zarr store directory path.
+        **to_zarr_kwargs: Extra keyword arguments forwarded to ``ds.to_zarr``.
+
+    Returns:
+        ``Path`` to the written Zarr store.
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f"{target.name}.{uuid.uuid4().hex}.tmp.zarr"
+
+    write_kwargs = dict(to_zarr_kwargs)
+    write_kwargs.setdefault("mode", "w")
+    write_kwargs.setdefault("zarr_format", 3)
+    if write_kwargs.get("zarr_format") in (3, None):
+        write_kwargs.setdefault("consolidated", False)
+
+    backup_path: Optional[Path] = None
+    try:
+        ds.to_zarr(tmp_path, **write_kwargs)
+        if target.exists():
+            backup_path = target.parent / f"{target.name}.{uuid.uuid4().hex}.bak.zarr"
+            os.replace(target, backup_path)
+        try:
+            os.replace(tmp_path, target)
+        except BaseException:
+            if backup_path is not None and backup_path.exists() and not target.exists():
+                try:
+                    os.replace(backup_path, target)
+                except OSError:
+                    pass
+            raise
+        if backup_path is not None and backup_path.exists():
+            shutil.rmtree(backup_path, ignore_errors=True)
+    except BaseException:
+        if tmp_path.exists():
+            shutil.rmtree(tmp_path, ignore_errors=True)
+        raise
+
+    return target
+
+
+def unpack_if_zip(
+    path: Union[str, Path],
+    dest_dir: Optional[Union[str, Path]] = None,
+) -> List[Path]:
+    """
+    Inspect ``path`` and safely unpack it if it is a ZIP archive.
+
+    Guards against Zip Slip path traversal attacks by validating every archive
+    member's resolved destination stays strictly within ``dest_dir`` before
+    extracting any file atomically. If ``path`` is not a ZIP archive, returns
+    ``[Path(path)]`` unchanged.
+
+    Args:
+        path: Local file path to inspect or unpack.
+        dest_dir: Optional extraction destination directory (defaults to
+            ``Path(path).parent``).
+
+    Returns:
+        List of extracted file paths (or ``[Path(path)]`` when not a ZIP).
+
+    Raises:
+        FileNotFoundError: If ``path`` does not exist.
+        ValueError: If a ZIP member attempts path traversal outside ``dest_dir``.
+    """
+    src = Path(path)
+    if not src.exists():
+        raise FileNotFoundError(f"Cannot inspect or unpack missing path: {src}")
+    if not src.is_file() or not zipfile.is_zipfile(src):
+        return [src]
+
+    out_dir = Path(dest_dir) if dest_dir is not None else src.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_root = out_dir.resolve()
+
+    extracted: List[Path] = []
+    with zipfile.ZipFile(src, "r") as zf:
+        members_to_extract: List[Tuple[zipfile.ZipInfo, Path]] = []
+        for info in zf.infolist():
+            member_name = info.filename
+            if info.is_dir():
+                continue
+            member_rel = Path(member_name)
+            if member_rel.is_absolute() or ".." in member_rel.parts:
+                raise ValueError(f"Unsafe path traversal detected in ZIP member: {member_name!r}")
+            dest_path = (out_root / member_rel).resolve()
+            if not dest_path.is_relative_to(out_root) or dest_path == out_root:
+                raise ValueError(f"Unsafe path traversal detected in ZIP member: {member_name!r}")
+            members_to_extract.append((info, dest_path))
+
+        for info, dest_path in members_to_extract:
+            def _write_member(tmp_file: Path, _info: zipfile.ZipInfo = info) -> None:
+                with zf.open(_info, "r") as src_fh, open(tmp_file, "wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh)
+
+            atomic_write_file(_write_member, dest_path)
+            extracted.append(dest_path)
+
+    return extracted
+
+
+# =====================================================================
+# Manifest Checkpointing & Strict Cache (MW-01, MW-20, MW-30, MW-53)
+# =====================================================================
 
 
 @dataclass
@@ -422,6 +860,12 @@ def _canonicalize_value(val: Any) -> Any:
     """Convert arbitrary request parameter values into deterministic JSON-serializable structures."""
     if val is None or isinstance(val, (bool, int, float, str)):
         return val
+    if isinstance(val, np.bool_):
+        return bool(val)
+    if isinstance(val, np.integer):
+        return int(val)
+    if isinstance(val, np.floating):
+        return float(val)
     if isinstance(val, Path):
         return str(val)
     if isinstance(val, (datetime, date, pd.Timestamp)):
@@ -445,6 +889,49 @@ def _canonicalize_value(val: Any) -> Any:
 
 DEFAULT_CACHE_TTL_DAYS: float = 7.0
 _KEY_EXPLICIT_DATE_RE = re.compile(r"(?:\d{8}_\d{8}|^\d{4}-\d{2}$)")
+
+_STRICT_PEER_KEYS: Tuple[str, ...] = (
+    "bbox",
+    "stations",
+    "levels",
+    "chosen",
+    "variables",
+    "version",
+    "harmonize",
+    "dataset",
+    "data_format",
+    "stream",
+    "chunking",
+    "save_zarr",
+    "cds_arco_url",
+    "resolution",
+    "format",
+    "apply_qc",
+    "parquet_layout",
+    "dataset_name",
+    "region",
+)
+
+
+def compute_parameter_hash(params: Dict[str, Any], *, length: int = 12) -> str:
+    """
+    Compute a deterministic hexadecimal SHA-256 prefix for request parameters.
+
+    Suitable for embedding into output and chunk filenames (MW-30) so requests
+    with different ``bbox``, ``stations``, ``variables``, ``levels``, ``format``,
+    or ``dataset`` never collide on disk.
+
+    Args:
+        params: Mapping of parameter names to arbitrary values.
+        length: Hex digest prefix length in [6, 64].
+
+    Returns:
+        Deterministic lowercase hexadecimal digest string.
+    """
+    clamped = max(6, min(64, int(length)))
+    canonical = _canonicalize_value(params)
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:clamped]
 
 
 def _compute_request_hash(source: str, request_params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -470,15 +957,54 @@ def _sanitize_key(key: str) -> str:
     return cleaned
 
 
+def _is_manifest_v2(manifest: Any) -> bool:
+    """Return True only if manifest declares schema_version >= CACHE_MANIFEST_SCHEMA_VERSION."""
+    if not isinstance(manifest, dict):
+        return False
+    version = manifest.get("schema_version", 1)
+    return isinstance(version, int) and not isinstance(version, bool) and version >= CACHE_MANIFEST_SCHEMA_VERSION
+
+
+def _warn_legacy_manifest_once(directory: Path, found_version: Any) -> None:
+    """Log an informative warning once per cache directory when rejecting a pre-v2 manifest."""
+    resolved = directory.resolve()
+    with _WARNED_LEGACY_MANIFEST_LOCK:
+        if resolved in _WARNED_LEGACY_MANIFEST_DIRS:
+            return
+        _WARNED_LEGACY_MANIFEST_DIRS.add(resolved)
+    logger.warning(
+        "Ignoring pre-v2 ExtractionCache manifest (schema_version=%r) in %s; "
+        "partitions will be recomputed under schema_version=%d.",
+        found_version,
+        resolved,
+        CACHE_MANIFEST_SCHEMA_VERSION,
+    )
+
+
+def _get_prune_thread_lock(source_root: Path) -> threading.Lock:
+    """Return a shared per-source-directory thread lock for concurrent prune_expired calls."""
+    resolved = source_root.resolve()
+    with _PRUNE_LOCKS_GUARD:
+        lock = _PRUNE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _PRUNE_LOCKS[resolved] = lock
+        return lock
+
+
 class ExtractionCache:
     """
-    Thread-safe, manifest-backed extraction checkpoint cache.
+    Thread-safe, manifest-backed extraction checkpoint cache (``schema_version=2``).
 
     Partitions are stored under:
         Path(output_dir) / ".extract_cache" / <source> / <request_hash>
-    alongside a `manifest.json` tracking `"pending"`, `"completed"`, `"empty"`,
-    and `"failed"` partition states.
+    alongside a ``manifest.json`` tracking ``"pending"``, ``"completed"``,
+    ``"empty"``, and ``"failed"`` partition states. Pre-v2 manifests are
+    rejected automatically so unclipped or cross-bbox legacy caches cannot
+    poison new extractions.
     """
+
+    schema_version: int = CACHE_MANIFEST_SCHEMA_VERSION
 
     def __init__(
         self,
@@ -516,11 +1042,14 @@ class ExtractionCache:
                     with open(self.manifest_path, "r", encoding="utf-8") as fh:
                         loaded = json.load(fh)
                     if isinstance(loaded, dict) and isinstance(loaded.get("partitions"), dict):
-                        return loaded
+                        if _is_manifest_v2(loaded):
+                            return loaded
+                        _warn_legacy_manifest_once(self.cache_dir, loaded.get("schema_version", 1))
                 except (OSError, json.JSONDecodeError):
                     pass
 
             manifest = {
+                "schema_version": CACHE_MANIFEST_SCHEMA_VERSION,
                 "source": self.source,
                 "request_hash": self.request_hash,
                 "request_params": canonical_params,
@@ -532,11 +1061,10 @@ class ExtractionCache:
 
     def _write_manifest_locked(self, manifest: Optional[Dict[str, Any]] = None) -> None:
         target = manifest if manifest is not None else self._manifest
+        target["schema_version"] = CACHE_MANIFEST_SCHEMA_VERSION
         target["updated_at"] = time.time()
-        tmp_path = self.cache_dir / f"manifest.json.tmp.{uuid.uuid4().hex}"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(target, fh, indent=2, sort_keys=True)
-        os.replace(tmp_path, self.manifest_path)
+        payload = json.dumps(target, indent=2, sort_keys=True)
+        atomic_write_file(payload, self.manifest_path)
 
     def _set_partition_locked(
         self,
@@ -553,33 +1081,34 @@ class ExtractionCache:
         self._write_manifest_locked()
 
     def _is_peer_manifest_compatible(self, peer_params: Dict[str, Any], key: str) -> bool:
-        """Return True if a sibling cache manifest is safe to reuse for partition `key`."""
+        """
+        Return True only if a sibling cache manifest is strictly compatible for
+        partition ``key``.
+
+        Enforces exact equality across all scientific and provenance parameters
+        (``bbox``, ``stations``, ``levels``, ``chosen``, ``variables``,
+        ``version``, ``harmonize``, ``dataset``, ``data_format``, ``stream``,
+        ``chunking``, ``save_zarr``, ``cds_arco_url``, plus format/QC/layout
+        keys) AND requires explicit ``start_date`` / ``end_date`` equality even
+        when ``key`` matches ``_KEY_EXPLICIT_DATE_RE``.
+        """
         if not isinstance(peer_params, dict):
             return False
 
-        cur_vars = self._canonical_params.get("variables")
-        peer_vars = peer_params.get("variables")
-        if peer_vars is not None:
-            if cur_vars is None:
-                return False
-            if not set(str(v) for v in cur_vars).issubset(set(str(v) for v in peer_vars)):
-                return False
-
-        for strict_key in ("resolution", "format", "apply_qc", "parquet_layout", "dataset_name", "region"):
+        for strict_key in _STRICT_PEER_KEYS:
             if strict_key in self._canonical_params or strict_key in peer_params:
                 if self._canonical_params.get(strict_key) != peer_params.get(strict_key):
                     return False
 
-        if _KEY_EXPLICIT_DATE_RE.search(str(key)):
-            return True
-
+        # Explicit date bounds MUST always match even when _KEY_EXPLICIT_DATE_RE matches key.
+        _ = _KEY_EXPLICIT_DATE_RE.search(str(key))
         return (
             peer_params.get("start_date") == self._canonical_params.get("start_date")
             and peer_params.get("end_date") == self._canonical_params.get("end_date")
         )
 
     def _promote_from_peer_caches_locked(self, key: str) -> bool:
-        """Search sibling request hashes for a completed `key` and promote it locally."""
+        """Search sibling v2 request hashes for a strictly compatible completed ``key``."""
         source_root = self.output_dir / ".extract_cache" / self.source
         if not source_root.is_dir():
             return False
@@ -594,6 +1123,10 @@ class ExtractionCache:
                 with open(peer_manifest_path, "r", encoding="utf-8") as fh:
                     peer_manifest = json.load(fh)
             except (OSError, json.JSONDecodeError):
+                continue
+
+            if not _is_manifest_v2(peer_manifest):
+                _warn_legacy_manifest_once(peer_dir, peer_manifest.get("schema_version", 1) if isinstance(peer_manifest, dict) else None)
                 continue
 
             if not self._is_peer_manifest_compatible(peer_manifest.get("request_params", {}), key):
@@ -614,18 +1147,37 @@ class ExtractionCache:
             dest_target = self.cache_dir / dest_name
             try:
                 if src_target.is_file() and src_target.stat().st_size > 0:
+                    tmp_dest = self.cache_dir / f"{dest_name}.{uuid.uuid4().hex}.tmp"
                     try:
-                        if dest_target.exists():
-                            dest_target.unlink()
-                        os.link(src_target, dest_target)
-                    except OSError:
-                        shutil.copy2(src_target, dest_target)
+                        try:
+                            os.link(src_target, tmp_dest)
+                        except OSError:
+                            shutil.copy2(src_target, tmp_dest)
+                        os.replace(tmp_dest, dest_target)
+                    except BaseException:
+                        tmp_dest.unlink(missing_ok=True)
+                        raise
                     self._set_partition_locked(key, "completed", rel_path=dest_name, error=None)
                     return True
                 if src_target.is_dir() and any(src_target.iterdir()):
-                    if dest_target.exists():
-                        shutil.rmtree(dest_target)
-                    shutil.copytree(src_target, dest_target)
+                    tmp_dir = self.cache_dir / f"{dest_name}.{uuid.uuid4().hex}.tmp"
+                    backup_dir: Optional[Path] = None
+                    try:
+                        shutil.copytree(src_target, tmp_dir)
+                        if dest_target.exists():
+                            backup_dir = self.cache_dir / f"{dest_name}.{uuid.uuid4().hex}.bak"
+                            os.replace(dest_target, backup_dir)
+                        try:
+                            os.replace(tmp_dir, dest_target)
+                        except BaseException:
+                            if backup_dir is not None and backup_dir.exists() and not dest_target.exists():
+                                os.replace(backup_dir, dest_target)
+                            raise
+                        if backup_dir is not None and backup_dir.exists():
+                            shutil.rmtree(backup_dir, ignore_errors=True)
+                    except BaseException:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        raise
                     self._set_partition_locked(key, "completed", rel_path=dest_name, error=None)
                     return True
             except OSError:
@@ -634,43 +1186,99 @@ class ExtractionCache:
         return False
 
     def prune_expired(self, max_age_days: float = DEFAULT_CACHE_TTL_DAYS) -> int:
-        """Remove sibling request-hash cache directories older than `max_age_days`."""
+        """
+        Thread- and process-safely remove sibling request-hash cache directories
+        older than ``max_age_days``.
+        """
         if max_age_days <= 0:
             return 0
         source_root = self.output_dir / ".extract_cache" / self.source
         if not source_root.is_dir():
             return 0
 
-        cutoff = time.time() - (float(max_age_days) * 86400.0)
-        removed = 0
-        for peer_dir in list(source_root.iterdir()):
-            if not peer_dir.is_dir() or peer_dir.name == self.request_hash:
-                continue
-            manifest_p = peer_dir / "manifest.json"
-            updated_at: Optional[float] = None
-            if manifest_p.is_file():
+        thread_lock = _get_prune_thread_lock(source_root)
+        lock_file_path = source_root / ".prune.lock"
+
+        with self._lock, thread_lock:
+            if not source_root.is_dir():
+                return 0
+
+            lock_fh = None
+            flock_acquired = False
+            try:
                 try:
-                    with open(manifest_p, "r", encoding="utf-8") as fh:
-                        data = json.load(fh)
-                    if isinstance(data, dict) and isinstance(data.get("updated_at"), (int, float)):
-                        updated_at = float(data["updated_at"])
-                except (OSError, json.JSONDecodeError):
-                    pass
-            if updated_at is None:
-                try:
-                    updated_at = peer_dir.stat().st_mtime
+                    lock_fh = open(lock_file_path, "a+", encoding="utf-8")
+                    if os.name == "posix":
+                        import fcntl
+
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                        flock_acquired = True
+                    elif os.name == "nt":
+                        import msvcrt
+
+                        lock_fh.seek(0)
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_LOCK, 1)
+                        flock_acquired = True
                 except OSError:
-                    continue
-            if updated_at < cutoff:
-                shutil.rmtree(peer_dir, ignore_errors=True)
-                removed += 1
-        return removed
+                    pass
+
+                cutoff = time.time() - (float(max_age_days) * 86400.0)
+                removed = 0
+                for peer_dir in list(source_root.iterdir()):
+                    if not peer_dir.is_dir() or peer_dir.name == self.request_hash:
+                        continue
+                    manifest_p = peer_dir / "manifest.json"
+                    updated_at: Optional[float] = None
+                    if manifest_p.is_file():
+                        try:
+                            with open(manifest_p, "r", encoding="utf-8") as fh:
+                                data = json.load(fh)
+                            if isinstance(data, dict) and isinstance(data.get("updated_at"), (int, float)):
+                                updated_at = float(data["updated_at"])
+                        except (OSError, json.JSONDecodeError):
+                            pass
+                    if updated_at is None:
+                        try:
+                            updated_at = peer_dir.stat().st_mtime
+                        except OSError:
+                            continue
+                    if updated_at < cutoff:
+                        shutil.rmtree(peer_dir, ignore_errors=True)
+                        removed += 1
+                return removed
+            finally:
+                if lock_fh is not None:
+                    try:
+                        if flock_acquired:
+                            if os.name == "posix":
+                                import fcntl
+
+                                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                            elif os.name == "nt":
+                                import msvcrt
+
+                                lock_fh.seek(0)
+                                msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
 
     def is_done(self, key: str) -> bool:
-        """Return True if key is already completed (locally or in a compatible peer hash) or empty."""
+        """
+        Return True if ``key`` is completed (locally or in a strictly compatible
+        v2 peer hash) or explicitly marked ``"empty"``.
+
+        Pre-v2 manifests and ``"failed"`` partitions always return False.
+        """
         if not self.resume or self.overwrite:
             return False
         with self._lock:
+            if not _is_manifest_v2(self._manifest):
+                _warn_legacy_manifest_once(self.cache_dir, self._manifest.get("schema_version", 1))
+                return False
             entry = self._manifest["partitions"].get(str(key))
             if not entry:
                 if self._promote_from_peer_caches_locked(key):
@@ -694,14 +1302,25 @@ class ExtractionCache:
                 return any(target.iterdir())
             return False
 
-    def get_path(self, key: str) -> Optional[Path]:
-        """Return the cached file or directory Path for key if recorded and present."""
+    def get_status(self, key: str) -> Optional[str]:
+        """Return the recorded status string for ``key`` ('pending', 'completed', 'empty', 'failed') or None."""
         with self._lock:
+            entry = self._manifest["partitions"].get(str(key))
+            if not entry:
+                return None
+            status = entry.get("status")
+            return str(status) if status is not None else None
+
+    def get_path(self, key: str) -> Optional[Path]:
+        """Return the cached file or directory Path for a completed ``key`` if present."""
+        with self._lock:
+            if not _is_manifest_v2(self._manifest):
+                return None
             entry = self._manifest["partitions"].get(str(key))
             if not entry and self.resume and not self.overwrite:
                 if self._promote_from_peer_caches_locked(key):
                     entry = self._manifest["partitions"].get(str(key))
-            if not entry:
+            if not entry or entry.get("status") != "completed":
                 return None
             rel_path = entry.get("path")
             if not rel_path:
@@ -714,9 +1333,7 @@ class ExtractionCache:
         safe_stem = _sanitize_key(key)
         filename = f"{safe_stem}.parquet"
         target = self.cache_dir / filename
-        tmp_path = self.cache_dir / f"{safe_stem}.{uuid.uuid4().hex}.parquet.tmp"
-        df.to_parquet(tmp_path)
-        os.replace(tmp_path, target)
+        atomic_write_parquet(df, target)
         with self._lock:
             self._newly_fetched.add(str(key))
             self._set_partition_locked(key, "completed", rel_path=filename, error=None)
@@ -733,21 +1350,15 @@ class ExtractionCache:
         if fmt == "zarr":
             filename = f"{safe_stem}.zarr"
             target = self.cache_dir / filename
-            tmp_path = self.cache_dir / f"{safe_stem}.{uuid.uuid4().hex}.zarr.tmp"
-            ds.to_zarr(tmp_path, mode="w", zarr_format=3)
+            atomic_write_zarr(ds, target, mode="w", zarr_format=3, consolidated=False)
             with self._lock:
-                if target.exists():
-                    shutil.rmtree(target)
-                os.replace(tmp_path, target)
                 self._newly_fetched.add(str(key))
                 self._set_partition_locked(key, "completed", rel_path=filename, error=None)
             return target
 
         filename = f"{safe_stem}.nc"
         target = self.cache_dir / filename
-        tmp_path = self.cache_dir / f"{safe_stem}.{uuid.uuid4().hex}.nc.tmp"
-        ds.to_netcdf(tmp_path)
-        os.replace(tmp_path, target)
+        atomic_write_file(lambda tmp: ds.to_netcdf(tmp), target)
         with self._lock:
             self._newly_fetched.add(str(key))
             self._set_partition_locked(key, "completed", rel_path=filename, error=None)
@@ -759,10 +1370,7 @@ class ExtractionCache:
         safe_stem = _sanitize_key(key)
         filename = f"{safe_stem}{norm_suffix}"
         target = self.cache_dir / filename
-        tmp_path = self.cache_dir / f"{safe_stem}.{uuid.uuid4().hex}{norm_suffix}.tmp"
-        with open(tmp_path, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_path, target)
+        atomic_write_file(data, target)
         with self._lock:
             self._newly_fetched.add(str(key))
             self._set_partition_locked(key, "completed", rel_path=filename, error=None)
@@ -781,16 +1389,16 @@ class ExtractionCache:
         if path is None:
             raise FileNotFoundError(f"No cached Dataset partition found for key '{key}' in {self.cache_dir}")
         if path.is_dir() or path.suffix == ".zarr":
-            return xr.open_zarr(path, **kwargs)
+            return _open_zarr_v3_first(path, **kwargs)
         return xr.open_dataset(path, **kwargs)
 
     def mark_empty(self, key: str) -> None:
-        """Mark partition as empty (successfully queried, zero records returned)."""
+        """Mark partition as empty (confirmed 200 OK query with zero records returned)."""
         with self._lock:
             self._set_partition_locked(key, "empty", rel_path=None, error=None)
 
     def mark_failed(self, key: str, error: Union[str, Exception]) -> None:
-        """Mark partition as failed with its error message."""
+        """Mark partition as failed with its error description (never treated as done/empty)."""
         with self._lock:
             self._set_partition_locked(key, "failed", rel_path=None, error=str(error))
 
@@ -851,6 +1459,11 @@ class ExtractionCache:
             return False
 
 
+# =====================================================================
+# Pre-Flight Dry-Run Estimation
+# =====================================================================
+
+
 @dataclass
 class ExtractionEstimate:
     """Pre-flight dry-run estimate of extraction workload, size, and duration."""
@@ -905,6 +1518,7 @@ def estimate_extraction(
     Returns:
         ExtractionEstimate containing pre-flight metrics and warnings.
     """
+    raw_source = source.lower().strip()
     norm_source = _normalize_source_name(source)
     t_start = pd.Timestamp(start_date)
     t_end = pd.Timestamp(end_date)
@@ -915,11 +1529,13 @@ def estimate_extraction(
     n_levels = max(1, len(levels)) if levels else 1
     safe_chunk_days = max(1, int(chunk_days))
 
-    profile = SOURCE_PROGRESS_PROFILES.get(norm_source, {"unit": "chunk", "label": f"{source} chunks"})
+    profile = SOURCE_PROGRESS_PROFILES.get(raw_source) or SOURCE_PROGRESS_PROFILES.get(
+        norm_source, {"unit": "chunk", "label": f"{source} chunks"}
+    )
     unit_name = profile["unit"]
     warnings_list: List[str] = []
 
-    if norm_source in ("tahmo", "ghcnd"):
+    if norm_source in ("tahmo", "ghcn", "ghcnd"):
         if stations is not None:
             num_units = max(1, len(stations))
         else:
@@ -949,7 +1565,7 @@ def estimate_extraction(
         grid_pts = max(1.0, (lat_span / 0.25) * (lon_span / 0.25))
         bytes_per_val = 4.0
         estimated_size_mb = round((grid_pts * n_days * 24.0 * n_vars * n_levels * bytes_per_val) / (1024.0 ** 2), 3)
-        arco_mode = bool(use_arco) or norm_source == "era5_arco"
+        arco_mode = bool(use_arco) or norm_source == "era5_arco" or raw_source == "era5_arco"
         if arco_mode:
             estimated_duration_seconds = round(num_units * 3.0 + estimated_size_mb * 0.1, 2)
         else:
@@ -981,7 +1597,6 @@ def estimate_extraction(
         estimated_duration_seconds = round(estimated_requests * 0.5, 2)
 
     else:
-        # sarah3, tropomi, landsaf, or generic gridded source
         num_units = n_days
         estimated_requests = num_units
         grid_pts = max(1.0, (lat_span / 0.05) * (lon_span / 0.05))
@@ -1020,34 +1635,130 @@ def estimate_extraction(
     )
 
 
+# =====================================================================
+# System Memory, Worker Budget & Streaming Parquet/Zarr Utilities
+# =====================================================================
+
+
+def _get_macos_available_memory_mb() -> Optional[float]:
+    """Query available RAM on macOS via vm_stat without requiring psutil."""
+    try:
+        proc = subprocess.run(
+            ["vm_stat"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        page_size = 4096
+        m_page = re.search(r"page size of (\d+) bytes", proc.stdout)
+        if m_page:
+            page_size = int(m_page.group(1))
+        pages = 0
+        for label in ("Pages free", "Pages inactive", "Pages speculative"):
+            m_val = re.search(rf"{re.escape(label)}:\s+(\d+)", proc.stdout)
+            if m_val:
+                pages += int(m_val.group(1))
+        if pages > 0:
+            return float(pages * page_size) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+    return None
+
+
+def _get_windows_available_memory_mb() -> Optional[float]:
+    """Query available physical RAM on Windows via GlobalMemoryStatusEx without psutil."""
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = _MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+            return float(stat.ullAvailPhys) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+    return None
+
+
 def get_available_memory_mb() -> Optional[float]:
     """
     Return currently available system RAM in megabytes, or None if unavailable.
 
-    Reads ``MemAvailable`` from ``/proc/meminfo`` on Linux and falls back to
-    ``psutil.virtual_memory().available`` when available.
+    Checks Linux ``/proc/meminfo``, falls back to ``psutil.virtual_memory()``
+    when installed, and uses native macOS (``vm_stat``), Windows
+    (``GlobalMemoryStatusEx``), or POSIX ``os.sysconf`` fallbacks so macOS and
+    Windows hosts operate cleanly without requiring ``psutil``.
     """
     proc_meminfo = Path("/proc/meminfo")
     if proc_meminfo.is_file():
         try:
+            mem_free_kb = 0.0
+            buffers_kb = 0.0
+            cached_kb = 0.0
             with open(proc_meminfo, "r", encoding="utf-8") as fh:
                 for line in fh:
                     if line.startswith("MemAvailable:"):
                         parts = line.split()
                         if len(parts) >= 2:
-                            kb = float(parts[1])
-                            return kb / 1024.0
+                            return float(parts[1]) / 1024.0
+                    elif line.startswith("MemFree:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            mem_free_kb = float(parts[1])
+                    elif line.startswith("Buffers:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            buffers_kb = float(parts[1])
+                    elif line.startswith("Cached:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            cached_kb = float(parts[1])
+            fallback_kb = mem_free_kb + buffers_kb + cached_kb
+            if fallback_kb > 0.0:
+                return fallback_kb / 1024.0
         except (OSError, ValueError):
             pass
 
     try:
         import psutil  # type: ignore[import-not-found]
-    except ImportError:
-        return None
-    try:
+
         return float(psutil.virtual_memory().available) / (1024.0 * 1024.0)
     except Exception:
-        return None
+        pass
+
+    if sys.platform == "darwin":
+        mac_mb = _get_macos_available_memory_mb()
+        if mac_mb is not None:
+            return mac_mb
+    elif sys.platform == "win32":
+        win_mb = _get_windows_available_memory_mb()
+        if win_mb is not None:
+            return win_mb
+    elif not sys.platform.startswith("linux") and hasattr(os, "sysconf"):
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            avail_pages = os.sysconf("SC_AVPHYS_PAGES")
+            if isinstance(page_size, int) and isinstance(avail_pages, int) and page_size > 0 and avail_pages > 0:
+                return float(page_size * avail_pages) / (1024.0 * 1024.0)
+        except (OSError, ValueError):
+            pass
+
+    return None
 
 
 def allocate_worker_budget(
@@ -1085,21 +1796,26 @@ def allocate_worker_budget(
 
 def _align_table_to_schema(table: Any, target_schema: Any) -> Any:
     """Align a PyArrow Table to a unified target schema, padding missing columns with nulls."""
-    import pyarrow as pa
+    try:
+        import pyarrow as pa
+    except ImportError as exc:
+        raise ImportError(
+            "pyarrow is required for stream_merge_parquet(). Install it with: pip install pyarrow"
+        ) from exc
 
     if table.schema.equals(target_schema):
         return table
 
     col_names = set(table.column_names)
     arrays = []
-    for field in target_schema:
-        if field.name in col_names:
-            col = table.column(field.name)
-            if not col.type.equals(field.type):
-                col = col.cast(field.type)
+    for fld in target_schema:
+        if fld.name in col_names:
+            col = table.column(fld.name)
+            if not col.type.equals(fld.type):
+                col = col.cast(fld.type)
             arrays.append(col)
         else:
-            arrays.append(pa.nulls(table.num_rows, type=field.type))
+            arrays.append(pa.nulls(table.num_rows, type=fld.type))
     return pa.Table.from_arrays(arrays, schema=target_schema)
 
 
@@ -1115,7 +1831,8 @@ def stream_merge_parquet(
 
     Unifies schemas across heterogeneous station/partition files and streams
     row groups in batches via ``pyarrow.parquet.ParquetWriter``, writing
-    atomically through a temporary file and invoking ``gc.collect()`` per batch.
+    atomically through a sibling temporary file and invoking ``gc.collect()``
+    per batch.
 
     Args:
         parquet_paths: Input Parquet file paths to merge.
@@ -1125,9 +1842,17 @@ def stream_merge_parquet(
 
     Returns:
         Path to the merged Parquet file.
+
+    Raises:
+        ImportError: If ``pyarrow`` is not installed.
     """
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ImportError(
+            "pyarrow is required for stream_merge_parquet(). Install it with: pip install pyarrow"
+        ) from exc
 
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1135,8 +1860,12 @@ def stream_merge_parquet(
 
     tmp_path = out_path.with_name(f"{out_path.name}.{uuid.uuid4().hex}.tmp")
     if not valid_paths:
-        pq.write_table(pa.table({}), tmp_path)
-        os.replace(tmp_path, out_path)
+        try:
+            pq.write_table(pa.table({}), tmp_path)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return out_path
 
     schemas = [pq.read_schema(p) for p in valid_paths]
@@ -1157,7 +1886,7 @@ def stream_merge_parquet(
                     del tbl, aligned
                 gc.collect()
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
@@ -1170,6 +1899,43 @@ def stream_merge_parquet(
     return out_path
 
 
+def _open_zarr_v3_first(zarr_path: Union[str, Path], **kwargs: Any) -> xr.Dataset:
+    """
+    Lazily open a Zarr store trying Zarr v3 cleanly before Zarr v2 fallback.
+
+    Always defaults ``chunks={}`` to avoid eager loading into RAM (MW-38) and
+    passes ``consolidated=False`` for Zarr v3 stores to suppress consolidated
+    metadata warnings (MW-55).
+    """
+    zp = Path(zarr_path)
+    open_kwargs = dict(kwargs)
+    open_kwargs.setdefault("chunks", {})
+
+    if "consolidated" in open_kwargs or "zarr_format" in open_kwargs:
+        return xr.open_zarr(str(zp), **open_kwargs)
+
+    is_v3_marker = (zp / "zarr.json").is_file()
+    if is_v3_marker:
+        return xr.open_zarr(str(zp), consolidated=False, **open_kwargs)
+
+    # Try Zarr v3 / unconsolidated open cleanly before Zarr v2 fallback
+    v3_err: Optional[Exception] = None
+    try:
+        return xr.open_zarr(str(zp), consolidated=False, **open_kwargs)
+    except Exception as exc:
+        v3_err = exc
+
+    try:
+        return xr.open_zarr(str(zp), zarr_format=2, **open_kwargs)
+    except Exception:
+        try:
+            return xr.open_zarr(str(zp), **open_kwargs)
+        except Exception:
+            if v3_err is not None:
+                raise v3_err
+            raise
+
+
 def append_to_zarr(
     ds: xr.Dataset,
     store_path: Union[str, Path],
@@ -1178,7 +1944,10 @@ def append_to_zarr(
     chunks: Optional[Dict[str, int]] = None,
 ) -> Path:
     """
-    Write or append an xarray Dataset to a consolidated Zarr store.
+    Write (atomically on initial creation) or append an xarray Dataset to a Zarr store.
+
+    Uses ``zarr_format=3`` with ``consolidated=False`` on creation to avoid
+    Zarr v3 consolidated metadata warnings.
 
     Args:
         ds: Dataset to write or append.
@@ -1194,73 +1963,322 @@ def append_to_zarr(
     ds_to_write = ds.chunk(chunks) if chunks else ds
 
     if not target.exists() or not any(target.iterdir()):
-        ds_to_write.to_zarr(target, mode="w", zarr_format=3)
-    else:
-        ds_to_write.to_zarr(target, mode="a", append_dim=append_dim)
+        return atomic_write_zarr(ds_to_write, target, mode="w", zarr_format=3, consolidated=False)
+
+    append_kwargs: Dict[str, Any] = {"mode": "a", "append_dim": append_dim}
+    if (target / "zarr.json").is_file():
+        append_kwargs["consolidated"] = False
+    ds_to_write.to_zarr(target, **append_kwargs)
     return target
+
+
+# =====================================================================
+# Sub-Daily Zarr Coverage & Internal Gap Detection (MW-26, MW-55)
+# =====================================================================
+
+
+def _to_utc_naive_timestamp(val: Any) -> pd.Timestamp:
+    """Convert any timestamp-like object into a tz-naive UTC ``pd.Timestamp``."""
+    ts = pd.Timestamp(val)
+    if pd.isna(ts):
+        raise ValueError(f"Cannot convert NaT/null value to UTC timestamp: {val!r}")
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def _infer_temporal_step(
+    timestamps: pd.DatetimeIndex,
+    expected_freq: Optional[Union[str, pd.Timedelta]] = None,
+) -> Optional[pd.Timedelta]:
+    """Infer the regular temporal step size from a sorted unique DatetimeIndex."""
+    if expected_freq is not None:
+        step = pd.Timedelta(expected_freq)
+        if step <= pd.Timedelta(0):
+            raise ValueError(f"expected_freq must be strictly positive, got {expected_freq!r}")
+        return step
+    if len(timestamps) < 2:
+        return None
+    diffs = timestamps[1:] - timestamps[:-1]
+    pos_diffs = diffs[diffs > pd.Timedelta(0)]
+    if len(pos_diffs) == 0:
+        return None
+    return pd.Timedelta(pos_diffs.min())
+
+
+def _detect_internal_gaps(
+    timestamps: pd.DatetimeIndex,
+    step: Optional[pd.Timedelta],
+) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+    """
+    Detect all missing inclusive ``(gap_start, gap_end)`` intervals inside a
+    sorted unique ``pd.DatetimeIndex`` given expected cadence ``step``.
+
+    Mathematical specification:
+    Given sorted timestamps t_0 < t_1 < ... < t_{N-1} and cadence dt > 0,
+    whenever t_{i+1} - t_i > dt, the missing inclusive interval is
+    [t_i + dt, t_{i+1} - dt] (or [t_i + dt, t_{i+1} - 1us] for sub-2*dt
+    irregular gaps).
+    """
+    if step is None or step <= pd.Timedelta(0) or len(timestamps) < 2:
+        return []
+    gaps: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    # Small tolerance avoids floating/ns rounding jitter while catching any >= 1 step omission
+    threshold = step + pd.Timedelta(microseconds=1)
+    for i in range(len(timestamps) - 1):
+        t_prev = pd.Timestamp(timestamps[i])
+        t_next = pd.Timestamp(timestamps[i + 1])
+        diff = t_next - t_prev
+        if diff > threshold:
+            gap_start = t_prev + step
+            gap_end = t_next - step
+            if gap_end < gap_start:
+                gap_end = t_next - pd.Timedelta(microseconds=1)
+            if gap_start <= gap_end:
+                gaps.append((gap_start, gap_end))
+    return gaps
+
+
+class ZarrCoverage(tuple):
+    """
+    Four-element tuple ``(min_time, max_time, data_vars, bbox)`` carrying
+    exact sub-daily tz-naive UTC bounds plus ``timestamps``, ``freq``, and
+    ``internal_gaps`` attributes.
+
+    Fully backward-compatible with ``ex_min, ex_max, ex_vars, ex_bbox = cov``.
+    """
+
+    min_time: pd.Timestamp
+    max_time: pd.Timestamp
+    data_vars: Set[str]
+    bbox: Optional[Tuple[float, float, float, float]]
+    timestamps: pd.DatetimeIndex
+    freq: Optional[pd.Timedelta]
+    internal_gaps: List[Tuple[pd.Timestamp, pd.Timestamp]]
+
+    def __new__(
+        cls,
+        min_time: pd.Timestamp,
+        max_time: pd.Timestamp,
+        data_vars: Set[str],
+        bbox: Optional[Tuple[float, float, float, float]],
+        *,
+        timestamps: Optional[pd.DatetimeIndex] = None,
+        freq: Optional[pd.Timedelta] = None,
+        internal_gaps: Optional[List[Tuple[pd.Timestamp, pd.Timestamp]]] = None,
+    ) -> ZarrCoverage:
+        obj = super().__new__(cls, (min_time, max_time, data_vars, bbox))
+        obj.min_time = min_time
+        obj.max_time = max_time
+        obj.data_vars = data_vars
+        obj.bbox = bbox
+        obj.timestamps = timestamps if timestamps is not None else pd.DatetimeIndex([min_time, max_time]).unique().sort_values()
+        obj.freq = freq
+        obj.internal_gaps = list(internal_gaps) if internal_gaps is not None else []
+        return obj
 
 
 def inspect_zarr_coverage(
     zarr_path: Union[str, Path],
-) -> Optional[Tuple[pd.Timestamp, pd.Timestamp, Set[str], Optional[Tuple[float, float, float, float]]]]:
+    *,
+    expected_freq: Optional[Union[str, pd.Timedelta]] = None,
+) -> Optional[ZarrCoverage]:
     """
-    Lazily inspect a local Zarr store for temporal, variable, and spatial coverage.
+    Lazily inspect a local Zarr store for exact sub-daily temporal, variable,
+    spatial, and internal-gap coverage.
+
+    Tries Zarr v3 cleanly before Zarr v2 fallback with ``chunks={}``. Preserves
+    exact tz-naive UTC ``pd.Timestamp`` min/max bounds (no date truncation) and
+    identifies internal temporal gaps using ``expected_freq`` or the inferred
+    cadence.
+
+    Args:
+        zarr_path: Local path to the Zarr store directory.
+        expected_freq: Optional expected cadence (e.g., ``"1h"``, ``"30min"``,
+            ``"1D"``) used to detect internal temporal gaps.
 
     Returns:
-        Tuple of (min_day, max_day, data_vars_set, (lat_min, lon_min, lat_max, lon_max))
-        or None if the store is missing, empty, or lacks a valid time coordinate.
+        ``ZarrCoverage`` 4-tuple ``(min_time, max_time, data_vars, bbox)`` with
+        ``.timestamps``, ``.freq``, and ``.internal_gaps`` attributes, or
+        ``None`` if the store is missing, empty, or lacks a valid time coord.
     """
     zp = Path(zarr_path)
-    if not zp.exists() or not any(zp.iterdir()):
+    if not zp.exists() or not zp.is_dir() or not any(zp.iterdir()):
         return None
     try:
-        with xr.open_zarr(str(zp)) as ds:
+        with _open_zarr_v3_first(zp, chunks={}) as ds:
             if "time" not in ds.coords or ds.sizes.get("time", 0) == 0:
                 return None
-            t_vals = pd.to_datetime(ds["time"].values, utc=True).tz_localize(None)
-            min_day = pd.Timestamp(t_vals.min()).floor("D")
-            max_day = pd.Timestamp(t_vals.max()).floor("D")
+            raw_times = pd.to_datetime(ds["time"].values, utc=True)
+            t_index = pd.DatetimeIndex(raw_times).tz_localize(None).dropna().unique().sort_values()
+            if len(t_index) == 0:
+                return None
+
+            min_time = pd.Timestamp(t_index[0])
+            max_time = pd.Timestamp(t_index[-1])
+            step = _infer_temporal_step(t_index, expected_freq=expected_freq)
+            internal_gaps = _detect_internal_gaps(t_index, step)
+
             data_vars = {str(v) for v in ds.data_vars}
             lat_name = "lat" if "lat" in ds.coords else ("latitude" if "latitude" in ds.coords else None)
             lon_name = "lon" if "lon" in ds.coords else ("longitude" if "longitude" in ds.coords else None)
             bbox_tuple: Optional[Tuple[float, float, float, float]] = None
             if lat_name and lon_name and ds.sizes.get(lat_name, 0) > 0 and ds.sizes.get(lon_name, 0) > 0:
-                lats = ds[lat_name].values
-                lons = ds[lon_name].values
-                bbox_tuple = (float(lats.min()), float(lons.min()), float(lats.max()), float(lons.max()))
-            return min_day, max_day, data_vars, bbox_tuple
+                lats = np.asarray(ds[lat_name].values, dtype=float)
+                lons = np.asarray(ds[lon_name].values, dtype=float)
+                bbox_tuple = (float(np.nanmin(lats)), float(np.nanmin(lons)), float(np.nanmax(lats)), float(np.nanmax(lons)))
+
+            return ZarrCoverage(
+                min_time,
+                max_time,
+                data_vars,
+                bbox_tuple,
+                timestamps=t_index,
+                freq=step,
+                internal_gaps=internal_gaps,
+            )
     except Exception:
         return None
+
+
+def _is_midnight(ts: pd.Timestamp) -> bool:
+    """Return True if timestamp falls exactly on 00:00:00.000000."""
+    return ts.hour == 0 and ts.minute == 0 and ts.second == 0 and ts.microsecond == 0 and ts.nanosecond == 0
+
+
+def _infer_fallback_step_from_bounds(
+    s_ts: pd.Timestamp,
+    e_ts: pd.Timestamp,
+    ex_min: pd.Timestamp,
+    ex_max: pd.Timestamp,
+) -> pd.Timedelta:
+    """Infer a sensible step size when only min/max bounds (no full index or freq) are supplied."""
+    pts = (s_ts, e_ts, ex_min, ex_max)
+    if all(_is_midnight(t) for t in pts):
+        return pd.Timedelta(days=1)
+    if all(t.minute == 0 and t.second == 0 and t.microsecond == 0 and t.nanosecond == 0 for t in pts):
+        return pd.Timedelta(hours=1)
+    if all(t.minute in (0, 30) and t.second == 0 and t.microsecond == 0 and t.nanosecond == 0 for t in pts):
+        return pd.Timedelta(minutes=30)
+    if all(t.second == 0 and t.microsecond == 0 and t.nanosecond == 0 for t in pts):
+        return pd.Timedelta(minutes=1)
+    return pd.Timedelta(microseconds=1)
 
 
 def compute_missing_zarr_windows(
     req_start: Any,
     req_end: Any,
-    existing_min_day: pd.Timestamp,
-    existing_max_day: pd.Timestamp,
+    existing_min: Optional[Union[pd.Timestamp, ZarrCoverage]] = None,
+    existing_max: Optional[pd.Timestamp] = None,
+    *,
+    existing_timestamps: Optional[Sequence[Any]] = None,
+    freq: Optional[Union[str, pd.Timedelta]] = None,
+    coverage: Optional[ZarrCoverage] = None,
 ) -> Tuple[List[Tuple[pd.Timestamp, pd.Timestamp]], bool]:
     """
-    Compute uncovered date intervals for an existing Zarr store.
+    Compute all uncovered sub-daily temporal intervals (head, internal gaps, and
+    tail) for an existing Zarr store relative to ``[req_start, req_end]``.
+
+    Preserves exact tz-naive UTC ``pd.Timestamp`` bounds without truncating to
+    whole days (MW-26). Supports both the legacy 4-argument form
+    ``(req_start, req_end, ex_min, ex_max)`` and rich coverage inputs
+    (``ZarrCoverage``, ``existing_timestamps``, and/or ``freq``).
+
+    Mathematical specification:
+    Given requested interval [s_ts, e_ts] and existing timestamps T subset [ex_min, ex_max]
+    with cadence dt:
+      - Head gap (if s_ts < ex_min): [s_ts, min(e_ts, ex_min - dt)] (needs_rebuild=True)
+      - Internal gaps (clipped to [s_ts, e_ts]): all [g_s, g_e] in T with gap > dt (needs_rebuild=True)
+      - Tail gap (if e_ts > ex_max): [max(s_ts, ex_max + dt), e_ts] (append-safe if alone)
 
     Returns:
-        (delta_windows, needs_rebuild):
-        - If fully covered: ([], False)
-        - If only tail extension (req_start >= existing_min_day, req_end > existing_max_day):
-          ([(existing_max_day + 1 day, req_end)], False) -> safe to append via append_to_zarr.
-        - If req_start < existing_min_day: ([(req_start, req_end)], True) -> Zarr append_dim cannot prepend.
+        ``(deltas, needs_rebuild)`` where ``deltas`` is a chronological list of
+        missing ``(start_ts, end_ts)`` UTC-naive intervals and ``needs_rebuild``
+        is True whenever head or internal gaps prevent simple ``append_to_zarr``.
     """
-    s_ts = pd.Timestamp(req_start)
-    e_ts = pd.Timestamp(req_end)
-    s_day = (s_ts.tz_localize(None) if s_ts.tzinfo is None else s_ts.tz_convert("UTC").tz_localize(None)).floor("D")
-    e_day = (e_ts.tz_localize(None) if e_ts.tzinfo is None else e_ts.tz_convert("UTC").tz_localize(None)).floor("D")
+    s_ts = _to_utc_naive_timestamp(req_start)
+    e_ts = _to_utc_naive_timestamp(req_end)
+    if s_ts > e_ts:
+        raise ValueError(f"req_start ({s_ts}) cannot exceed req_end ({e_ts})")
 
-    if s_day < existing_min_day:
+    cov_obj: Optional[ZarrCoverage] = coverage
+    if isinstance(existing_min, ZarrCoverage):
+        cov_obj = existing_min
+        ex_min_val: Optional[pd.Timestamp] = cov_obj.min_time
+        ex_max_val: Optional[pd.Timestamp] = cov_obj.max_time
+    elif cov_obj is not None:
+        ex_min_val = _to_utc_naive_timestamp(existing_min) if existing_min is not None else cov_obj.min_time
+        ex_max_val = _to_utc_naive_timestamp(existing_max) if existing_max is not None else cov_obj.max_time
+    else:
+        ex_min_val = _to_utc_naive_timestamp(existing_min) if existing_min is not None else None
+        ex_max_val = _to_utc_naive_timestamp(existing_max) if existing_max is not None else None
+
+    ts_index: Optional[pd.DatetimeIndex] = None
+    if existing_timestamps is not None:
+        raw_t = pd.to_datetime(list(existing_timestamps), utc=True)
+        ts_index = pd.DatetimeIndex(raw_t).tz_localize(None).dropna().unique().sort_values()
+        if len(ts_index) > 0:
+            if ex_min_val is None:
+                ex_min_val = pd.Timestamp(ts_index[0])
+            if ex_max_val is None:
+                ex_max_val = pd.Timestamp(ts_index[-1])
+    elif cov_obj is not None:
+        ts_index = cov_obj.timestamps
+
+    if ex_min_val is None or ex_max_val is None:
         return [(s_ts, e_ts)], True
-    if e_day > existing_max_day:
-        tail_start = max(s_ts, existing_max_day + pd.Timedelta(days=1))
+
+    # Determine temporal step
+    step: Optional[pd.Timedelta] = None
+    if freq is not None:
+        step = pd.Timedelta(freq)
+        if step <= pd.Timedelta(0):
+            raise ValueError(f"freq must be strictly positive, got {freq!r}")
+    elif ts_index is not None and len(ts_index) >= 2:
+        step = _infer_temporal_step(ts_index)
+    elif cov_obj is not None and cov_obj.freq is not None:
+        step = cov_obj.freq
+
+    if step is None:
+        step = _infer_fallback_step_from_bounds(s_ts, e_ts, ex_min_val, ex_max_val)
+
+    deltas: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    needs_rebuild = False
+
+    # 1. Head gap (requires rebuild because Zarr append_dim cannot prepend)
+    if s_ts < ex_min_val:
+        needs_rebuild = True
+        if e_ts < ex_min_val:
+            head_end = e_ts
+        else:
+            head_end = ex_min_val - step
+            if head_end < s_ts:
+                head_end = min(e_ts, ex_min_val - pd.Timedelta(microseconds=1))
+        if s_ts <= head_end:
+            deltas.append((s_ts, head_end))
+
+    # 2. Internal gaps clipped to [s_ts, e_ts] (requires rebuild)
+    if ts_index is not None and len(ts_index) >= 2:
+        raw_internal_gaps = _detect_internal_gaps(ts_index, step)
+    elif cov_obj is not None:
+        raw_internal_gaps = cov_obj.internal_gaps
+    else:
+        raw_internal_gaps = []
+
+    for g_start, g_end in raw_internal_gaps:
+        clipped_start = max(s_ts, g_start)
+        clipped_end = min(e_ts, g_end)
+        if clipped_start <= clipped_end:
+            deltas.append((clipped_start, clipped_end))
+            needs_rebuild = True
+
+    # 3. Tail gap (append-safe when neither head nor internal gaps exist)
+    if e_ts > ex_max_val:
+        tail_start = max(s_ts, ex_max_val + step)
         if tail_start <= e_ts:
-            return [(tail_start, e_ts)], False
-    return [], False
+            deltas.append((tail_start, e_ts))
+
+    return deltas, needs_rebuild
 
 
 __all__ = [
@@ -1268,17 +2286,26 @@ __all__ = [
     "GHCN_MAX_WORKERS_CAP",
     "MAX_WORKERS_CAP",
     "SOURCE_MAX_WORKERS_CAPS",
+    "CACHE_MANIFEST_SCHEMA_VERSION",
+    "get_default_user_agent",
     "clamp_max_workers",
     "get_available_memory_mb",
     "allocate_worker_budget",
     "stream_merge_parquet",
     "append_to_zarr",
+    "ZarrCoverage",
     "inspect_zarr_coverage",
     "compute_missing_zarr_windows",
     "SOURCE_PROGRESS_PROFILES",
     "make_progress_bar",
     "RateLimiter",
     "retry_with_backoff",
+    "http_get_bytes",
+    "atomic_write_file",
+    "atomic_write_parquet",
+    "atomic_write_zarr",
+    "unpack_if_zip",
+    "compute_parameter_hash",
     "ExtractionManifestSummary",
     "ExtractionCache",
     "ExtractionEstimate",

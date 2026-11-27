@@ -135,11 +135,39 @@ class TestCredentialsManager:
         assert creds_alias["key"] == "alias_key"
         assert creds_alias["url"] == "https://custom.cds.org/api"
 
-    def test_cds_none_fallback_for_native_discovery(self, monkeypatch) -> None:
-        monkeypatch.delenv("CDSAPI_KEY", raising=False)
-        monkeypatch.delenv("CDSAPI_URL", raising=False)
+    def test_cds_none_fallback_for_native_discovery(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        for var in (
+            "CDSAPI_KEY",
+            "CDS_API_KEY",
+            "CDS_KEY",
+            "CDSAPI_URL",
+            "CDS_API_URL",
+            "CDS_URL",
+            "CDSAPI_RC",
+            "CDS_ENV_FILE",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        fake_home = tmp_path / "home"
+        fake_cwd = tmp_path / "cwd"
+        fake_home.mkdir()
+        fake_cwd.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.chdir(fake_cwd)
+
+        with pytest.raises(CredentialsError):
+            CredentialsManager.get_cds_credentials()
+
+        rc_file = fake_home / ".cdsapirc"
+        rc_file.write_text(
+            "url: https://cds.climate.copernicus.eu/api\nkey: native_rc_key_123\n",
+            encoding="utf-8",
+        )
         creds = CredentialsManager.get_cds_credentials()
-        assert creds["key"] is None
+        assert creds["key"] == "native_rc_key_123"
+        assert creds["url"] == "https://cds.climate.copernicus.eu/api"
 
     def test_earthdata_credentials(self, monkeypatch) -> None:
         monkeypatch.delenv("EARTHDATA_USERNAME", raising=False)
