@@ -1,163 +1,161 @@
 """
-Unified Satellite Extraction Engine across Multi-Mission Constellations for MasharikiWeather.
+Deprecated Satellite Extraction Shim delegating to SourceRegistry (DEC-032).
+
+Retained for one release cycle (slated for removal in 0.4.0). New code should
+instantiate canonical source classes directly (``NASAPower``, ``PVGIS``,
+``SARAH3``, ``LANDSAF``, ``TROPOMI``) or call ``SourceRegistry.create_extractor(source)``.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+import warnings
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
 
-from ..base import AFRICA_BBOX, BaseExtractor, SpatialBoundingBox
-from .common import _parse_date
-from .landsaf import LANDSAF, LANDSAF_PRODUCTS, LANDSAFWrapper, Landsaf, LandsafWrapper, get_landsaf_data
-from .nasa_power import (
-    NASA_POWER_CATALOG,
-    NASA_POWER_PARAMETERS,
-    NASAPower,
-    NASAPowerWrapper,
-    NasaPower,
-    NasaPowerWrapper,
-    get_nasa_power_data,
-)
-from .pvgis import PVGIS, PVGIS_DATABASES, PVGIS_RADIATION_VARS, PVGISWrapper, get_pvgis_data
-from .sarah3 import SARAH3, SARAH3_PARAMETERS, SARAH3Wrapper, get_sarah3_data
-from .tropomi import TROPOMI, TROPOMI_PRODUCTS, TROPOMIWrapper, get_tropomi_data
+from ..base import AFRICA_BBOX, BaseExtractor, SpatialBoundingBox, parse_date_bounds, parse_spatial_bbox
+from ..registry import SourceRegistry, normalize_source_name
+from .common import write_output_parquet
 
 logger = logging.getLogger("MasharikiWeather.Satellite.Extractor")
 
+_LEGACY_SATELLITE_ALIASES: Dict[str, str] = {
+    "jrc_pvgis": "pvgis",
+    "cm_saf": "sarah3",
+}
+
+_SATELLITE_SOURCES = frozenset({"nasa_power", "pvgis", "sarah3", "landsaf", "tropomi"})
+
+
 class SatelliteExtractor(BaseExtractor):
     """
-    Unified Satellite Extraction Engine across NASA POWER, PVGIS, SARAH-3, LANDSAF, and TROPOMI.
+    Deprecated unified shim across NASA POWER, PVGIS, SARAH-3, LANDSAF, and TROPOMI.
+
+    Delegates all extraction calls to ``SourceRegistry.create_extractor(source).extract(...)``.
     """
+
+    extractor_name: str = "satellite"
 
     def __init__(
         self,
-        output_dir: Union[str, Path] = "./mashariki-data/gridded/satellite",
+        output_dir: Optional[Union[str, Path]] = None,
         source: str = "nasa_power",
     ) -> None:
-        self.output_dir = Path(output_dir)
+        warnings.warn(
+            "SatelliteExtractor is deprecated and scheduled for removal in 0.4.0; "
+            "use SourceRegistry.create_extractor(source) or instantiate NASAPower, "
+            "PVGIS, SARAH3, LANDSAF, or TROPOMI directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        default_dir = Path("mashariki-data") / "gridded" / "satellite"
+        self.output_dir: Path = Path(output_dir) if output_dir is not None else default_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.source = source.lower().strip()
+        raw_src = source.lower().strip()
+        self.source: str = _LEGACY_SATELLITE_ALIASES.get(raw_src, raw_src)
+
+    def _resolve_canonical_source(self) -> str:
+        """Resolve source alias to a canonical registered satellite source key."""
+        mapped = _LEGACY_SATELLITE_ALIASES.get(self.source, self.source)
+        try:
+            canonical = normalize_source_name(mapped)
+        except ValueError as err:
+            raise ValueError(
+                f"Unknown satellite source '{self.source}'. "
+                f"Supported: {sorted(_SATELLITE_SOURCES)}."
+            ) from err
+
+        if canonical not in _SATELLITE_SOURCES and not SourceRegistry.has(canonical):
+            raise ValueError(
+                f"Unknown satellite source '{self.source}'. "
+                f"Supported: {sorted(_SATELLITE_SOURCES)}."
+            )
+        return canonical
 
     def extract(
         self,
-        start_date: Union[str, datetime, pd.Timestamp],
-        end_date: Union[str, datetime, pd.Timestamp],
+        start_date: Union[str, date, datetime, pd.Timestamp],
+        end_date: Union[str, date, datetime, pd.Timestamp],
         locations: Optional[Any] = None,
-        bbox: Optional[SpatialBoundingBox] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
         variables: Optional[Union[str, Sequence[str]]] = None,
         format: str = "wide",
         save_parquet: bool = True,
         **kwargs: Any,
     ) -> Union[pd.DataFrame, Path]:
         """
-        Execute satellite observation extraction and optionally save to Parquet.
+        Execute satellite observation extraction via SourceRegistry and optionally save to Parquet.
 
         Mathematical docstring:
         Input:
-            start_date, end_date: temporal range [T_start, T_end].
-            locations: sequence of N point coordinates or SpatialBoundingBox [lat_min, lat_max, lon_min, lon_max].
+            start_date, end_date: inclusive UTC-naive temporal range [T_start, T_end].
+            locations: sequence of N point coordinates or SpatialBoundingBox.
+            variables: C requested variable names (single string, sequence, or 'all').
         Output shape:
-        - Wide format: (T_timestamps, N_locations * C_variables)
-        - Long format: (N_records, 6) where columns are [time, station/location, lat, lon, variable, value].
+            - Wide format: DataFrame of shape (T_timestamps, N_locations * C_variables)
+              or (T_timestamps, C_variables) with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If save_parquet=True: Path to atomically written Parquet file.
         """
+        canonical_source = self._resolve_canonical_source()
+
         locs = locations
         if locs is None:
-            box = bbox if bbox is not None else AFRICA_BBOX
+            box = parse_spatial_bbox(bbox) if bbox is not None else AFRICA_BBOX
+            assert box is not None
             lats = np.linspace(box.lat_min, box.lat_max, 3)
             lons = np.linspace(box.lon_min, box.lon_max, 3)
-            locs = [{"name": f"pt_{i}_{j}", "lat": float(la), "lon": float(lo)}
-                    for i, la in enumerate(lats) for j, lo in enumerate(lons)]
+            locs = [
+                {"name": f"pt_{i}_{j}", "lat": float(la), "lon": float(lo)}
+                for i, la in enumerate(lats)
+                for j, lo in enumerate(lons)
+            ]
 
-        s_str = _parse_date(start_date, "")
-        e_str = _parse_date(end_date, "")
+        s_ts, e_ts = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
+        s_str = s_ts.strftime("%Y-%m-%d")
+        e_str = e_ts.strftime("%Y-%m-%d")
 
         vars_arg: Optional[Union[str, List[str]]]
         if variables == "all":
             vars_arg = "all"
         elif isinstance(variables, str):
-            vars_arg = [variables]
+            cleaned = variables.strip()
+            vars_arg = [cleaned] if cleaned else None
         elif variables is not None:
-            vars_arg = list(variables)
+            vars_arg = [str(v).strip() for v in variables if str(v).strip()]
         else:
             vars_arg = None
 
-        if self.source in ("nasa_power", "power"):
-            from . import NASAPower
-            inst = NASAPower(cache_dir=str(self.output_dir / "cache"))
-            df = inst(
-                variables=vars_arg,
-                locations=locs,
-                start_date=s_str,
-                end_date=e_str,
-                format=format,
-                **kwargs,
-            )
-        elif self.source in ("pvgis", "jrc_pvgis"):
-            from . import PVGIS
-            inst = PVGIS(cache_dir=str(self.output_dir / "cache"))
-            df = inst(
-                locations=locs,
-                start_date=s_str,
-                end_date=e_str,
-                start_year=pd.to_datetime(start_date).year,
-                end_year=pd.to_datetime(end_date).year,
-                format=format,
-                **kwargs,
-            )
-        elif self.source in ("sarah3", "sarah_3", "cm_saf"):
-            from . import SARAH3
-            inst = SARAH3(cache_dir=str(self.output_dir / "cache"))
-            df = inst(
-                variables=vars_arg,
-                locations=locs,
-                start_date=s_str,
-                end_date=e_str,
-                format=format,
-                **kwargs,
-            )
-        elif self.source in ("landsaf", "lsa_saf"):
-            from . import LANDSAF
-            inst = LANDSAF(cache_dir=str(self.output_dir / "cache"))
-            df = inst(
-                variables=vars_arg,
-                locations=locs,
-                start_date=s_str,
-                end_date=e_str,
-                format=format,
-                **kwargs,
-            )
-        elif self.source in ("tropomi", "sentinel5p", "s5p"):
-            from . import TROPOMI
-            inst = TROPOMI(cache_dir=str(self.output_dir / "cache"))
-            df = inst(
-                variables=vars_arg,
-                locations=locs,
-                start_date=s_str,
-                end_date=e_str,
-                format=format,
-                **kwargs,
-            )
-        else:
-            raise ValueError(f"Unknown satellite source '{self.source}'. Supported: 'nasa_power', 'pvgis', 'sarah3', 'landsaf', 'tropomi'.")
+        extractor = SourceRegistry.create_extractor(
+            canonical_source,
+            cache_dir=str(self.output_dir / "cache"),
+        )
+
+        call_kwargs: Dict[str, Any] = dict(kwargs)
+        call_kwargs.update(
+            {
+                "variables": vars_arg,
+                "locations": locs,
+                "start_date": s_str,
+                "end_date": e_str,
+                "format": format,
+                "save_parquet": False,
+            }
+        )
+        if canonical_source == "pvgis":
+            call_kwargs.setdefault("start_year", s_ts.year)
+            call_kwargs.setdefault("end_year", e_ts.year)
+
+        df = extractor.extract(**call_kwargs)
 
         if save_parquet:
-            st_str = pd.to_datetime(start_date).strftime("%Y%m%d")
-            en_str = pd.to_datetime(end_date).strftime("%Y%m%d")
-            out_file = self.output_dir / f"{self.source}_{st_str}_{en_str}.parquet"
-            if isinstance(df.columns, pd.MultiIndex):
-                flat_cols = ['_'.join(str(c) for c in col).strip('_') for col in df.columns]
-                flat_df = df.copy()
-                flat_df.columns = flat_cols
-                flat_df.reset_index().to_parquet(out_file, index=False)
-            else:
-                df.reset_index().to_parquet(out_file, index=False)
-            return out_file
+            return write_output_parquet(df, self.output_dir, canonical_source, s_ts, e_ts)
 
         return df
 
+
+__all__ = ["SatelliteExtractor"]

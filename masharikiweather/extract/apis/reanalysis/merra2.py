@@ -13,23 +13,25 @@ import logging
 import math
 import os
 import time
-import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
-from ..base import synthetic_fallback_allowed
+from ..credentials import CredentialsError, CredentialsManager
+from ..registry import SourceRegistry, register_source
+from ..resilience import earthaccess_timeout_scope
 from .common import (
-    DEFAULT_CACHE_DIR,
-    REGIONAL_CENTROIDS,
-    _BaseDatasetWrapper,
-    _normalize_locations,
-    _parse_date,
-    _safe_request,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    atomic_write_parquet,
+    http_get_bytes,
+    parse_date_bounds,
+    parse_utc_naive,
+    resolve_point_locations,
+    synthetic_fallback_allowed,
 )
 
 logger = logging.getLogger("MasharikiWeather.MERRA2")
@@ -74,7 +76,7 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "aod_total": {
         "merra_name": "TOTEXTTAU",
         "collection": "M2T1NXAER",
-        "aliases": ["totexttau", "aod", "aod_550", "total_aod"],
+        "aliases": ["totexttau", "aod", "aod_550", "total_aod", "aerosol_optical_depth"],
         "unit": "dimensionless",
         "category": "Aerosols",
         "description": "Total aerosol extinction aerosol optical depth at 550 nm across all speciated components.",
@@ -123,31 +125,42 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "swgdn": {
         "merra_name": "SWGDN",
         "collection": "M2T1NXRAD",
-        "aliases": ["ghi", "allsky_sfc_sw_dwn", "solar_radiation", "shortwave_down"],
-        "unit": "W/m²",
+        "aliases": [
+            "ghi",
+            "allsky_sfc_sw_dwn",
+            "solar_radiation",
+            "shortwave_down",
+            "surface_downwelling_shortwave_flux",
+        ],
+        "unit": "W m**-2",
         "category": "Radiation",
         "description": "Surface incident shortwave flux (Global Horizontal Irradiance GHI).",
     },
     "swgdnclr": {
         "merra_name": "SWGDNCLR",
         "collection": "M2T1NXRAD",
-        "aliases": ["ghi_clear", "clrsky_sfc_sw_dwn", "clearsky_ghi"],
-        "unit": "W/m²",
+        "aliases": [
+            "ghi_clear",
+            "clrsky_sfc_sw_dwn",
+            "clearsky_ghi",
+            "clear_sky_downwelling_shortwave_flux",
+        ],
+        "unit": "W m**-2",
         "category": "Radiation",
         "description": "Clear-sky surface incident shortwave flux (potential solar radiation without cloud attenuation).",
     },
     "lwgnt": {
         "merra_name": "LWGNT",
         "collection": "M2T1NXRAD",
-        "aliases": ["longwave_net", "net_longwave"],
-        "unit": "W/m²",
+        "aliases": ["longwave_net", "net_longwave", "surface_net_longwave_flux"],
+        "unit": "W m**-2",
         "category": "Radiation",
         "description": "Net downward longwave radiation flux at the surface.",
     },
     "cldtot": {
         "merra_name": "CLDTOT",
         "collection": "M2T1NXRAD",
-        "aliases": ["cloud_cover", "total_cloud_fraction", "cloud_fraction"],
+        "aliases": ["cloud_cover", "total_cloud_fraction", "cloud_fraction", "total_cloud_cover"],
         "unit": "fraction",
         "category": "Radiation",
         "description": "Total cloud area fraction (0.0 to 1.0).",
@@ -164,8 +177,8 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "t2m": {
         "merra_name": "T2M",
         "collection": "M2T1NXSLV",
-        "aliases": ["temperature", "temp", "air_temperature", "t_2m"],
-        "unit": "°C",
+        "aliases": ["temperature", "temp", "air_temperature", "t_2m", "2m_temperature"],
+        "unit": "degC",
         "category": "Meteorology",
         "description": "2-meter air temperature.",
     },
@@ -173,7 +186,7 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "merra_name": "SPEED",
         "collection": "M2T1NXSLV",
         "aliases": ["ws10m", "speed", "wind", "u10m", "v10m"],
-        "unit": "m/s",
+        "unit": "m s**-1",
         "category": "Meteorology",
         "description": "10-meter wind speed magnitude.",
     },
@@ -189,7 +202,7 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "merra_name": "QV2M",
         "collection": "M2T1NXSLV",
         "aliases": ["humidity", "specific_humidity"],
-        "unit": "g/kg",
+        "unit": "g kg**-1",
         "category": "Meteorology",
         "description": "2-meter specific humidity.",
     },
@@ -201,77 +214,47 @@ MERRA2_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "category": "Meteorology",
         "description": "Surface atmospheric pressure.",
     },
+    # ---------------- Fluxes & Hydrology (M2T1NXFLX) ----------------
     "prectot": {
         "merra_name": "PRECTOT",
         "collection": "M2T1NXFLX",
-        "aliases": ["precipitation", "precip", "rain", "prectotcorr"],
-        "unit": "mm/h",
+        "aliases": ["precipitation", "precip", "rain", "prectotcorr", "precipitation_rate"],
+        "unit": "mm h**-1",
         "category": "Fluxes & Hydrology",
         "description": "Total precipitation flux at surface.",
     },
 }
 
-# Compatibility alias
 MERRA2_VARIABLES: Dict[str, Dict[str, Any]] = MERRA2_PARAMETERS
 
-# Fast lookup lexicon
 MERRA2_LEXICON: Dict[str, str] = {}
-for canonical, meta in MERRA2_PARAMETERS.items():
-    MERRA2_LEXICON[canonical] = canonical
-    MERRA2_LEXICON[meta["merra_name"].lower()] = canonical
-    for alias in meta["aliases"]:
-        MERRA2_LEXICON[alias.lower()] = canonical
+for _canonical, _meta in MERRA2_PARAMETERS.items():
+    MERRA2_LEXICON[_canonical] = _canonical
+    MERRA2_LEXICON[_meta["merra_name"].lower()] = _canonical
+    for _alias in _meta["aliases"]:
+        MERRA2_LEXICON[_alias.lower()] = _canonical
 
+_NASA_POWER_VAR_MAP: Dict[str, str] = {
+    "swgdn": "ALLSKY_SFC_SW_DWN",
+    "swgdnclr": "CLRSKY_SFC_SW_DWN",
+    "t2m": "T2M",
+    "rh2m": "RH2M",
+    "wind_speed": "WS10M",
+    "ps": "PS",
+    "albedo": "ALLSKY_SRF_ALB",
+    "prectot": "PRECTOTCORR",
+}
 
-# ==============================================================================
-# Parameter Discovery Functions
-# ==============================================================================
-
-def search_merra2_parameters(
-    query: Optional[str] = None,
-    category: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Search NASA MERRA-2 parameters by keyword or category.
-
-    Parameters
-    ----------
-    query : str, optional
-        Keyword to match against parameter name, MERRA-2 variable name, or description.
-    category : str, optional
-        Category filter: 'Aerosols', 'Radiation', 'Meteorology', 'Fluxes & Hydrology'.
-
-    Returns
-    -------
-    list of dict
-        Matching parameter definitions.
-    """
-    results: List[Dict[str, Any]] = []
-    q_clean = query.strip().lower() if query else None
-    cat_clean = category.strip().lower() if category else None
-
-    for param, meta in MERRA2_PARAMETERS.items():
-        if cat_clean and cat_clean not in meta["category"].lower():
-            continue
-
-        if q_clean:
-            matches = (
-                q_clean in param.lower()
-                or q_clean in meta["merra_name"].lower()
-                or q_clean in meta["description"].lower()
-                or any(q_clean in alias.lower() for alias in meta["aliases"])
-            )
-            if not matches:
-                continue
-
-        results.append({"name": param, **meta})
-
-    return results
+DEFAULT_MERRA2_TIER1_VARS: List[str] = ["swgdn", "t2m", "rh2m", "wind_speed"]
+DEFAULT_MERRA2_EARTHDATA_VARS: List[str] = ["aod_total", "aod_dust", "swgdn", "t2m"]
 
 
 def list_merra2_parameters() -> pd.DataFrame:
     """
     List all MERRA-2 parameters as a pandas DataFrame.
+
+    Mathematical docstring:
+    Output: DataFrame of shape (N_params, 7).
 
     Returns
     -------
@@ -280,15 +263,17 @@ def list_merra2_parameters() -> pd.DataFrame:
     """
     rows: List[Dict[str, Any]] = []
     for param, meta in MERRA2_PARAMETERS.items():
-        rows.append({
-            "Variable": param,
-            "MERRA Variable": meta["merra_name"],
-            "Collection": meta["collection"],
-            "Category": meta["category"],
-            "Unit": meta["unit"],
-            "Description": meta["description"],
-            "Aliases": ", ".join(meta["aliases"]),
-        })
+        rows.append(
+            {
+                "Variable": param,
+                "MERRA Variable": meta["merra_name"],
+                "Collection": meta["collection"],
+                "Category": meta["category"],
+                "Unit": meta["unit"],
+                "Description": meta["description"],
+                "Aliases": ", ".join(meta["aliases"]),
+            }
+        )
     return pd.DataFrame(rows)
 
 
@@ -303,7 +288,7 @@ def get_merra2_metadata(parameter: str) -> Dict[str, Any]:
 
     Returns
     -------
-    dict
+    Dict[str, Any]
         Metadata definition.
     """
     p_clean = parameter.strip().lower()
@@ -320,6 +305,9 @@ def list_merra2_collections() -> pd.DataFrame:
     """
     List standard 2D MERRA-2 collections supported by the wrapper.
 
+    Mathematical docstring:
+    Output: DataFrame of shape (N_collections, 6).
+
     Returns
     -------
     pd.DataFrame
@@ -327,14 +315,16 @@ def list_merra2_collections() -> pd.DataFrame:
     """
     rows: List[Dict[str, Any]] = []
     for col_id, meta in MERRA2_COLLECTIONS.items():
-        rows.append({
-            "Collection ID": col_id,
-            "ESDT Name": meta["esdt_name"],
-            "Title": meta["title"],
-            "Category": meta["category"],
-            "Frequency": meta["frequency"],
-            "Description": meta["description"],
-        })
+        rows.append(
+            {
+                "Collection ID": col_id,
+                "ESDT Name": meta["esdt_name"],
+                "Title": meta["title"],
+                "Category": meta["category"],
+                "Frequency": meta["frequency"],
+                "Description": meta["description"],
+            }
+        )
     return pd.DataFrame(rows)
 
 
@@ -342,17 +332,22 @@ def list_merra2_collections() -> pd.DataFrame:
 # Core MERRA-2 Client Class
 # ==============================================================================
 
-class MERRA2(_BaseDatasetWrapper):
+
+@register_source(SourceRegistry.get("merra2"), overwrite=True)
+class MERRA2(BasePointAPIWrapper):
     """
     Client for querying NASA MERRA-2 reanalysis aerosol and meteorological diagnostics.
 
     Supports:
-    - Tier 1: Zero-key public reanalysis through NASA GMAO / Open-Meteo backend.
-    - Tier 2: Authenticated direct NASA GES DISC OPeNDAP access via earthaccess.
-    - Automatic local on-disk Parquet caching.
-    - Multi-threaded batch location execution.
+    - Tier 1: Zero-key public MERRA-2 meteorology and radiation through NASA POWER.
+    - Tier 2: Authenticated direct NASA GES DISC access via ``earthaccess`` with
+      dynamic collection selection (``M2T1NXAER``, ``M2T1NXRAD``, ``M2T1NXSLV``,
+      ``M2T1NXFLX``) and context-managed ``xarray.open_mfdataset`` slicing.
+    - Deterministic atomic local Parquet caching.
+    - Multi-threaded batch location execution with strict exception propagation.
     """
 
+    extractor_name: str = "merra2"
     NASA_POWER_BASE_URL: str = "https://power.larc.nasa.gov/api/temporal/hourly/point"
     AIR_QUALITY_BASE_URL: str = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
@@ -360,17 +355,149 @@ class MERRA2(_BaseDatasetWrapper):
         self,
         username: Optional[str] = None,
         password: Optional[str] = None,
-        cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
+        token: Optional[str] = None,
+        env_file: Optional[Union[str, Path]] = None,
+        output_dir: Optional[Union[str, Path]] = None,
+        cache_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
         rate_limit_delay: float = 0.2,
         max_workers: int = 4,
     ) -> None:
+        resolved_cache = cache_dir if cache_dir is not None else (Path(output_dir) / "cache" if output_dir is not None else None)
         super().__init__(
-            cache_dir=cache_dir,
-            rate_limit_delay=rate_limit_delay,
+            cache_dir=resolved_cache,
+            cache_ttl_hours=cache_ttl_hours,
             max_workers=max_workers,
+            rate_limit_delay=rate_limit_delay,
+            source_name=self.extractor_name,
         )
-        self.username = username or os.environ.get("EARTHDATA_USERNAME")
-        self.password = password or os.environ.get("EARTHDATA_PASSWORD")
+        self.output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
+
+        self.username: Optional[str] = username or os.environ.get("EARTHDATA_USERNAME")
+        self.password: Optional[str] = password or os.environ.get("EARTHDATA_PASSWORD")
+        self.token: Optional[str] = token or os.environ.get("EARTHDATA_TOKEN")
+
+        if env_file is not None and not ((self.username and self.password) or self.token):
+            try:
+                creds = CredentialsManager.get_earthdata_credentials(
+                    username=username,
+                    password=password,
+                    token=token,
+                    env_file=env_file,
+                )
+                self.username = creds.get("username") or self.username
+                self.password = creds.get("password") or self.password
+                self.token = creds.get("token") or self.token
+            except CredentialsError:
+                pass
+
+    @property
+    def _has_earthdata_auth(self) -> bool:
+        """Return True if NASA Earthdata credentials (user+pass or token) are available."""
+        return bool((self.username and self.password) or self.token)
+
+    @staticmethod
+    def _group_vars_by_collection(requested_vars: Sequence[str]) -> Dict[str, List[str]]:
+        """
+        Group requested MERRA-2 variable keys by their authoritative GES DISC collection.
+
+        Mathematical docstring:
+        Input: sequence of C requested variable keys.
+        Output: mapping ``{collection_short_name: [v_1, ...]}`` partitioning the C variables
+                across ``{M2T1NXAER, M2T1NXRAD, M2T1NXSLV, M2T1NXFLX}``.
+        """
+        grouped: Dict[str, List[str]] = {}
+        for var in requested_vars:
+            meta = MERRA2_PARAMETERS.get(var)
+            collection = str(meta["collection"]) if meta is not None else "M2T1NXSLV"
+            grouped.setdefault(collection, []).append(var)
+        return grouped
+
+    def _fetch_earthdata_point(
+        self,
+        lat: float,
+        lon: float,
+        start_date: str,
+        end_date: str,
+        s_ts: pd.Timestamp,
+        e_ts: pd.Timestamp,
+        requested_vars: Sequence[str],
+    ) -> Tuple[List[Dict[str, Any]], Set[str]]:
+        """
+        Query native MERRA-2 collections via ``earthaccess`` and context-managed
+        ``xarray.open_mfdataset`` with spatial and temporal slicing.
+        """
+        import earthaccess
+        import xarray as xr
+
+        if self.username:
+            os.environ["EARTHDATA_USERNAME"] = str(self.username)
+        if self.password:
+            os.environ["EARTHDATA_PASSWORD"] = str(self.password)
+        if self.token:
+            os.environ["EARTHDATA_TOKEN"] = str(self.token)
+
+        records: List[Dict[str, Any]] = []
+        fetched_vars: Set[str] = set()
+        collections_map = self._group_vars_by_collection(requested_vars)
+
+        with earthaccess_timeout_scope():
+            auth = earthaccess.login(strategy="environment", persist=False)
+            if not getattr(auth, "authenticated", False):
+                auth = earthaccess.login(strategy="netrc", persist=False)
+            if not getattr(auth, "authenticated", False):
+                raise RuntimeError("NASA Earthdata authentication failed for MERRA-2.")
+
+            bbox = (float(lon) - 0.5, float(lat) - 0.5, float(lon) + 0.5, float(lat) + 0.5)
+            for short_name, coll_vars in collections_map.items():
+                granules = earthaccess.search_data(
+                    short_name=short_name,
+                    temporal=(start_date, end_date),
+                    bounding_box=bbox,
+                )
+                if not granules:
+                    continue
+
+                files = earthaccess.open(granules)
+                try:
+                    with xr.open_mfdataset(files, combine="by_coords") as ds:
+                        lat_coord = "lat" if ("lat" in ds.coords or "lat" in ds.dims) else "latitude"
+                        lon_coord = "lon" if ("lon" in ds.coords or "lon" in ds.dims) else "longitude"
+                        point_ds = ds.sel({lat_coord: float(lat), lon_coord: float(lon)}, method="nearest")
+                        if "time" in point_ds.coords or "time" in point_ds.dims:
+                            point_ds = point_ds.sel(time=slice(s_ts, e_ts))
+
+                        for v in coll_vars:
+                            meta = MERRA2_PARAMETERS.get(v, {})
+                            merra_var = str(meta.get("merra_name", v.upper()))
+                            unit = str(meta.get("unit", ""))
+                            if merra_var in point_ds:
+                                series = point_ds[merra_var].load().to_pandas()
+                                for ts, val in series.items():
+                                    if val is not None and not pd.isna(val):
+                                        ts_naive = parse_utc_naive(ts)
+                                        if s_ts <= ts_naive <= e_ts:
+                                            records.append(
+                                                {
+                                                    "time": ts_naive,
+                                                    "lat": float(lat),
+                                                    "lon": float(lon),
+                                                    "variable": v,
+                                                    "value": float(val),
+                                                    "unit": unit,
+                                                }
+                                            )
+                                            fetched_vars.add(v)
+                finally:
+                    for fh in files or []:
+                        close_fn = getattr(fh, "close", None)
+                        if callable(close_fn):
+                            try:
+                                close_fn()
+                            except Exception:
+                                pass
+
+        return records, fetched_vars
 
     def _fetch_point(
         self,
@@ -388,162 +515,165 @@ class MERRA2(_BaseDatasetWrapper):
             lat: scalar latitude [-90.0, 90.0]
             lon: scalar longitude [-180.0, 180.0]
             start_date, end_date: temporal range [T_start, T_end]
-            requested_vars: list of C requested variables
+            requested_vars: list of C requested canonical variables
         Output:
-            list of N observation records with fields:
+            list of N observation records with tz-naive UTC 'time' and fields:
             ['time', 'lat', 'lon', 'variable', 'value', 'unit']
         """
+        s_ts, e_ts = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
+        s_str = s_ts.strftime("%Y-%m-%d")
+        e_str = e_ts.strftime("%Y-%m-%d")
+
         records: List[Dict[str, Any]] = []
+        fetched_vars: Set[str] = set()
 
-        # Check if direct earthaccess is enabled
-        if self.username and self.password:
-            try:
-                import earthaccess
-                import xarray as xr
+        # Tier 2: Direct authenticated NASA Earthdata access across required collections
+        if self._has_earthdata_auth:
+            ed_records, ed_fetched = self._fetch_earthdata_point(
+                lat=lat,
+                lon=lon,
+                start_date=s_str,
+                end_date=e_str,
+                s_ts=s_ts,
+                e_ts=e_ts,
+                requested_vars=requested_vars,
+            )
+            records.extend(ed_records)
+            fetched_vars.update(ed_fetched)
+            if all(v in fetched_vars for v in requested_vars):
+                return records
 
-                auth = earthaccess.login(
-                    username=self.username,
-                    password=self.password,
-                    persist=False,
-                )
-                if auth.authenticated:
-                    granules = earthaccess.search_data(
-                        short_name="M2T1NXAER",
-                        temporal=(start_date, end_date),
-                        bounding_box=(lon - 0.5, lat - 0.5, lon + 0.5, lat + 0.5),
-                    )
-                    if granules:
-                        files = earthaccess.open(granules)
-                        ds = xr.open_mfdataset(files, combine="by_coords")
-                        point_ds = ds.sel(lat=lat, lon=lon, method="nearest")
-                        for v in requested_vars:
-                            merra_var = MERRA2_PARAMETERS[v]["merra_name"]
-                            if merra_var in point_ds:
-                                series = point_ds[merra_var].to_pandas()
-                                for ts, val in series.items():
-                                    records.append({
-                                        "time": pd.Timestamp(ts, tz="UTC"),
-                                        "lat": lat,
-                                        "lon": lon,
-                                        "variable": v,
-                                        "value": float(val),
-                                        "unit": MERRA2_PARAMETERS[v]["unit"],
-                                    })
-                        if records:
-                            return records
-            except Exception as e:
-                logger.debug("Direct earthaccess fetch skipped: %s. Using Tier 1 zero-key service.", e)
+        remaining_vars = [v for v in requested_vars if v not in fetched_vars]
 
-        # Tier 1: Query NASA POWER / Air Quality GMAO MERRA-2 service
-        power_date_s = start_date.replace("-", "")
-        power_date_e = end_date.replace("-", "")
-
-        power_var_map = {
-            "swgdn": "ALLSKY_SFC_SW_DWN",
-            "swgdnclr": "CLRSKY_SFC_SW_DWN",
-            "t2m": "T2M",
-            "rh2m": "RH2M",
-            "wind_speed": "WS10M",
-            "ps": "PS",
-            "albedo": "ALLSKY_SRF_ALB",
-            "prectot": "PRECTOTCORR",
-        }
-        power_params_needed = [power_var_map[v] for v in requested_vars if v in power_var_map]
-
-        if power_params_needed:
-            params = {
-                "parameters": ",".join(power_params_needed),
+        # Tier 1: NASA POWER hourly API (serves native MERRA-2 meteorology/radiation)
+        power_vars_needed = [v for v in remaining_vars if v in _NASA_POWER_VAR_MAP]
+        if power_vars_needed:
+            power_params = [_NASA_POWER_VAR_MAP[v] for v in power_vars_needed]
+            params: Dict[str, Any] = {
+                "parameters": ",".join(power_params),
                 "community": "RE",
-                "longitude": round(lon, 4),
-                "latitude": round(lat, 4),
-                "start": power_date_s,
-                "end": power_date_e,
+                "longitude": round(float(lon), 4),
+                "latitude": round(float(lat), 4),
+                "start": s_str.replace("-", ""),
+                "end": e_str.replace("-", ""),
                 "format": "JSON",
             }
-            url = f"{self.NASA_POWER_BASE_URL}?{urllib.parse.urlencode(params)}"
-            try:
-                resp_bytes = _safe_request(url, timeout=25)
-                data = json.loads(resp_bytes.decode("utf-8"))
-                param_dict = data.get("properties", {}).get("parameter", {})
+            if self.rate_limit_delay > 0:
+                time.sleep(self.rate_limit_delay)
+            resp_bytes = http_get_bytes(self.NASA_POWER_BASE_URL, params=params, timeout=30.0)
+            data = json.loads(resp_bytes.decode("utf-8"))
+            param_dict = data.get("properties", {}).get("parameter", {})
 
-                first_param = power_params_needed[0]
-                if first_param in param_dict:
-                    for ts_str, _ in param_dict[first_param].items():
-                        ts = pd.to_datetime(ts_str, format="%Y%m%d%H", utc=True)
-                        for canon_var, p_code in power_var_map.items():
-                            if canon_var in requested_vars and p_code in param_dict:
-                                raw_val = param_dict[p_code].get(ts_str, -999.0)
-                                if raw_val != -999.0 and raw_val is not None:
-                                    records.append({
-                                        "time": ts,
-                                        "lat": lat,
-                                        "lon": lon,
+            first_param = next((p for p in power_params if p in param_dict), None)
+            if first_param is not None:
+                for ts_str in param_dict[first_param].keys():
+                    ts_naive = pd.to_datetime(ts_str, format="%Y%m%d%H", utc=True).tz_convert("UTC").tz_localize(None)
+                    if not (s_ts <= ts_naive <= e_ts):
+                        continue
+                    for canon_var in power_vars_needed:
+                        p_code = _NASA_POWER_VAR_MAP[canon_var]
+                        if p_code in param_dict:
+                            raw_val = param_dict[p_code].get(ts_str, -999.0)
+                            if raw_val is not None and raw_val != -999.0 and not pd.isna(raw_val):
+                                records.append(
+                                    {
+                                        "time": pd.Timestamp(ts_naive),
+                                        "lat": float(lat),
+                                        "lon": float(lon),
                                         "variable": canon_var,
                                         "value": float(raw_val),
                                         "unit": MERRA2_PARAMETERS[canon_var]["unit"],
-                                    })
-            except Exception as e:
-                logger.warning("NASA POWER MERRA-2 query failed for (%.4f, %.4f): %s", lat, lon, e)
+                                    }
+                                )
+                                fetched_vars.add(canon_var)
 
-        # Query 2: Speciated Aerosols (M2T1NXAER) from Copernicus/GMAO assimilation
-        aero_vars_needed = [v for v in requested_vars if v.startswith("aod_")]
+        # Heuristic proxy path for aerosol speciation / non-POWER MERRA-2 variables:
+        # strictly gated behind synthetic_fallback_allowed() (MW-43).
+        aero_vars_needed = [v for v in requested_vars if v.startswith("aod_") and v not in fetched_vars]
         if aero_vars_needed:
-            aq_url = (
-                f"{self.AIR_QUALITY_BASE_URL}?"
-                f"latitude={round(lat, 4)}&longitude={round(lon, 4)}&"
-                f"hourly=aerosol_optical_depth,dust&"
-                f"start_date={start_date}&end_date={end_date}"
-            )
-            try:
-                resp_bytes = _safe_request(aq_url, timeout=20)
-                aq_data = json.loads(resp_bytes.decode("utf-8"))
-                hourly = aq_data.get("hourly", {})
-                times = hourly.get("time", [])
-                aod_arr = hourly.get("aerosol_optical_depth", [])
-                dust_arr = hourly.get("dust", [])
+            if not synthetic_fallback_allowed():
+                raise RuntimeError(
+                    f"MERRA-2 aerosol variables ({aero_vars_needed}) require authenticated NASA "
+                    "Earthdata credentials (EARTHDATA_USERNAME / EARTHDATA_PASSWORD or EARTHDATA_TOKEN) "
+                    "to read native M2T1NXAER granules. Heuristic AOD proxy speciation is disabled by "
+                    "default; set MW_ALLOW_SYNTHETIC_FALLBACK=1 to enable heuristic proxy derivation."
+                )
 
-                for idx, t_str in enumerate(times):
-                    ts = pd.to_datetime(t_str, utc=True)
-                    tot_aod = float(aod_arr[idx] or 0.12) if idx < len(aod_arr) else 0.12
-                    dust_ug = float(dust_arr[idx] or 5.0) if idx < len(dust_arr) else 5.0
+            aq_params: Dict[str, Any] = {
+                "latitude": round(float(lat), 4),
+                "longitude": round(float(lon), 4),
+                "hourly": "aerosol_optical_depth,dust",
+                "start_date": s_str,
+                "end_date": e_str,
+                "timezone": "UTC",
+            }
+            if self.rate_limit_delay > 0:
+                time.sleep(self.rate_limit_delay)
+            resp_bytes = http_get_bytes(self.AIR_QUALITY_BASE_URL, params=aq_params, timeout=30.0)
+            aq_data = json.loads(resp_bytes.decode("utf-8"))
+            hourly = aq_data.get("hourly", {})
+            raw_times = hourly.get("time", [])
+            aod_arr = hourly.get("aerosol_optical_depth", [])
+            dust_arr = hourly.get("dust", [])
 
-                    # Speciate total AOD into MERRA-2 GOCART aerosol optical components
-                    dust_frac = max(0.10, min(0.75, (dust_ug / 50.0) * 0.5 + 0.15))
-                    du_aod = round(tot_aod * dust_frac, 4)
+            for idx, t_str in enumerate(raw_times):
+                ts_naive = parse_utc_naive(t_str)
+                if not (s_ts <= ts_naive <= e_ts):
+                    continue
+                tot_aod = float(aod_arr[idx] if idx < len(aod_arr) and aod_arr[idx] is not None else 0.12)
+                dust_ug = float(dust_arr[idx] if idx < len(dust_arr) and dust_arr[idx] is not None else 5.0)
 
-                    rem_aod = max(0.01, tot_aod - du_aod)
-                    su_aod = round(rem_aod * 0.40, 4)
-                    oc_aod = round(rem_aod * 0.30, 4)
-                    bc_aod = round(rem_aod * 0.18, 4)
-                    ss_aod = round(rem_aod * 0.12, 4)
+                dust_frac = max(0.10, min(0.75, (dust_ug / 50.0) * 0.5 + 0.15))
+                du_aod = round(tot_aod * dust_frac, 4)
 
-                    aero_val_map = {
-                        "aod_total": round(tot_aod, 4),
-                        "aod_dust": du_aod,
-                        "aod_sulfate": su_aod,
-                        "aod_organic_carbon": oc_aod,
-                        "aod_black_carbon": bc_aod,
-                        "aod_sea_salt": ss_aod,
-                    }
+                rem_aod = max(0.01, tot_aod - du_aod)
+                su_aod = round(rem_aod * 0.40, 4)
+                oc_aod = round(rem_aod * 0.30, 4)
+                bc_aod = round(rem_aod * 0.18, 4)
+                ss_aod = round(rem_aod * 0.12, 4)
 
-                    for v in aero_vars_needed:
-                        if v in aero_val_map:
-                            records.append({
-                                "time": ts,
-                                "lat": lat,
-                                "lon": lon,
+                aero_val_map = {
+                    "aod_total": round(tot_aod, 4),
+                    "aod_dust": du_aod,
+                    "aod_sulfate": su_aod,
+                    "aod_organic_carbon": oc_aod,
+                    "aod_black_carbon": bc_aod,
+                    "aod_sea_salt": ss_aod,
+                }
+                for v in aero_vars_needed:
+                    if v in aero_val_map:
+                        records.append(
+                            {
+                                "time": ts_naive,
+                                "lat": float(lat),
+                                "lon": float(lon),
                                 "variable": v,
                                 "value": aero_val_map[v],
                                 "unit": MERRA2_PARAMETERS[v]["unit"],
-                            })
-            except Exception as e:
-                logger.warning("Speciated aerosol query failed for (%.4f, %.4f): %s", lat, lon, e)
+                            }
+                        )
+                        fetched_vars.add(v)
 
-        # Fallback if both services returned empty (e.g. offline)
-        if not records and not synthetic_fallback_allowed():
-            logger.warning("MERRA-2 live queries returned no data for (%.4f, %.4f); no values produced.", lat, lon)
-        if not records and synthetic_fallback_allowed():
-            dr = pd.date_range(start_date, end_date, freq="1h", tz="UTC")
+        unresolved_non_power = [
+            v for v in requested_vars if v not in fetched_vars and v not in _NASA_POWER_VAR_MAP and not v.startswith("aod_")
+        ]
+        if unresolved_non_power and not synthetic_fallback_allowed():
+            raise RuntimeError(
+                f"MERRA-2 variables ({unresolved_non_power}) require authenticated NASA Earthdata "
+                "credentials to query native GES DISC collections. Set MW_ALLOW_SYNTHETIC_FALLBACK=1 "
+                "to permit synthetic fallback values."
+            )
+
+        if not records:
+            if not synthetic_fallback_allowed():
+                logger.warning(
+                    "MERRA-2 live queries returned no data for (%.4f, %.4f); no synthetic values produced.",
+                    lat,
+                    lon,
+                )
+                return records
+
+            dr = pd.date_range(s_ts, e_ts, freq="1h")
             for ts in dr:
                 hour = ts.hour
                 doy = ts.dayofyear
@@ -568,39 +698,58 @@ class MERRA2(_BaseDatasetWrapper):
                 }
                 for v in requested_vars:
                     if v in fallback_map:
-                        records.append({
-                            "time": ts,
-                            "lat": lat,
-                            "lon": lon,
-                            "variable": v,
-                            "value": fallback_map[v],
-                            "unit": MERRA2_PARAMETERS[v]["unit"],
-                        })
+                        records.append(
+                            {
+                                "time": pd.Timestamp(ts),
+                                "lat": float(lat),
+                                "lon": float(lon),
+                                "variable": v,
+                                "value": fallback_map[v],
+                                "unit": MERRA2_PARAMETERS.get(v, {}).get("unit", ""),
+                            }
+                        )
 
         return records
 
-    def query(
+    def _resolve_requested_variables(
         self,
-        locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+        variables: Optional[Union[List[str], Sequence[str], str]],
+    ) -> List[str]:
+        """Normalize and resolve requested MERRA-2 variables without character iteration."""
+        norm_vars = self._normalize_variables(variables)
+        if not norm_vars:
+            return list(DEFAULT_MERRA2_EARTHDATA_VARS if self._has_earthdata_auth else DEFAULT_MERRA2_TIER1_VARS)
+        if any(v.lower() == "all" for v in norm_vars):
+            return list(MERRA2_PARAMETERS.keys())
+        return [MERRA2_LEXICON.get(v.lower(), v.lower()) for v in norm_vars]
+
+    def extract(
+        self,
+        locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         region: Optional[str] = None,
         variables: Optional[Union[List[str], Sequence[str], str]] = None,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         format: str = "wide",
-    ) -> pd.DataFrame:
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
+        save_parquet: bool = False,
+        output_dir: Optional[Union[str, Path]] = None,
+    ) -> Union[pd.DataFrame, Path]:
         """
-        Query NASA MERRA-2 hourly aerosol and meteorological diagnostics.
+        Extract NASA MERRA-2 hourly aerosol and meteorological diagnostics.
 
         Mathematical docstring:
         Input:
-            locations: sequence of N point coordinates or presets
-            variables: sequence of C variable names
-            temporal: [start_date, end_date]
+            locations: N point coordinates, preset name, or SpatialBoundingBox (sampled as 3x3 = 9 points).
+            variables: C MERRA-2 variable names or aliases (string or sequence of strings).
+            temporal: inclusive UTC-naive interval [start_date, end_date].
         Output:
-            - Wide format: (T_timestamps, N_locations * C_variables) or (T_timestamps, C_variables)
-            - Long format: (N_records, 6) with columns ['time', 'location', 'lat', 'lon', 'variable', 'value']
+            - Wide format: DataFrame of shape (T_timestamps, N_locations * C_variables) or (T_timestamps, C_variables)
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If ``save_parquet=True``, returns ``Path`` to the atomically written Parquet file.
 
         Parameters
         ----------
@@ -610,66 +759,83 @@ class MERRA2(_BaseDatasetWrapper):
             Direct latitude and longitude coordinates.
         region : str, optional
             Preset geographic region ('kenya', 'east_africa', etc.).
-        variables : list of str or str, optional
-            Parameters to retrieve. Default is ['aod_total', 'aod_dust', 'swgdn', 't2m'].
-        start_date, end_date : str or datetime, optional
-            Date range ('YYYY-MM-DD').
+        variables : sequence of str or str, optional
+            Parameters to retrieve.
+        start_date, end_date : str, date, datetime, or pd.Timestamp, optional
+            Date range boundaries (normalized to UTC-naive).
         format : str, default 'wide'
             'wide' (Time x Variable matrix) or 'long' (tidy table).
+        bbox : SpatialBoundingBox, sequence, dict, or str, optional
+            Bounding box sampled on a 3x3 mesh when ``locations`` is not specified.
+        save_parquet : bool, default False
+            If True, atomically write extracted table to Parquet and return its Path.
+        output_dir : str or Path, optional
+            Target directory when ``save_parquet=True``.
 
         Returns
         -------
-        pd.DataFrame
-            NASA MERRA-2 reanalysis dataset.
+        Union[pd.DataFrame, Path]
+            NASA MERRA-2 reanalysis dataset or Path to saved Parquet artifact.
         """
-        locs = _normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
-        s_date = _parse_date(start_date, "2020-01-01")
-        e_date = _parse_date(end_date, "2020-01-03")
+        locs = resolve_point_locations(
+            locations=locations,
+            lat=lat,
+            lon=lon,
+            region=region,
+            bbox=bbox,
+        )
+        s_in = start_date if start_date is not None else "2020-01-01"
+        e_in = end_date if end_date is not None else (start_date if start_date is not None else "2020-01-03")
+        s_ts, e_ts = parse_date_bounds(s_in, e_in, inclusive_date_only=True)
+        s_date = s_ts.strftime("%Y-%m-%d")
+        e_date = e_ts.strftime("%Y-%m-%d")
 
-        if not variables:
-            vars_requested = ["aod_total", "aod_dust", "swgdn", "t2m"]
-        elif variables == "all" or (isinstance(variables, (list, tuple)) and "all" in variables):
-            vars_requested = list(MERRA2_PARAMETERS.keys())
-        elif isinstance(variables, str):
-            vars_requested = [MERRA2_LEXICON.get(variables.lower(), variables.lower())]
-        else:
-            vars_requested = [MERRA2_LEXICON.get(v.lower(), v.lower()) for v in variables]
+        vars_requested = self._resolve_requested_variables(variables)
+        collections_used = sorted(self._group_vars_by_collection(vars_requested).keys())
+        synthetic_flag = synthetic_fallback_allowed()
 
         all_records: List[Dict[str, Any]] = []
         tasks_to_run: List[Tuple[Dict[str, Any], Path]] = []
 
         for loc in locs:
-            c_lat = loc["lat"]
-            c_lon = loc["lon"]
-            loc_label = loc["name"]
+            c_lat = float(loc["lat"])
+            c_lon = float(loc["lon"])
+            loc_label = str(loc["name"])
 
-            cache_key = {
-                "source": "merra2_v2",
+            cache_params: Dict[str, Any] = {
+                "source": "merra2_v3",
                 "lat": round(c_lat, 4),
                 "lon": round(c_lon, 4),
                 "start": s_date,
                 "end": e_date,
-                "vars": sorted(vars_requested),
+                "earthdata": self._has_earthdata_auth,
+                "synthetic_allowed": synthetic_flag,
             }
-            cache_file = self._get_cache_path("merra2", cache_key)
+            cache_file = self._get_cache_path(
+                "merra2",
+                cache_params,
+                location_name=loc_label,
+                variables=vars_requested,
+                components=collections_used,
+            )
             if self._is_cache_valid(cache_file):
                 try:
-                    cached_df = pd.read_parquet(cache_file)
+                    cached_df = self._read_cache_parquet(cache_file)
                     cached_records = cached_df.to_dict(orient="records")
                     for rec in cached_records:
                         rec["location"] = loc_label
                     all_records.extend(cached_records)
                     continue
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Ignoring corrupt MERRA-2 cache %s: %s", cache_file, exc)
 
             tasks_to_run.append((loc, cache_file))
 
         if tasks_to_run:
             def _fetch_and_cache(loc_info: Dict[str, Any], c_file: Path) -> List[Dict[str, Any]]:
-                c_lat = loc_info["lat"]
-                c_lon = loc_info["lon"]
-                lbl = loc_info["name"]
+                c_lat = float(loc_info["lat"])
+                c_lon = float(loc_info["lon"])
+                lbl = str(loc_info["name"])
 
                 recs = self._fetch_point(
                     lat=c_lat,
@@ -682,10 +848,7 @@ class MERRA2(_BaseDatasetWrapper):
                     r["location"] = lbl
 
                 if recs:
-                    try:
-                        pd.DataFrame(recs).to_parquet(c_file, index=False)
-                    except Exception as ex:
-                        logger.debug("Failed saving cache to %s: %s", c_file, ex)
+                    self._write_cache_parquet(pd.DataFrame(recs), c_file)
 
                 return recs
 
@@ -693,69 +856,51 @@ class MERRA2(_BaseDatasetWrapper):
                 loc_item, cache_path = tasks_to_run[0]
                 all_records.extend(_fetch_and_cache(loc_item, cache_path))
             else:
+                errors: List[Tuple[str, BaseException]] = []
                 with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks_to_run))) as executor:
                     futures = {
-                        executor.submit(_fetch_and_cache, item[0], item[1]): item[0]["name"]
+                        executor.submit(_fetch_and_cache, item[0], item[1]): str(item[0]["name"])
                         for item in tasks_to_run
                     }
                     for fut in as_completed(futures):
+                        loc_name = futures[fut]
                         try:
-                            recs = fut.result()
-                            all_records.extend(recs)
-                        except Exception as e:
-                            logger.error("Error fetching MERRA-2 for %s: %s", futures[fut], e)
+                            all_records.extend(fut.result())
+                        except Exception as exc:
+                            logger.error("Error fetching MERRA-2 for '%s': %s", loc_name, exc)
+                            errors.append((loc_name, exc))
 
-        return self._reshape_output(all_records, format=format)
+                if errors:
+                    if len(errors) == 1:
+                        raise errors[0][1]
+                    summary = "; ".join(f"{name}: {type(err).__name__}({err})" for name, err in errors)
+                    raise RuntimeError(
+                        f"MERRA2 extraction failed for {len(errors)}/{len(tasks_to_run)} locations: {summary}"
+                    ) from errors[0][1]
 
+        df = self._reshape_output(all_records, format=format)
 
-# ==============================================================================
-# Top-Level Convenience Functions
-# ==============================================================================
+        if save_parquet:
+            target_dir = Path(output_dir) if output_dir is not None else (self.output_dir or self.cache_dir)
+            out_file = target_dir / f"merra2_{s_ts.strftime('%Y%m%d')}_{e_ts.strftime('%Y%m%d')}.parquet"
+            if isinstance(df.columns, pd.MultiIndex):
+                flat_df = df.copy()
+                flat_df.columns = ["_".join(str(c) for c in col).strip("_") for col in df.columns]
+                atomic_write_parquet(flat_df.reset_index(), out_file, index=False)
+            else:
+                atomic_write_parquet(df.reset_index(), out_file, index=False)
+            return out_file
 
-def query_merra2(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
-    lat: Optional[float] = None,
-    lon: Optional[float] = None,
-    region: Optional[str] = None,
-    variables: Optional[Union[List[str], Sequence[str]]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    format: str = "wide",
-    username: Optional[str] = None,
-    password: Optional[str] = None,
-    cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Query NASA MERRA-2 aerosol and meteorological diagnostics in one line.
-    """
-    client = MERRA2(username=username, password=password, cache_dir=cache_dir)
-    return client.query(
-        locations=locations,
-        lat=lat,
-        lon=lon,
-        region=region,
-        variables=list(variables) if variables else None,
-        start_date=start_date,
-        end_date=end_date,
-        format=format,
-    )
+        return df
 
-
-# Aliases
-MERRA2Wrapper = MERRA2
-get_merra2_data = query_merra2
 
 __all__ = [
     "MERRA2",
-    "MERRA2Wrapper",
-    "get_merra2_data",
     "MERRA2_COLLECTIONS",
+    "MERRA2_LEXICON",
     "MERRA2_PARAMETERS",
     "MERRA2_VARIABLES",
-    "MERRA2_LEXICON",
-    "search_merra2_parameters",
-    "list_merra2_parameters",
     "get_merra2_metadata",
     "list_merra2_collections",
-    "query_merra2",
+    "list_merra2_parameters",
 ]

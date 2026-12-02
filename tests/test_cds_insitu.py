@@ -676,3 +676,66 @@ def test_cds_insitu_years_intersected_with_single_sided_date_bound(
     df_to_end = ext.extract(years=[2023], end_date="2023-03-01", save_parquet=False)
     assert len(df_to_end) == 1
     assert df_to_end["time"].iloc[0] == pd.Timestamp("2023-02-01 00:00:00")
+
+
+def test_cds_insitu_to_dataset_excludes_metadata_from_params(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """
+    Verify MW-10 round-trip: CDS In-Situ Parquet tables containing station
+    metadata and QC columns do not leak latitude/longitude/elevation/station_name
+    or quality_flag columns into MasharikiWeatherDataset.observations parameters,
+    while populating station coordinates in stations_table.
+    """
+    from masharikiweather.dataset import MasharikiWeatherDataset
+
+    obs_dir = tmp_path / "obs" / "cds_insitu"
+    obs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write a Parquet containing both physical measurements and metadata/QC columns
+    cds_obs = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2023-03-10 00:00:00", "2023-03-10 01:00:00"]),
+            "station_id": ["CDS_001", "CDS_001"],
+            "station_name": ["Nairobi Dagoretti", "Nairobi Dagoretti"],
+            "latitude": [-1.30, -1.30],
+            "longitude": [36.75, 36.75],
+            "elevation": [1798.0, 1798.0],
+            "quality_flag": [0, 0],
+            "report_id": ["R1", "R2"],
+            "2m_temperature": [21.5, 22.0],
+            "relative_humidity": [70.0, 68.0],
+        }
+    )
+    cds_obs.to_parquet(obs_dir / "2023.parquet", index=False)
+
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+    ds = MasharikiWeatherDataset(
+        root_dir=tmp_path,
+        source_obs=["cds_insitu"],
+        years=[2023],
+        use_hf=False,
+    )
+
+    assert not ds.observations.empty
+    observed_params = set(ds.observations.columns.get_level_values(1).unique())
+    forbidden_meta = {
+        "station_name",
+        "latitude",
+        "longitude",
+        "elevation",
+        "quality_flag",
+        "report_id",
+        "lat",
+        "lon",
+    }
+    assert observed_params.isdisjoint(forbidden_meta), f"Leaked metadata into params: {observed_params & forbidden_meta}"
+    assert "2m_temperature" in observed_params
+    assert "relative_humidity" in observed_params
+    assert "CDS_001" in ds.stations_table.index
+    assert ds.stations_table.loc["CDS_001", "latitude"] == pytest.approx(-1.30)
+    assert ds.stations_table.loc["CDS_001", "longitude"] == pytest.approx(36.75)
+    assert ds.stations_table.loc["CDS_001", "elevation"] == pytest.approx(1798.0)
+    ds.close()
+

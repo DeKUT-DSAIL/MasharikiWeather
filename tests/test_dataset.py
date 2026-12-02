@@ -14,6 +14,7 @@ import copy
 import math
 import warnings
 from pathlib import Path
+from typing import Any, Dict, List
 from unittest.mock import patch, MagicMock, PropertyMock
 
 import numpy as np
@@ -34,6 +35,7 @@ from masharikiweather.dataset import (
     _resolve_physical_station_name,
 )
 from masharikiweather.extract.apis.base import SpatialBoundingBox
+from masharikiweather.extract.apis.storage import PathResolver
 
 
 # ---------------------------------------------------------------------------
@@ -591,36 +593,65 @@ class TestFailFastValidation:
 
 
 class TestZarrLocalDownload:
-    """Tests for the download_gridded_datasets native caching logic."""
+    """Tests for gridded Zarr local caching via load_gridded_datasets(..., cache_local=True) and deprecated shim."""
 
-    def test_download_caches_to_local_zarr(self, mock_dataset):
-        """Verifies that the Zarr dataset is materialized securely onto SSD."""
-        # Create a mock dataset with to_zarr support
-        mock_ds = MagicMock(spec=xr.Dataset)
-        
-        with patch("os.path.exists", return_value=False), \
-             patch("os.makedirs") as mock_makedirs, \
-             patch.object(MasharikiWeatherDataset, "_open_zipped_zarr", return_value=mock_ds):
-             
-             # Call with force=True to bypass user prompt
-             mock_dataset.download_gridded_datasets(groups=["era5"], years=[2023], force=True)
-             
-             # Verify directory creation and Zarr dump
-             expected_path = "/tmp/test_mashariki/gridded/era5/2023.zarr"
-             mock_makedirs.assert_called_with("/tmp/test_mashariki/gridded/era5", exist_ok=True)
-             mock_ds.to_zarr.assert_called_once_with(expected_path, consolidated=True, compute=True)
+    def test_download_caches_to_local_zarr(self, mock_dataset, tmp_path):
+        """Verifies that the Zarr dataset is materialized atomically onto local disk."""
+        mock_dataset.root_dir = tmp_path
+        mock_dataset._path_resolver = PathResolver(tmp_path)
+        mock_ds = xr.Dataset(
+            {"t2m": (["time", "latitude", "longitude"], np.ones((2, 2, 2), dtype=np.float32))},
+            coords={
+                "time": pd.date_range("2023-01-01", periods=2, freq="h"),
+                "latitude": [-1.0, 0.0],
+                "longitude": [36.0, 37.0],
+            },
+        )
 
-    def test_download_skips_if_already_cached(self, mock_dataset):
-        """If local path exists, the download must be skipped."""
-        mock_ds = MagicMock()
-        
-        with patch("os.path.exists", return_value=True), \
-             patch.object(MasharikiWeatherDataset, "_open_zipped_zarr", return_value=mock_ds) as mock_open:
-             
-             # Call with force=True but path exists -> skips
-             mock_dataset.download_gridded_datasets(groups=["era5"], years=[2023], force=True)
-             
-             mock_open.assert_not_called()
+        with patch.object(MasharikiWeatherDataset, "_open_zipped_zarr", return_value=mock_ds):
+            with pytest.warns(DeprecationWarning, match="download_gridded_datasets"):
+                mock_dataset.download_gridded_datasets(groups=["era5"], years=[2023], force=True)
+
+        expected_path = tmp_path / "gridded" / "era5" / "2023.zarr"
+        assert expected_path.exists()
+        with xr.open_zarr(expected_path, consolidated=False) as loaded:
+            assert "t2m" in loaded.data_vars
+
+    def test_download_skips_if_already_cached(self, mock_dataset, tmp_path):
+        """When force=False, an existing local Zarr store is skipped; when force=True, it is overwritten."""
+        mock_dataset.root_dir = tmp_path
+        mock_dataset._path_resolver = PathResolver(tmp_path)
+        existing_path = tmp_path / "gridded" / "era5" / "2023.zarr"
+        existing_path.parent.mkdir(parents=True, exist_ok=True)
+        initial_ds = xr.Dataset(
+            {"t2m": (["time", "latitude", "longitude"], np.full((1, 2, 2), 280.0, dtype=np.float32))},
+            coords={
+                "time": [pd.Timestamp("2023-01-01")],
+                "latitude": [-1.0, 0.0],
+                "longitude": [36.0, 37.0],
+            },
+        )
+        initial_ds.to_zarr(existing_path, zarr_format=3, consolidated=False)
+
+        updated_ds = xr.Dataset(
+            {"t2m": (["time", "latitude", "longitude"], np.full((1, 2, 2), 295.0, dtype=np.float32))},
+            coords={
+                "time": [pd.Timestamp("2023-01-01")],
+                "latitude": [-1.0, 0.0],
+                "longitude": [36.0, 37.0],
+            },
+        )
+
+        with patch.object(MasharikiWeatherDataset, "_open_zipped_zarr", return_value=updated_ds) as mock_open:
+            loaded_cached = mock_dataset.load_gridded_datasets(groups=["era5"], years=[2023], cache_local=True, force=False)
+            mock_open.assert_not_called()
+            assert float(loaded_cached["era5"]["t2m"].values[0, 0, 0]) == pytest.approx(280.0)
+
+            # MW-41: force=True must re-materialize and overwrite existing cache
+            loaded_forced = mock_dataset.load_gridded_datasets(groups=["era5"], years=[2023], cache_local=True, force=True)
+            mock_open.assert_called_once()
+            assert float(loaded_forced["era5"]["t2m"].values[0, 0, 0]) == pytest.approx(295.0)
+            mock_dataset.close()
 
 
 
@@ -900,8 +931,8 @@ class TestPullEntrypoints:
         assert chunk_override == "geo"
         assert url_override == ECMWF_CDS_ARCO_URLS["sfc"]["geo"]
 
-    @patch("masharikiweather.dataset.pull_station_data")
-    @patch("masharikiweather.dataset.pull_gridded_data")
+    @patch("masharikiweather.dataset.extract_stations")
+    @patch("masharikiweather.dataset.extract_gridded")
     def test_pull_weather_data_orchestration(self, mock_gridded, mock_station, tmp_path):
         """pull_weather_data orchestrates multi-source pulls and returns dictionary."""
         mock_station.return_value = {"TA00001": tmp_path / "obs" / "TA00001.parquet"}
@@ -1157,16 +1188,16 @@ class TestMetadataAndTopography:
             assert isinstance(meta["aliases"], list)
             assert len(meta["aliases"]) > 0
 
-        # Verify alias resolution
+        # Verify alias resolution aligned with canonical unit table (MW-02)
         assert canonicalize_variable_name("cp") == "cumulative_precipitation"
-        assert canonicalize_variable_name("rn") == "rainfall_amount"
+        assert canonicalize_variable_name("rn") == "precipitation_rate"
         assert canonicalize_variable_name("pd") == "precipitation_drop_count"
         assert canonicalize_variable_name("pt") == "tipping_bucket_tip_count"
         assert canonicalize_variable_name("wg") == "wind_speed_of_gust"
         assert canonicalize_variable_name("vp") == "vapor_pressure"
-        assert canonicalize_variable_name("sm") == "volumetric_soil_moisture"
+        assert canonicalize_variable_name("sm") == "soil_moisture"
         assert canonicalize_variable_name("sd") == "sunshine_duration"
-        assert canonicalize_variable_name("uv") == "ultraviolet_radiation"
+        assert canonicalize_variable_name("uv") == "uv_index"
         assert canonicalize_variable_name("lt") == "logger_internal_temperature"
 
     def test_strict_source_scoping_from_source_dir(self, tmp_path: Path) -> None:
@@ -1360,16 +1391,15 @@ class TestDirectivesValidationAndLifecycle:
         with pytest.warns(UserWarning) as record:
             _validate_source_parameters(source="imerg", variables=["temperature"])
         assert len(record) == 1
-        expected_msg = (
-            "Variable 'temperature' is not provided by source 'imerg'. "
-            "Available variables: ['precip', 'precipitation', 'precipitation_amount', 'precipitationcal', 'total_precipitation']."
-        )
-        assert str(record[0].message) == expected_msg
+        msg = str(record[0].message)
+        assert msg.startswith("Variable 'temperature' is not provided by source 'imerg'. Available variables:")
+        for expected_var in ("precipitationcal", "precipitation_rate", "hqprecipitation", "total_precipitation"):
+            assert expected_var in msg
 
-        # Supported variables must not emit warnings
+        # Supported variables (including V06 and V07 aliases from SourceRegistry) must not emit warnings
         with warnings.catch_warnings(record=True) as record_clean:
             warnings.simplefilter("always")
-            _validate_source_parameters(source="imerg", variables=["precipitationcal", "precip"])
+            _validate_source_parameters(source="imerg", variables=["precipitationcal", "precip", "hqprecipitation"])
             assert len(record_clean) == 0
 
     def test_source_parameter_validation_warning_chirps_and_tamsat(self) -> None:
@@ -1605,6 +1635,443 @@ class TestDirectivesValidationAndLifecycle:
         assert "end_date" not in ds.stations_table.columns
         assert "sensor_count" not in ds.stations_table.columns
         assert "station_name" not in ds.stations_table.columns
+
+
+# ===========================================================================
+# PHASE 4 REMEDIATION TESTS (MW-02, MW-03, MW-06, MW-09, MW-13, MW-15, MW-18,
+# MW-25, MW-26, MW-28, MW-30, MW-32, MW-33, MW-34, MW-38, MW-41, MW-42, MW-52,
+# MW-55, MW-57, DEC-036)
+# ===========================================================================
+
+
+def test_barometric_correction_decreases_pressure_with_altitude(mock_dataset: MasharikiWeatherDataset) -> None:
+    """
+    Verify MW-57 hydrostatic barometric formula:
+        P_st = P_grid * ((T_grid - Gamma * (z_st - z_grid)) / T_grid) ** (g / (R * Gamma))
+    must strictly decrease pressure when z_st > z_grid and accept Celsius or Kelvin temperatures.
+    """
+    g = 9.80665
+    R = 287.05
+    Gamma = 0.0065
+    p_grid = 101325.0
+    t_grid_k = 288.15
+    grid_elev = 500.0
+    station_elev = 2000.0  # Station 1500 m above grid elevation
+    elev_diff = station_elev - grid_elev
+
+    expected = p_grid * ((t_grid_k - Gamma * elev_diff) / t_grid_k) ** (g / (R * Gamma))
+
+    p_da = xr.DataArray([[p_grid]], dims=("time", "station"), coords={"time": [pd.Timestamp("2023-01-01")], "station": ["S1"]})
+    g_el = xr.DataArray([grid_elev], dims=("station",), coords={"station": ["S1"]})
+    s_el = xr.DataArray([station_elev], dims=("station",), coords={"station": ["S1"]})
+    gamma_da = xr.DataArray([[Gamma]], dims=("time", "station"), coords={"time": [pd.Timestamp("2023-01-01")], "station": ["S1"]})
+
+    for t_val in (t_grid_k, t_grid_k - 273.15):  # Kelvin and Celsius
+        t_da = xr.DataArray([[t_val]], dims=("time", "station"), coords={"time": [pd.Timestamp("2023-01-01")], "station": ["S1"]})
+        corrected = mock_dataset._apply_barometric_correction_xr(p_da, t_da, g_el, s_el, gamma_da)
+        val = float(corrected.values[0, 0])
+        assert val < p_grid, "Pressure must decrease with altitude"
+        assert val == pytest.approx(expected, rel=1e-6)
+
+    # Also verify canonical temperature alias matching during hydrostatic extraction
+    for temp_alias in ("t2m", "2m_temperature", "air_temperature", "temperature_2m"):
+        grid_ds = xr.Dataset(
+            {
+                "surface_pressure": (
+                    ["time", "latitude", "longitude"],
+                    np.full((1, 3, 3), p_grid, dtype=np.float64),
+                    {"units": "Pa"},
+                ),
+                temp_alias: (
+                    ["time", "latitude", "longitude"],
+                    np.full((1, 3, 3), t_grid_k, dtype=np.float64),
+                    {"units": "K"},
+                ),
+                "z": (["time", "latitude", "longitude"], np.full((1, 3, 3), grid_elev * g, dtype=np.float64)),
+            },
+            coords={
+                "time": [pd.Timestamp("2023-01-01")],
+                "latitude": [-2.0, -1.0, 0.0],
+                "longitude": [36.0, 37.0, 38.0],
+            },
+        )
+        mock_dataset.stations_table.loc["S1", "DEM"] = station_elev
+        mock_dataset.stations_table.loc["S1", "elevation"] = station_elev
+        with patch.object(MasharikiWeatherDataset, "_open_gridded_zarr", return_value=grid_ds):
+            res = mock_dataset.get_gridded_for_stations(
+                groups=["era5"],
+                variables=["surface_pressure"],
+                stations=["S1"],
+            )
+            p_out = float(res["era5"][("S1", "surface_pressure")].iloc[0])
+            # Canonical surface_pressure unit is Pa; station pressure must strictly decrease with altitude
+            assert p_out < p_grid, f"Hydrostatic pressure did not decrease for alias={temp_alias}: {p_out}"
+            assert p_out == pytest.approx(expected, rel=1e-4)
+
+
+def test_extraction_method_routing_and_unified_mask_polarity(mock_dataset: MasharikiWeatherDataset) -> None:
+    """
+    Verify MW-34 & DEC-036:
+    1. Token-based extraction method routing maps surface_pressure -> 'hydrostatic'
+       and TPI_2000M -> 'linear' (not substring-matched to precipitation or temperature).
+    2. get_gridded_for_stations(..., return_mask=True) returns boolean validity mask
+       (True=valid, False=missing) matching get_observations, with deprecated
+       legacy_missing_mask=True returning inverted integer missingness (1=missing, 0=valid).
+    """
+    assert mock_dataset._get_optimal_extraction_method("surface_pressure") == "hydrostatic"
+    assert mock_dataset._get_optimal_extraction_method("sp") == "hydrostatic"
+    assert mock_dataset._get_optimal_extraction_method("TPI_2000M") == "linear"
+    assert mock_dataset._get_optimal_extraction_method("2m_temperature") == "thermodynamic"
+    assert mock_dataset._get_optimal_extraction_method("total_precipitation") == "patch_flat"
+    assert mock_dataset._get_optimal_extraction_method("precipitationcal") == "patch_flat"
+
+    # Build a gridded dataset with one finite cell and one NaN cell across time
+    vals = np.full((2, 3, 3), 295.15, dtype=np.float32)
+    vals[1, :, :] = np.nan
+    mock_ds = xr.Dataset(
+        {"t2m": (["time", "latitude", "longitude"], vals)},
+        coords={
+            "time": pd.date_range("2023-01-01", periods=2, freq="h"),
+            "latitude": [-2.0, -1.0, 0.0],
+            "longitude": [36.0, 37.0, 38.0],
+        },
+    )
+
+    with patch.object(MasharikiWeatherDataset, "_open_gridded_zarr", return_value=mock_ds):
+        res_df, res_mask = mock_dataset.get_gridded_for_stations(
+            groups=["era5"],
+            variables=["t2m"],
+            stations=["S1"],
+        )
+        m = res_mask["era5"]
+        assert m.dtypes.iloc[0] == np.dtype("bool")
+        assert bool(m.iloc[0, 0]) is True
+        assert bool(m.iloc[1, 0]) is False
+
+        with pytest.warns(DeprecationWarning, match="legacy_missing_mask"):
+            _, legacy_mask = mock_dataset.get_gridded_for_stations(
+                groups=["era5"],
+                variables=["t2m"],
+                stations=["S1"],
+                legacy_missing_mask=True,
+            )
+        lm = legacy_mask["era5"]
+        assert int(lm.iloc[0, 0]) == 0
+        assert int(lm.iloc[1, 0]) == 1
+
+
+def test_deduplication_time_normalization_and_align_observations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify MW-33:
+    1. Duplicate (time, station_id) records aggregate physically (sum for precipitation,
+       mean for temperature) inside _pivot_observations_to_multiindex.
+    2. _normalize_time_column does not misinterpret numeric columns as 1970 Unix timestamps.
+    3. _load_cached_parquet normalizes tz-naive UTC index, sorts chronologically, and populates
+       _column_sources; _extract_column_sources preserves multi-source provenance.
+    4. align_observations(..., freq='1h') applies conservative resampling (sum precip, mean temp).
+    """
+    from masharikiweather.dataset import (
+        _deduplicate_obs_frame,
+        _normalize_time_column,
+    )
+
+    # 1. Physical deduplication
+    dup_df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2023-01-01 00:00", "2023-01-01 00:00"]),
+            "station_id": ["S1", "S1"],
+            "2m_temperature": [20.0, 22.0],
+            "total_precipitation": [1.5, 2.5],
+        }
+    )
+    deduped = _deduplicate_obs_frame(
+        dup_df,
+        key_cols=["time", "station_id"],
+        param_cols=["2m_temperature", "total_precipitation"],
+    )
+    assert len(deduped) == 1
+    assert deduped["2m_temperature"].iloc[0] == pytest.approx(21.0)
+    assert deduped["total_precipitation"].iloc[0] == pytest.approx(4.0)
+
+    # 2. Numeric column never treated as 1970 timestamp
+    no_time_df = pd.DataFrame({"station_id": ["S1"], "2m_temperature": [25.0], "elevation": [1600.0]})
+    norm_no_time = _normalize_time_column(no_time_df)
+    assert "time" not in norm_no_time.columns
+
+    # 3. _load_cached_parquet tz-naive UTC + sorting + multi-source provenance
+    obs_dir = tmp_path / "obs"
+    obs_dir.mkdir(parents=True)
+    tz_idx = pd.to_datetime(["2023-01-01 02:00:00+00:00", "2023-01-01 00:00:00+00:00"])
+    cached_df = pd.DataFrame(
+        [[22.0, 1.0], [20.0, 0.5]],
+        index=tz_idx,
+        columns=pd.MultiIndex.from_tuples([("S1", "2m_temperature"), ("S1", "total_precipitation")]),
+    )
+    cache_pq = tmp_path / "cached_obs.parquet"
+    cached_df.to_parquet(cache_pq)
+
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+    ds = MasharikiWeatherDataset(
+        root_dir=tmp_path,
+        source_obs=["tahmo"],
+        tabular_parquet_path=str(cache_pq),
+        use_hf=False,
+    )
+    assert ds.observations.index.tz is None
+    assert ds.observations.index.is_monotonic_increasing
+    assert ("S1", "2m_temperature") in ds._column_sources
+
+    # Multi-source provenance preservation
+    multi_src_df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2023-01-01 00:00", "2023-01-01 01:00"]),
+            "station_id": ["S1", "S1"],
+            "2m_temperature": [20.0, 21.0],
+            "__source__": ["tahmo", "ghcn"],
+        }
+    )
+    ds._extract_column_sources(multi_src_df)
+    assert ds._column_sources_multi[("S1", "2m_temperature")] == {"tahmo", "ghcn"}
+
+    # 4. align_observations conservative resampling + Kelvin -> Celsius unit harmonization (MW-02)
+    t_30m = pd.date_range("2023-01-01 00:00:00", periods=4, freq="30min")
+    raw_30m = pd.DataFrame(
+        {
+            ("S1", "2m_temperature"): [293.15, 295.15, 297.15, 299.15],  # Kelvin -> 20, 22, 24, 26 C
+            ("S1", "total_precipitation"): [1.0, 2.0, 0.5, 1.5],
+        },
+        index=t_30m,
+    )
+    raw_30m.columns = pd.MultiIndex.from_tuples(raw_30m.columns)
+    aligned = ds.align_observations({"tahmo": raw_30m}, freq="1h")
+    assert len(aligned) == 2
+    assert aligned.loc[pd.Timestamp("2023-01-01 00:00:00"), ("tahmo", "S1", "2m_temperature")] == pytest.approx(21.0)
+    assert aligned.loc[pd.Timestamp("2023-01-01 00:00:00"), ("tahmo", "S1", "total_precipitation")] == pytest.approx(3.0)
+    assert aligned.loc[pd.Timestamp("2023-01-01 01:00:00"), ("tahmo", "S1", "2m_temperature")] == pytest.approx(25.0)
+    assert aligned.loc[pd.Timestamp("2023-01-01 01:00:00"), ("tahmo", "S1", "total_precipitation")] == pytest.approx(2.0)
+    ds.close()
+
+
+def test_phase4_dataset_bounds_oob_scoping_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify Phase 4 dataset.py invariants across MW-03, MW-06, MW-13, MW-15, MW-18,
+    MW-25, MW-26, MW-28, MW-30, MW-38, MW-41, MW-52, and MW-55.
+    """
+    from masharikiweather.dataset import extract_stations
+    from masharikiweather.extract.apis.imerg import IMERGResult
+
+    # MW-28: order-aware spatial_sel on descending lat and monotonic [0, 360) longitude
+    ds_desc = xr.Dataset(
+        {"t2m": (["latitude", "longitude"], np.ones((4, 5), dtype=np.float32))},
+        coords={
+            "latitude": [2.0, 1.0, 0.0, -1.0],
+            "longitude": [0.0, 1.0, 2.0, 358.0, 359.0],
+        },
+    )
+    sliced = MasharikiWeatherDataset.spatial_sel(
+        ds_desc,
+        lat_slice=slice(-0.5, 1.5),
+        lon_slice=slice(-1.5, 1.5),
+    )
+    assert float(sliced.latitude.min()) >= -0.5
+    assert float(sliced.latitude.max()) <= 1.5
+    assert float(sliced.longitude.min()) >= -1.5
+    assert float(sliced.longitude.max()) <= 1.5
+
+    # MW-25: get_observations raises ValueError (not AssertionError), preserves sub-minute
+    # rows before test_set_start, and treats date-only last_date inclusively through 23:59:59
+    obs_idx = pd.to_datetime([
+        "2023-01-01 00:00:00",
+        "2023-01-01 23:30:00",
+        "2023-01-01 23:59:30",
+        "2023-01-02 00:00:00",
+        "2023-01-02 18:00:00",
+    ])
+    obs_df = pd.DataFrame(
+        [[20.0], [21.0], [21.5], [22.0], [23.0]],
+        index=obs_idx,
+        columns=pd.MultiIndex.from_tuples([("S1", "2m_temperature")]),
+    )
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+    ds_obj = MasharikiWeatherDataset(
+        root_dir=tmp_path,
+        source_obs=["tahmo"],
+        test_set_start="2023-01-02",
+        use_hf=False,
+    )
+    ds_obj.observations = obs_df
+    ds_obj.mask = obs_df.notna()
+    ds_obj.stations_table = pd.DataFrame(
+        {"latitude": [-1.0, 45.0], "longitude": [37.0, 100.0], "elevation": [1600.0, 500.0]},
+        index=pd.Index(["S1", "S_OOB"], name="station_id"),
+    )
+
+    with pytest.raises(ValueError, match="first_date"):
+        ds_obj.get_observations(first_date="2023-01-01", split="train")
+
+    train_obs = ds_obj.get_observations(split="train")
+    assert pd.Timestamp("2023-01-01 23:59:30") in train_obs.index
+    assert pd.Timestamp("2023-01-02 00:00:00") not in train_obs.index
+
+    inc_obs = ds_obj.get_observations(first_date="2023-01-01", last_date="2023-01-02")
+    assert pd.Timestamp("2023-01-02 18:00:00") in inc_obs.index
+
+    # MW-28, MW-13, MW-15: out-of-bounds station masked to NaN, pressure_level normalized,
+    # IMERG -9999.9 sentinel masked
+    grid_vals = np.full((1, 2, 3, 3), 290.15, dtype=np.float32)
+    grid_ds = xr.Dataset(
+        {
+            "t": (["time", "pressure_level", "latitude", "longitude"], grid_vals),
+            "precipitationCal": (
+                ["time", "latitude", "longitude"],
+                np.full((1, 3, 3), -9999.9, dtype=np.float32),
+            ),
+        },
+        coords={
+            "time": [pd.Timestamp("2023-01-01")],
+            "pressure_level": [850, 700],
+            "latitude": [-2.0, -1.0, 0.0],
+            "longitude": [36.0, 37.0, 38.0],
+        },
+    )
+    with patch.object(MasharikiWeatherDataset, "_open_gridded_zarr", return_value=grid_ds):
+        res_grid, res_m = ds_obj.get_gridded_for_stations(
+            groups=["imerg"],
+            variables=["precipitationCal"],
+            stations=["S1", "S_OOB"],
+            max_dist_deg=1.5,
+        )
+        # Sentinel -9999.9 must be masked to NaN and False in validity mask
+        assert res_grid["imerg"].isna().all().all()
+        assert (~res_m["imerg"]).all().all()
+
+    # MW-30: _filter_obs_parquet_files scopes to self.years and active aggregation
+    scoping_dir = tmp_path / "obs" / "tahmo"
+    scoping_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("2022.parquet", "2023.parquet", "2023_daily.parquet", "2024.parquet"):
+        (scoping_dir / fname).write_bytes(b"")
+    ds_obj.years = [2023]
+    ds_obj.obs_aggregation = None
+    filtered_sub = [p.name for p in ds_obj._filter_obs_parquet_files(scoping_dir, "tahmo")]
+    assert filtered_sub == ["2023.parquet"]
+    ds_obj.obs_aggregation = "daily"
+    filtered_daily = [p.name for p in ds_obj._filter_obs_parquet_files(scoping_dir, "tahmo")]
+    assert filtered_daily == ["2023_daily.parquet"]
+
+    # MW-03 & MW-06: extract_stations clips returned DataFrame and does NOT inject AFRICA_BBOX
+    # when explicit stations are provided with bbox=None
+    captured_extract_kwargs: Dict[str, Any] = {}
+
+    class _FakeStationExt:
+        def __init__(self, **kwargs: Any) -> None:
+            self.init_kwargs = kwargs
+
+        def extract(self, **kwargs: Any) -> pd.DataFrame:
+            captured_extract_kwargs.update(kwargs)
+            return pd.DataFrame(
+                {
+                    "time": pd.to_datetime(["2023-01-01", "2023-01-05", "2023-01-10"]),
+                    "station_id": ["TA00001", "TA00001", "TA00001"],
+                    "2m_temperature": [20.0, 21.0, 22.0],
+                }
+            )
+
+    with patch("masharikiweather.dataset._resolve_live_extractor_class", return_value=_FakeStationExt):
+        clipped = extract_stations(
+            source="tahmo",
+            start_date="2023-01-02",
+            end_date="2023-01-08",
+            stations=["TA00001"],
+            bbox=None,
+            save_parquet=False,
+            output_dir=tmp_path,
+        )
+        assert captured_extract_kwargs["bbox"] is None
+        assert isinstance(clipped, pd.DataFrame)
+        assert len(clipped) == 1
+        assert clipped["time"].iloc[0] == pd.Timestamp("2023-01-05")
+
+    # MW-18, MW-26, MW-38, MW-41: extract_gridded handles tz-aware timestamps, forwards
+    # prefer_arco/use_cds_arco, returns all Zarr paths, and raises on IMERGResult.ok=False
+    captured_grid_kwargs: Dict[str, Any] = {}
+
+    class _FakeERA5Ext:
+        def __init__(self, **kwargs: Any) -> None:
+            self.init_kwargs = kwargs
+
+        def extract(self, **kwargs: Any) -> List[Path]:
+            captured_grid_kwargs.update(kwargs)
+            return [tmp_path / "2023.zarr", tmp_path / "2024.zarr"]
+
+    with patch("masharikiweather.dataset._resolve_live_extractor_class", return_value=_FakeERA5Ext):
+        paths = extract_gridded(
+            source="era5",
+            start_date=pd.Timestamp("2023-01-01T00:00:00+00:00"),
+            end_date=pd.Timestamp("2024-01-02T00:00:00+00:00"),
+            prefer_arco=True,
+            use_cds_arco=True,
+            output_dir=tmp_path,
+        )
+        assert isinstance(paths, list) and len(paths) == 2
+        assert captured_grid_kwargs["use_cds_arco"] is True
+
+    class _FailingIMERGExt:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def extract(self, **kwargs: Any) -> IMERGResult:
+            return IMERGResult(
+                start_date=pd.Timestamp("2023-01-01").to_pydatetime(),
+                end_date=pd.Timestamp("2023-01-02").to_pydatetime(),
+                bbox=SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42.0),
+                dataset_name="GPM_3IMERGHH_07",
+                raw_dir=tmp_path,
+                failed_months=["2023-01"],
+                zarr_errors=["HTTP 503 upstream failure"],
+            )
+
+    with patch("masharikiweather.dataset._resolve_live_extractor_class", return_value=_FailingIMERGExt):
+        with pytest.raises(RuntimeError, match="res.ok=False"):
+            extract_gridded(
+                source="imerg",
+                start_date="2023-01-01",
+                end_date="2023-01-02",
+                output_dir=tmp_path,
+            )
+
+    # MW-52: unknown station country must default to None (never hardcoded 'KE')
+    unknown_st_dir = tmp_path / "unknown_country"
+    (unknown_st_dir / "obs" / "tahmo").mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2023-01-01 00:00"]),
+            "station_id": ["ST_UNKNOWN_01"],
+            "2m_temperature": [21.0],
+        }
+    ).to_parquet(unknown_st_dir / "obs" / "tahmo" / "2023.parquet", index=False)
+    ds_unk = MasharikiWeatherDataset(
+        root_dir=unknown_st_dir,
+        source_obs=["tahmo"],
+        years=[2023],
+        use_hf=False,
+    )
+    if "country" in ds_unk.stations_table.columns and "ST_UNKNOWN_01" in ds_unk.stations_table.index:
+        assert ds_unk.stations_table.loc["ST_UNKNOWN_01", "country"] != "KE"
+    ds_unk.close()
+
+    # MW-55: PathResolver honors MASHARIKI_DATA_DIR when root_dir is omitted
+    env_root = tmp_path / "env_data_root"
+    monkeypatch.setenv("MASHARIKI_DATA_DIR", str(env_root))
+    ds_env = MasharikiWeatherDataset(source_obs=["tahmo"], use_hf=False)
+    assert ds_env.root_dir == env_root.resolve()
+    ds_env.close()
+    ds_obj.close()
 
 
 # Run via python -m pytest tests/test_dataset.py -v

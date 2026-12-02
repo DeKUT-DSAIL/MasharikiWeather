@@ -9,23 +9,23 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import time
-import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
+from ..registry import SourceRegistry, register_source
 from .common import (
-    DEFAULT_CACHE_DIR,
-    REGIONAL_CENTROIDS,
-    _BaseDatasetWrapper,
-    _normalize_locations,
-    _parse_date,
-    _safe_request,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    atomic_write_parquet,
+    http_get_bytes,
+    parse_date_bounds,
+    parse_utc_naive,
+    resolve_point_locations,
 )
 
 logger = logging.getLogger("MasharikiWeather.OpenMeteo")
@@ -78,7 +78,7 @@ def decode_weather_code(code: Union[int, float]) -> Dict[str, str]:
 
     Returns
     -------
-    dict
+    Dict[str, str]
         Dictionary with 'description' and 'icon' string fields.
     """
     if pd.isna(code):
@@ -87,7 +87,6 @@ def decode_weather_code(code: Union[int, float]) -> Dict[str, str]:
     return WMO_WEATHER_CODES.get(c, {"description": f"Weather code {c}", "icon": "unknown"})
 
 
-# Supported Numerical Weather Prediction (NWP) and Reanalysis Models
 OPEN_METEO_MODELS: Dict[str, str] = {
     "auto": "Seamless multi-model blend optimized by location",
     "ecmwf_ifs025": "ECMWF Integrated Forecasting System (9 km global operational model)",
@@ -103,8 +102,8 @@ OPEN_METEO_MODELS: Dict[str, str] = {
 OPENMETEO_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "temperature_2m": {
         "api_name": "temperature_2m",
-        "aliases": ["temp", "t2m", "temperature", "air_temp"],
-        "unit": "°C",
+        "aliases": ["temp", "t2m", "temperature", "air_temp", "2m_temperature"],
+        "unit": "degC",
         "category": "Temperature & Humidity",
         "description": "Air temperature at 2 meters above ground level.",
     },
@@ -117,35 +116,35 @@ OPENMETEO_PARAMETERS: Dict[str, Dict[str, Any]] = {
     },
     "dew_point_2m": {
         "api_name": "dew_point_2m",
-        "aliases": ["dew_point", "td2m", "dewpoint"],
-        "unit": "°C",
+        "aliases": ["dew_point", "td2m", "dewpoint", "2m_dewpoint_temperature"],
+        "unit": "degC",
         "category": "Temperature & Humidity",
         "description": "Dew point temperature at 2 meters above ground level.",
     },
     "apparent_temperature": {
         "api_name": "apparent_temperature",
         "aliases": ["feels_like", "heat_index", "wind_chill"],
-        "unit": "°C",
+        "unit": "degC",
         "category": "Temperature & Humidity",
         "description": "Apparent temperature (feels-like temperature combining wind chill and humidity index).",
     },
     "precipitation": {
         "api_name": "precipitation",
-        "aliases": ["precip", "rain_total", "rainfall"],
+        "aliases": ["precip", "rain_total", "rainfall", "total_precipitation"],
         "unit": "mm",
         "category": "Precipitation & Hydrology",
         "description": "Total liquid precipitation (rain, showers) accumulated during the preceding hour.",
     },
     "rain": {
         "api_name": "rain",
-        "aliases": ["large_scale_rain"],
+        "aliases": ["large_scale_rain", "rainfall_amount"],
         "unit": "mm",
         "category": "Precipitation & Hydrology",
         "description": "Large-scale stratiform rain accumulation.",
     },
     "showers": {
         "api_name": "showers",
-        "aliases": ["convective_rain", "convective_showers"],
+        "aliases": ["convective_rain", "convective_showers", "convective_precipitation"],
         "unit": "mm",
         "category": "Precipitation & Hydrology",
         "description": "Convective rain showers from cumulus/cumulonimbus clouds.",
@@ -173,7 +172,7 @@ OPENMETEO_PARAMETERS: Dict[str, Dict[str, Any]] = {
     },
     "pressure_msl": {
         "api_name": "pressure_msl",
-        "aliases": ["mslp", "msl", "barometer", "sea_level_pressure"],
+        "aliases": ["mslp", "msl", "barometer", "sea_level_pressure", "mean_sea_level_pressure"],
         "unit": "hPa",
         "category": "Atmospheric Pressure",
         "description": "Atmospheric pressure reduced to Mean Sea Level (MSL).",
@@ -181,98 +180,104 @@ OPENMETEO_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "wind_speed_10m": {
         "api_name": "wind_speed_10m",
         "aliases": ["wind_speed", "ws10m", "ws", "wind"],
-        "unit": "m/s",
+        "unit": "m s**-1",
         "category": "Wind",
         "description": "Horizontal wind speed at 10 meters above ground level.",
     },
     "wind_direction_10m": {
         "api_name": "wind_direction_10m",
         "aliases": ["wind_direction", "wd10m", "wd"],
-        "unit": "degrees (°)",
+        "unit": "degrees",
         "category": "Wind",
-        "description": "Wind direction at 10 meters (0° = North, 90° = East, 180° = South, 270° = West).",
+        "description": "Wind direction at 10 meters (0 deg = North, 90 deg = East, 180 deg = South, 270 deg = West).",
     },
     "wind_gusts_10m": {
         "api_name": "wind_gusts_10m",
-        "aliases": ["gusts", "wind_gusts", "max_wind"],
-        "unit": "m/s",
+        "aliases": ["gusts", "wind_gusts", "max_wind", "wind_speed_of_gust"],
+        "unit": "m s**-1",
         "category": "Wind",
         "description": "Maximum 3-second wind gust observed during the preceding hour at 10m.",
     },
     "wind_speed_100m": {
         "api_name": "wind_speed_100m",
         "aliases": ["wind_100m", "ws100m", "turbine_wind"],
-        "unit": "m/s",
+        "unit": "m s**-1",
         "category": "Wind",
         "description": "Wind speed at 100 meters above ground level (representative hub height for wind turbines).",
     },
     "cloud_cover": {
         "api_name": "cloud_cover",
-        "aliases": ["clouds", "cloudcover", "tcc", "total_clouds"],
+        "aliases": ["clouds", "cloudcover", "tcc", "total_clouds", "total_cloud_cover"],
         "unit": "%",
         "category": "Cloud Cover",
         "description": "Total cloud cover across all atmospheric levels (0 = completely clear, 100 = completely overcast).",
     },
     "cloud_cover_low": {
         "api_name": "cloud_cover_low",
-        "aliases": ["lcc", "low_clouds"],
+        "aliases": ["lcc", "low_clouds", "low_cloud_cover"],
         "unit": "%",
         "category": "Cloud Cover",
         "description": "Low cloud cover (altitude < 2 km above ground level).",
     },
     "cloud_cover_mid": {
         "api_name": "cloud_cover_mid",
-        "aliases": ["mcc", "mid_clouds"],
+        "aliases": ["mcc", "mid_clouds", "medium_cloud_cover"],
         "unit": "%",
         "category": "Cloud Cover",
         "description": "Mid-level cloud cover (altitude 2 km to 6 km above ground level).",
     },
     "cloud_cover_high": {
         "api_name": "cloud_cover_high",
-        "aliases": ["hcc", "high_clouds", "cirrus"],
+        "aliases": ["hcc", "high_clouds", "cirrus", "high_cloud_cover"],
         "unit": "%",
         "category": "Cloud Cover",
         "description": "High-altitude cloud cover (altitude > 6 km above ground level).",
     },
     "shortwave_radiation": {
         "api_name": "shortwave_radiation",
-        "aliases": ["ghi", "solar", "solar_radiation", "solar_rad"],
-        "unit": "W/m²",
+        "aliases": [
+            "ghi",
+            "solar",
+            "solar_radiation",
+            "solar_rad",
+            "surface_downwelling_shortwave_flux",
+        ],
+        "unit": "W m**-2",
         "category": "Solar Radiation",
         "description": "Global Horizontal Irradiance (GHI). Total incoming solar shortwave flux reaching the surface.",
     },
     "direct_normal_irradiance": {
         "api_name": "direct_normal_irradiance",
         "aliases": ["dni", "beam_normal"],
-        "unit": "W/m²",
+        "unit": "W m**-2",
         "category": "Solar Radiation",
         "description": "Direct Normal Irradiance (DNI). Beam radiation on a surface tracking the sun.",
     },
     "soil_temperature_0_to_7cm": {
         "api_name": "soil_temperature_0_to_7cm",
-        "aliases": ["soil_temp_0_7", "topsoil_temp"],
-        "unit": "°C",
+        "aliases": ["soil_temp_0_7", "topsoil_temp", "soil_temperature"],
+        "unit": "degC",
         "category": "Soil & Agricultural",
         "description": "Soil temperature in the 0 to 7 cm topsoil layer.",
     },
     "soil_temperature_7_to_28cm": {
         "api_name": "soil_temperature_7_to_28cm",
         "aliases": ["soil_temp_7_28", "subsoil_temp"],
-        "unit": "°C",
+        "unit": "degC",
         "category": "Soil & Agricultural",
         "description": "Soil temperature in the 7 to 28 cm rootzone layer.",
     },
     "soil_moisture_0_to_7cm": {
         "api_name": "soil_moisture_0_to_7cm",
         "aliases": ["soil_moisture", "soil_moist_0_7", "topsoil_moisture"],
-        "unit": "m³/m³",
+        "unit": "m**3 m**-3",
         "category": "Soil & Agricultural",
         "description": "Volumetric soil water content in the 0 to 7 cm layer (fraction from 0.0 to 1.0).",
     },
     "soil_moisture_7_to_28cm": {
         "api_name": "soil_moisture_7_to_28cm",
         "aliases": ["soil_moist_7_28", "rootzone_moisture"],
-        "unit": "m³/m³",
+        "unit": "m**3 m**-3",
         "category": "Soil & Agricultural",
         "description": "Volumetric soil water content in the 7 to 28 cm rootzone layer.",
     },
@@ -285,14 +290,13 @@ OPENMETEO_PARAMETERS: Dict[str, Dict[str, Any]] = {
     },
 }
 
-# Lookup dictionary mapping user aliases to canonical API parameter names
 OPENMETEO_LEXICON: Dict[str, str] = {}
-for param_key, meta in OPENMETEO_PARAMETERS.items():
-    api_name = meta["api_name"]
-    OPENMETEO_LEXICON[param_key] = api_name
-    OPENMETEO_LEXICON[api_name] = api_name
-    for alias in meta.get("aliases", []):
-        OPENMETEO_LEXICON[alias.lower().strip()] = api_name
+for _param_key, _meta in OPENMETEO_PARAMETERS.items():
+    _api_name = _meta["api_name"]
+    OPENMETEO_LEXICON[_param_key] = _api_name
+    OPENMETEO_LEXICON[_api_name] = _api_name
+    for _alias in _meta.get("aliases", []):
+        OPENMETEO_LEXICON[_alias.lower().strip()] = _api_name
 
 DEFAULT_OPENMETEO_VARS: List[str] = [
     "temperature_2m",
@@ -308,75 +312,43 @@ DEFAULT_OPENMETEO_VARS: List[str] = [
 ]
 
 
-def search_open_meteo_parameters(query: Optional[str] = None) -> pd.DataFrame:
-    """
-    Search available Open-Meteo weather, soil, and radiation parameters by keyword or category.
-
-    Parameters
-    ----------
-    query : str, optional
-        Keyword to match against parameter name, aliases, or description.
-        If None, returns all available parameters.
-
-    Returns
-    -------
-    pd.DataFrame
-        DataFrame with columns ['Variable', 'API Name', 'Category', 'Unit', 'Aliases', 'Description'].
-    """
-    rows: List[Dict[str, Any]] = []
-    q = query.lower().strip() if query else None
-
-    for name, meta in OPENMETEO_PARAMETERS.items():
-        aliases_str = ", ".join(meta.get("aliases", []))
-        desc = meta.get("description", "")
-        cat = meta.get("category", "")
-        api_n = meta.get("api_name", name)
-
-        if q:
-            match = (
-                q in name.lower()
-                or q in api_n.lower()
-                or q in aliases_str.lower()
-                or q in desc.lower()
-                or q in cat.lower()
-            )
-            if not match:
-                continue
-
-        rows.append({
-            "Variable": name,
-            "API Name": api_n,
-            "Category": cat,
-            "Unit": meta.get("unit", ""),
-            "Aliases": aliases_str,
-            "Description": desc,
-        })
-
-    return pd.DataFrame(rows)
-
-
 def list_open_meteo_parameters(category: Optional[str] = None) -> pd.DataFrame:
     """
     List all Open-Meteo variables, optionally filtered by category.
-    Available categories: 'Temperature & Humidity', 'Precipitation & Hydrology',
-    'Atmospheric Pressure', 'Wind', 'Cloud Cover', 'Solar Radiation',
-    'Soil & Agricultural', 'Weather Interpretation'.
+
+    Mathematical docstring:
+    Input: optional category substring filter.
+    Output: DataFrame of shape (N_matching_params, 6).
 
     Parameters
     ----------
     category : str, optional
-        Category filter string.
+        Category filter string (e.g., 'Temperature & Humidity', 'Precipitation & Hydrology',
+        'Atmospheric Pressure', 'Wind', 'Cloud Cover', 'Solar Radiation',
+        'Soil & Agricultural', 'Weather Interpretation').
 
     Returns
     -------
     pd.DataFrame
-        Filtered parameters table.
+        Catalog table with columns ['Variable', 'API Name', 'Category', 'Unit', 'Aliases', 'Description'].
     """
-    df = search_open_meteo_parameters(query=None)
-    if category:
-        cat_lower = category.lower().strip()
-        df = df[df["Category"].str.lower().str.contains(cat_lower)]
-    return df.reset_index(drop=True)
+    rows: List[Dict[str, Any]] = []
+    cat_lower = category.lower().strip() if category else None
+    for name, meta in OPENMETEO_PARAMETERS.items():
+        cat = str(meta.get("category", ""))
+        if cat_lower and cat_lower not in cat.lower():
+            continue
+        rows.append(
+            {
+                "Variable": name,
+                "API Name": meta.get("api_name", name),
+                "Category": cat,
+                "Unit": meta.get("unit", ""),
+                "Aliases": ", ".join(meta.get("aliases", [])),
+                "Description": meta.get("description", ""),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def get_open_meteo_metadata() -> Dict[str, Any]:
@@ -385,7 +357,7 @@ def get_open_meteo_metadata() -> Dict[str, Any]:
 
     Returns
     -------
-    dict
+    Dict[str, Any]
         Metadata configuration parameters and citation references.
     """
     return {
@@ -409,25 +381,101 @@ def get_open_meteo_metadata() -> Dict[str, Any]:
 # OpenMeteo Wrapper Client
 # ==============================================================================
 
-class OpenMeteo(_BaseDatasetWrapper):
+
+@register_source(SourceRegistry.get("open_meteo"), overwrite=True)
+class OpenMeteo(BasePointAPIWrapper):
     """
-    Client for querying Open-Meteo high-resolution global weather forecasts and historical reanalysis.
+    Client for querying Open-Meteo high-resolution global weather forecasts and
+    historical reanalysis with archive-vs-forecast boundary splitting.
     """
 
+    extractor_name: str = "open_meteo"
     FORECAST_URL: str = "https://api.open-meteo.com/v1/forecast"
     ARCHIVE_URL: str = "https://archive-api.open-meteo.com/v1/archive"
+    ARCHIVE_CUTOFF_DAYS: int = 85
 
     def __init__(
         self,
-        cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
+        output_dir: Optional[Union[str, Path]] = None,
+        cache_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
         rate_limit_delay: float = 0.2,
         max_workers: int = 4,
     ) -> None:
+        resolved_cache = cache_dir if cache_dir is not None else (Path(output_dir) / "cache" if output_dir is not None else None)
         super().__init__(
-            cache_dir=cache_dir,
-            rate_limit_delay=rate_limit_delay,
+            cache_dir=resolved_cache,
+            cache_ttl_hours=cache_ttl_hours,
             max_workers=max_workers,
+            rate_limit_delay=rate_limit_delay,
+            source_name=self.extractor_name,
         )
+        self.output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
+
+    def _resolve_variable_mapping(
+        self,
+        variables: Optional[Union[List[str], Sequence[str], str]],
+    ) -> Tuple[List[str], List[str], Dict[str, str]]:
+        """Normalize requested variables and map aliases to Open-Meteo API names."""
+        norm_vars = self._normalize_variables(variables)
+        if not norm_vars:
+            vars_requested = list(DEFAULT_OPENMETEO_VARS)
+        elif any(v.lower() == "all" for v in norm_vars):
+            vars_requested = list(OPENMETEO_PARAMETERS.keys())
+        else:
+            vars_requested = norm_vars
+
+        api_vars: List[str] = []
+        var_to_canon: Dict[str, str] = {}
+        for v in vars_requested:
+            v_clean = v.lower().strip()
+            mapped = OPENMETEO_LEXICON.get(v_clean, v_clean)
+            api_vars.append(mapped)
+            var_to_canon[mapped] = v_clean
+
+        return vars_requested, sorted(set(api_vars)), var_to_canon
+
+    def _resolve_endpoint_segments(
+        self,
+        start_date: Optional[str],
+        end_date: Optional[str],
+        *,
+        now_utc: Optional[pd.Timestamp] = None,
+    ) -> List[Tuple[str, Optional[str], Optional[str]]]:
+        """
+        Route ``[start_date, end_date]`` across Open-Meteo's historical archive and
+        recent forecast endpoints based on ``start_dt`` and ``end_dt`` relative to
+        ``today - ARCHIVE_CUTOFF_DAYS``.
+
+        Mathematical docstring:
+        Let :math:`c = t_{\\text{today}} - \\Delta_{\\text{cutoff}}` where
+        :math:`\\Delta_{\\text{cutoff}} = 85` days.
+        - If :math:`e < c`: ``[(ARCHIVE_URL, s, e)]``.
+        - If :math:`s \\ge c`: ``[(FORECAST_URL, s, e)]``.
+        - If :math:`s < c \\le e`:
+          ``[(ARCHIVE_URL, s, c - 1\\text{d}), (FORECAST_URL, c, e)]``.
+        """
+        if not (start_date and end_date):
+            return [(self.FORECAST_URL, None, None)]
+
+        s_day = parse_utc_naive(start_date).normalize()
+        e_day = parse_utc_naive(end_date).normalize()
+        if s_day > e_day:
+            raise ValueError(f"start_date ({start_date}) cannot exceed end_date ({end_date})")
+
+        ref_now = parse_utc_naive(now_utc) if now_utc is not None else pd.Timestamp.now(tz="UTC").tz_localize(None)
+        cutoff = ref_now.normalize() - pd.Timedelta(days=self.ARCHIVE_CUTOFF_DAYS)
+
+        if e_day < cutoff:
+            return [(self.ARCHIVE_URL, s_day.strftime("%Y-%m-%d"), e_day.strftime("%Y-%m-%d"))]
+        if s_day >= cutoff:
+            return [(self.FORECAST_URL, s_day.strftime("%Y-%m-%d"), e_day.strftime("%Y-%m-%d"))]
+
+        archive_end = cutoff - pd.Timedelta(days=1)
+        return [
+            (self.ARCHIVE_URL, s_day.strftime("%Y-%m-%d"), archive_end.strftime("%Y-%m-%d")),
+            (self.FORECAST_URL, cutoff.strftime("%Y-%m-%d"), e_day.strftime("%Y-%m-%d")),
+        ]
 
     def fetch_point(
         self,
@@ -444,13 +492,17 @@ class OpenMeteo(_BaseDatasetWrapper):
         """
         Fetch hourly weather time series for a single (lat, lon) coordinate.
 
+        When ``[start_date, end_date]`` spans the historical archive cutoff, queries
+        both ``ARCHIVE_URL`` and ``FORECAST_URL`` and merges records cleanly with
+        tz-naive UTC timestamps.
+
         Mathematical docstring:
         Input:
             lat: scalar latitude [-90.0, 90.0]
             lon: scalar longitude [-180.0, 180.0]
             temporal: interval [T_start, T_end]
         Output:
-            List of N records, each containing keys:
+            List of N_records dicts with tz-naive UTC 'time' and keys:
             ['time', 'location', 'lat', 'lon', 'variable', 'value']
 
         Parameters
@@ -467,158 +519,147 @@ class OpenMeteo(_BaseDatasetWrapper):
             Number of past days (0 to 92).
         forecast_days : int, optional
             Number of forecast days (1 to 16).
-        variables : list of str, optional
-            List of variable names or aliases.
+        variables : sequence of str or str, optional
+            Variable names or aliases.
         model : str, optional
             Target NWP model ('ecmwf_ifs025', 'gfs_seamless', 'icon_seamless', 'era5_seamless', or None).
         location_name : str, optional
-            Human-readable label.
+            Human-readable label included in cache keys and output records.
 
         Returns
         -------
-        list of dict
-            Standard observation records.
+        List[Dict[str, Any]]
+            Standardized observation records with tz-naive UTC timestamps.
         """
-        loc_label = location_name or f"{lat:.3f}_{lon:.3f}"
-        if variables == "all" or (isinstance(variables, (list, tuple)) and "all" in variables):
-            vars_requested = list(OPENMETEO_PARAMETERS.keys())
-        elif isinstance(variables, (list, tuple)):
-            vars_requested = list(variables)
-        elif isinstance(variables, str):
-            vars_requested = [variables]
-        else:
-            vars_requested = list(DEFAULT_OPENMETEO_VARS)
+        loc_label = location_name or f"{float(lat):.3f}_{float(lon):.3f}"
+        vars_requested, api_vars, var_to_canon = self._resolve_variable_mapping(variables)
 
-        api_vars: List[str] = []
-        var_to_canon: Dict[str, str] = {}
-        for v in vars_requested:
-            v_clean = v.lower().strip()
-            mapped = OPENMETEO_LEXICON.get(v_clean, v_clean)
-            api_vars.append(mapped)
-            var_to_canon[mapped] = v_clean
+        use_relative_window = (past_days is not None or forecast_days is not None) and not (start_date and end_date)
+        segments = (
+            [(self.FORECAST_URL, None, None)]
+            if use_relative_window
+            else self._resolve_endpoint_segments(start_date, end_date)
+        )
 
-        api_vars = sorted(list(set(api_vars)))
-
-        # Cache key construction
-        cache_key = {
+        cache_params: Dict[str, Any] = {
             "source": "open_meteo",
-            "lat": round(lat, 4),
-            "lon": round(lon, 4),
+            "lat": round(float(lat), 4),
+            "lon": round(float(lon), 4),
             "start": start_date or "",
             "end": end_date or "",
-            "past": past_days or 0,
-            "forecast": forecast_days or 0,
+            "past": int(past_days) if past_days is not None else 0,
+            "forecast": int(forecast_days) if forecast_days is not None else 0,
             "model": model or "auto",
-            "vars": api_vars,
+            "endpoints": [seg[0] for seg in segments],
         }
-        cache_file = self._get_cache_path("open_meteo", cache_key)
+        cache_file = self._get_cache_path(
+            "open_meteo",
+            cache_params,
+            location_name=loc_label,
+            variables=vars_requested,
+            components=api_vars,
+        )
         if self._is_cache_valid(cache_file):
             try:
-                cached_df = pd.read_parquet(cache_file)
+                cached_df = self._read_cache_parquet(cache_file)
                 return cached_df.to_dict(orient="records")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Ignoring corrupt Open-Meteo cache %s: %s", cache_file, exc)
 
-        # Decide whether to query Forecast or Historical Archive endpoint
-        is_archive = False
-        if start_date and end_date:
-            try:
-                end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-                now_dt = datetime.now(timezone.utc)
-                if (now_dt - end_dt).days > 85:
-                    is_archive = True
-            except Exception:
-                pass
+        merged_records: Dict[Tuple[pd.Timestamp, str], Dict[str, Any]] = {}
 
-        endpoint = self.ARCHIVE_URL if is_archive else self.FORECAST_URL
+        for endpoint, seg_start, seg_end in segments:
+            params: Dict[str, Any] = {
+                "latitude": f"{float(lat):.4f}",
+                "longitude": f"{float(lon):.4f}",
+                "hourly": ",".join(api_vars),
+                "wind_speed_unit": "ms",
+                "timezone": "UTC",
+            }
+            if model and model != "auto":
+                params["models"] = model
 
-        params: Dict[str, Any] = {
-            "latitude": f"{lat:.4f}",
-            "longitude": f"{lon:.4f}",
-            "hourly": ",".join(api_vars),
-            "wind_speed_unit": "ms",
-            "timezone": "UTC",
-        }
+            if seg_start is not None and seg_end is not None:
+                params["start_date"] = seg_start
+                params["end_date"] = seg_end
+            elif past_days is not None or forecast_days is not None:
+                if past_days is not None:
+                    params["past_days"] = int(past_days)
+                if forecast_days is not None:
+                    params["forecast_days"] = int(forecast_days)
+            else:
+                params["past_days"] = 3
+                params["forecast_days"] = 5
 
-        if model and model != "auto":
-            params["models"] = model
+            if self.rate_limit_delay > 0:
+                time.sleep(self.rate_limit_delay)
+            raw_bytes = http_get_bytes(endpoint, params=params, timeout=45.0)
+            data = json.loads(raw_bytes.decode("utf-8"))
 
-        if is_archive:
-            params["start_date"] = start_date
-            params["end_date"] = end_date
-        elif past_days is not None or forecast_days is not None:
-            if past_days is not None:
-                params["past_days"] = int(past_days)
-            if forecast_days is not None:
-                params["forecast_days"] = int(forecast_days)
-        elif start_date and end_date:
-            params["start_date"] = start_date
-            params["end_date"] = end_date
-        else:
-            params["past_days"] = 3
-            params["forecast_days"] = 5
+            hourly_data = data.get("hourly", {})
+            raw_times = hourly_data.get("time", [])
+            times = (
+                pd.to_datetime(raw_times, utc=True).tz_convert("UTC").tz_localize(None)
+                if raw_times
+                else pd.DatetimeIndex([])
+            )
 
-        url = f"{endpoint}?{urllib.parse.urlencode(params)}"
+            for api_var in api_vars:
+                canon_name = var_to_canon.get(api_var, api_var)
+                vals = hourly_data.get(api_var)
+                if vals is None and model:
+                    vals = hourly_data.get(f"{api_var}_{model}")
+                vals = vals or []
 
-        time.sleep(self.rate_limit_delay)
-        raw_bytes = _safe_request(url)
-        data = json.loads(raw_bytes.decode("utf-8"))
+                for ts, val in zip(times, vals):
+                    if val is not None and not pd.isna(val):
+                        ts_naive = pd.Timestamp(ts)
+                        merged_records[(ts_naive, canon_name)] = {
+                            "time": ts_naive,
+                            "location": loc_label,
+                            "lat": float(lat),
+                            "lon": float(lon),
+                            "variable": canon_name,
+                            "value": float(val),
+                        }
 
-        records: List[Dict[str, Any]] = []
-        hourly_data = data.get("hourly", {})
-        times = pd.to_datetime(hourly_data.get("time", []), utc=True)
-
-        for api_var in api_vars:
-            canon_name = var_to_canon.get(api_var, api_var)
-            vals = hourly_data.get(api_var)
-            if vals is None and model:
-                vals = hourly_data.get(f"{api_var}_{model}")
-            vals = vals or []
-
-            for ts, val in zip(times, vals):
-                if val is not None and not pd.isna(val):
-                    records.append({
-                        "time": ts,
-                        "location": loc_label,
-                        "lat": lat,
-                        "lon": lon,
-                        "variable": canon_name,
-                        "value": float(val),
-                    })
+        records = [merged_records[k] for k in sorted(merged_records.keys())]
 
         if records:
-            try:
-                pd.DataFrame(records).to_parquet(cache_file, index=False)
-            except Exception:
-                pass
+            self._write_cache_parquet(pd.DataFrame(records), cache_file)
 
         return records
 
-    def query(
+    def extract(
         self,
-        locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+        locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         region: Optional[str] = None,
         variables: Optional[Union[List[str], Sequence[str], str]] = None,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         past_days: Optional[int] = None,
         forecast_days: Optional[int] = None,
         model: Optional[str] = None,
         format: str = "wide",
-    ) -> pd.DataFrame:
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
+        save_parquet: bool = False,
+        output_dir: Optional[Union[str, Path]] = None,
+    ) -> Union[pd.DataFrame, Path]:
         """
-        Query Open-Meteo weather parameters across one or more locations.
+        Extract Open-Meteo weather parameters across one or more locations or a bounding box.
 
         Mathematical docstring:
         Input:
-            locations: sequence of N point coordinates or presets
-            variables: sequence of C variable names
-            temporal: [start_date, end_date]
+            locations: N point coordinates, preset name, or SpatialBoundingBox (sampled as 3x3 = 9 points).
+            variables: C meteorological variables (string or sequence of strings).
+            temporal: inclusive UTC-naive interval [start_date, end_date].
         Output:
-            - Wide format: (T_timestamps, N_locations * C_variables) or (T_timestamps, C_variables)
-            - Long format: (N_records, 6) with columns ['time', 'location', 'lat', 'lon', 'variable', 'value']
+            - Wide format: DataFrame of shape (T_timestamps, N_locations * C_variables) or (T_timestamps, C_variables)
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If ``save_parquet=True``, returns ``Path`` to the atomically written Parquet file.
 
         Parameters
         ----------
@@ -627,33 +668,53 @@ class OpenMeteo(_BaseDatasetWrapper):
         lat, lon : float, optional
             Direct coordinates.
         region : str, optional
-            Preset region name (e.g. 'kenya').
-        variables : list of str, optional
-            List of variables or aliases.
-        start_date, end_date : str or datetime, optional
-            Date range ('YYYY-MM-DD').
+            Preset region name (e.g., 'kenya').
+        variables : sequence of str or str, optional
+            Variables or aliases to fetch.
+        start_date, end_date : str, date, datetime, or pd.Timestamp, optional
+            Date range boundaries (normalized to UTC-naive).
         past_days : int, optional
             Number of past days (0 to 92).
         forecast_days : int, optional
             Number of forecast days (1 to 16).
         model : str, optional
-            NWP model ('ecmwf_ifs025', 'gfs_seamless', 'icon_seamless', or None).
+            NWP model ('ecmwf_ifs025', 'gfs_seamless', 'icon_seamless', 'era5_seamless', or None).
         format : str, default 'wide'
-            'wide' (datetime index with variables as columns) or 'long'.
+            'wide' (DatetimeIndex with variables as columns) or 'long'.
+        bbox : SpatialBoundingBox, sequence, dict, or str, optional
+            Bounding box sampled on a 3x3 mesh when ``locations`` is not specified.
+        save_parquet : bool, default False
+            If True, atomically write extracted table to Parquet and return its Path.
+        output_dir : str or Path, optional
+            Target directory when ``save_parquet=True``.
 
         Returns
         -------
-        pd.DataFrame
-            Clean hourly meteorological time series.
+        Union[pd.DataFrame, Path]
+            Hourly meteorological time series or Path to saved Parquet artifact.
         """
-        locs = _normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
+        locs = resolve_point_locations(
+            locations=locations,
+            lat=lat,
+            lon=lon,
+            region=region,
+            bbox=bbox,
+        )
 
-        s_date = None
-        e_date = None
+        s_date: Optional[str] = None
+        e_date: Optional[str] = None
+        s_ts: Optional[pd.Timestamp] = None
+        e_ts: Optional[pd.Timestamp] = None
         if start_date is not None:
-            s_date = _parse_date(start_date, "2024-01-01")
-            e_date = _parse_date(end_date, s_date) if end_date else s_date
+            s_ts, e_ts = parse_date_bounds(
+                start_date,
+                end_date if end_date is not None else start_date,
+                inclusive_date_only=True,
+            )
+            s_date = s_ts.strftime("%Y-%m-%d")
+            e_date = e_ts.strftime("%Y-%m-%d")
 
+        norm_vars = self._normalize_variables(variables)
         all_records: List[Dict[str, Any]] = []
 
         if len(locs) == 1:
@@ -665,13 +726,14 @@ class OpenMeteo(_BaseDatasetWrapper):
                 end_date=e_date,
                 past_days=past_days,
                 forecast_days=forecast_days,
-                variables=variables,
+                variables=norm_vars,
                 model=model,
                 location_name=loc["name"],
             )
         else:
-            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-                futures = [
+            errors: List[Tuple[str, BaseException]] = []
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(locs))) as executor:
+                futures = {
                     executor.submit(
                         self.fetch_point,
                         lat=loc["lat"],
@@ -680,33 +742,59 @@ class OpenMeteo(_BaseDatasetWrapper):
                         end_date=e_date,
                         past_days=past_days,
                         forecast_days=forecast_days,
-                        variables=variables,
+                        variables=norm_vars,
                         model=model,
                         location_name=loc["name"],
-                    )
+                    ): loc["name"]
                     for loc in locs
-                ]
-                for f in as_completed(futures):
+                }
+                for fut in as_completed(futures):
+                    loc_name = futures[fut]
                     try:
-                        all_records.extend(f.result())
-                    except Exception as e:
-                        logger.warning("Open-Meteo point query failed: %s", e)
+                        all_records.extend(fut.result())
+                    except Exception as exc:
+                        logger.error("Open-Meteo fetch failed for location '%s': %s", loc_name, exc)
+                        errors.append((loc_name, exc))
 
-        return self._reshape_output(all_records, format=format)
+            if errors:
+                if len(errors) == 1:
+                    raise errors[0][1]
+                summary = "; ".join(f"{name}: {type(err).__name__}({err})" for name, err in errors)
+                raise RuntimeError(
+                    f"OpenMeteo extraction failed for {len(errors)}/{len(locs)} locations: {summary}"
+                ) from errors[0][1]
+
+        if s_ts is not None and e_ts is not None and all_records:
+            all_records = [r for r in all_records if s_ts <= pd.Timestamp(r["time"]) <= e_ts]
+
+        df = self._reshape_output(all_records, format=format)
+
+        if save_parquet:
+            target_dir = Path(output_dir) if output_dir is not None else (self.output_dir or self.cache_dir)
+            st_tag = s_ts.strftime("%Y%m%d") if s_ts is not None else "recent"
+            en_tag = e_ts.strftime("%Y%m%d") if e_ts is not None else "forecast"
+            out_file = target_dir / f"open_meteo_{st_tag}_{en_tag}.parquet"
+            if isinstance(df.columns, pd.MultiIndex):
+                flat_df = df.copy()
+                flat_df.columns = ["_".join(str(c) for c in col).strip("_") for col in df.columns]
+                atomic_write_parquet(flat_df.reset_index(), out_file, index=False)
+            else:
+                atomic_write_parquet(df.reset_index(), out_file, index=False)
+            return out_file
+
+        return df
 
     def query_forecast(
         self,
         lat: float,
         lon: float,
         forecast_days: int = 7,
-        variables: Optional[Union[List[str], Sequence[str]]] = None,
+        variables: Optional[Union[List[str], Sequence[str], str]] = None,
         model: Optional[str] = None,
         format: str = "wide",
     ) -> pd.DataFrame:
-        """
-        Query rolling operational weather forecast (1 to 16 days ahead) for a coordinate.
-        """
-        vars_to_query = list(variables) if variables else [
+        """Extract rolling operational weather forecast (1 to 16 days ahead) for a coordinate."""
+        vars_to_query = self._normalize_variables(variables) or [
             "temperature_2m",
             "relative_humidity_2m",
             "precipitation",
@@ -717,29 +805,30 @@ class OpenMeteo(_BaseDatasetWrapper):
             "et0_fao_evapotranspiration",
             "weather_code",
         ]
-        return self.query(
+        res = self.extract(
             lat=lat,
             lon=lon,
-            forecast_days=min(max(forecast_days, 1), 16),
+            forecast_days=min(max(int(forecast_days), 1), 16),
             past_days=0,
             variables=vars_to_query,
             model=model,
             format=format,
+            save_parquet=False,
         )
+        assert isinstance(res, pd.DataFrame)
+        return res
 
     def query_soil(
         self,
         lat: float,
         lon: float,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         past_days: Optional[int] = None,
         forecast_days: Optional[int] = None,
         format: str = "wide",
     ) -> pd.DataFrame:
-        """
-        Query vertical soil temperature and moisture profile (0-7cm and 7-28cm) for agricultural modeling.
-        """
+        """Extract vertical soil temperature and moisture profile (0-7cm and 7-28cm)."""
         soil_vars = [
             "soil_temperature_0_to_7cm",
             "soil_temperature_7_to_28cm",
@@ -748,7 +837,7 @@ class OpenMeteo(_BaseDatasetWrapper):
             "et0_fao_evapotranspiration",
             "precipitation",
         ]
-        return self.query(
+        res = self.extract(
             lat=lat,
             lon=lon,
             start_date=start_date,
@@ -757,112 +846,20 @@ class OpenMeteo(_BaseDatasetWrapper):
             forecast_days=forecast_days,
             variables=soil_vars,
             format=format,
+            save_parquet=False,
         )
+        assert isinstance(res, pd.DataFrame)
+        return res
 
-
-# ==============================================================================
-# Functional Public API
-# ==============================================================================
-
-def query_open_meteo(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
-    lat: Optional[float] = None,
-    lon: Optional[float] = None,
-    region: Optional[str] = None,
-    variables: Optional[Union[List[str], Sequence[str]]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    past_days: Optional[int] = None,
-    forecast_days: Optional[int] = None,
-    model: Optional[str] = None,
-    format: str = "wide",
-    cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Query Open-Meteo high-resolution global weather in a single function call.
-    """
-    client = OpenMeteo(cache_dir=cache_dir)
-    return client.query(
-        locations=locations,
-        lat=lat,
-        lon=lon,
-        region=region,
-        variables=list(variables) if variables else None,
-        start_date=start_date,
-        end_date=end_date,
-        past_days=past_days,
-        forecast_days=forecast_days,
-        model=model,
-        format=format,
-    )
-
-
-def query_open_meteo_forecast(
-    lat: float,
-    lon: float,
-    forecast_days: int = 7,
-    variables: Optional[Union[List[str], Sequence[str]]] = None,
-    model: Optional[str] = None,
-    format: str = "wide",
-    cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Convenience function to retrieve a rolling operational weather forecast (1 to 16 days ahead).
-    """
-    client = OpenMeteo(cache_dir=cache_dir)
-    return client.query_forecast(
-        lat=lat,
-        lon=lon,
-        forecast_days=forecast_days,
-        variables=list(variables) if variables else None,
-        model=model,
-        format=format,
-    )
-
-
-def query_open_meteo_soil(
-    lat: float,
-    lon: float,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    past_days: Optional[int] = None,
-    forecast_days: Optional[int] = None,
-    format: str = "wide",
-    cache_dir: Union[str, Path] = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Convenience function to query vertical soil temperature and moisture profile for agricultural modeling.
-    """
-    client = OpenMeteo(cache_dir=cache_dir)
-    return client.query_soil(
-        lat=lat,
-        lon=lon,
-        start_date=start_date,
-        end_date=end_date,
-        past_days=past_days,
-        forecast_days=forecast_days,
-        format=format,
-    )
-
-
-# Aliases
-OpenMeteoWrapper = OpenMeteo
-get_open_meteo_data = query_open_meteo
 
 __all__ = [
-    "OpenMeteo",
-    "OpenMeteoWrapper",
-    "get_open_meteo_data",
+    "DEFAULT_OPENMETEO_VARS",
     "OPEN_METEO_MODELS",
+    "OPENMETEO_LEXICON",
+    "OPENMETEO_PARAMETERS",
+    "OpenMeteo",
     "WMO_WEATHER_CODES",
     "decode_weather_code",
-    "OPENMETEO_PARAMETERS",
-    "OPENMETEO_LEXICON",
-    "DEFAULT_OPENMETEO_VARS",
-    "search_open_meteo_parameters",
-    "list_open_meteo_parameters",
     "get_open_meteo_metadata",
-    "query_open_meteo",
-    "query_open_meteo_forecast",
-    "query_open_meteo_soil",
+    "list_open_meteo_parameters",
 ]

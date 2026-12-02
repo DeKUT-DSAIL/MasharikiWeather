@@ -1205,3 +1205,97 @@ def test_ghcn_hourly_por_fallback_does_not_double_s3_precipitation(
     )
     out = out.sort_values("time").reset_index(drop=True)
     assert out["observation"].tolist() == pytest.approx([5.0, 3.0])
+
+
+def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """
+    Verify MW-12 round-trip: GHCN Parquet outputs (both canonical semi-wide
+    and legacy flattened '{station_id}_{var}' files) preserve individual GHCN
+    station IDs in MasharikiWeatherDataset without collapsing them into a
+    synthetic 'ghcn' station.
+    """
+    from masharikiweather.dataset import MasharikiWeatherDataset
+
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+
+    # 1. Canonical semi-wide Parquet produced by GHCNExtractor._to_canonical_semi_wide
+    root_canon = tmp_path / "canonical"
+    obs_canon = root_canon / "obs" / "ghcn"
+    meta_canon = obs_canon / "metadata"
+    meta_canon.mkdir(parents=True, exist_ok=True)
+
+    raw_long = pd.DataFrame(
+        {
+            "time": pd.to_datetime(
+                ["2023-05-01", "2023-05-01", "2023-05-02", "2023-05-02"]
+            ),
+            "station_id": ["KE000063740", "KE000063612", "KE000063740", "KE000063612"],
+            "variable": ["2m_temperature", "2m_temperature", "total_precipitation", "total_precipitation"],
+            "observation": [24.0, 31.5, 4.2, 0.0],
+        }
+    )
+    semi_wide = GHCNExtractor._to_canonical_semi_wide(raw_long)
+    semi_wide.to_parquet(obs_canon / "2023.parquet", index=False)
+
+    pd.DataFrame(
+        {
+            "station_id": ["KE000063740", "KE000063612"],
+            "latitude": [-1.32, 3.12],
+            "longitude": [36.92, 35.62],
+            "elevation": [1624.0, 515.0],
+            "network": ["ghcn", "ghcn"],
+        }
+    ).set_index("station_id").to_parquet(meta_canon / "installation.parquet")
+
+    ds_canon = MasharikiWeatherDataset(
+        root_dir=root_canon,
+        source_obs=["ghcn"],
+        years=[2023],
+        use_hf=False,
+    )
+    station_ids_canon = set(ds_canon.observations.columns.get_level_values(0).unique())
+    assert station_ids_canon == {"KE000063740", "KE000063612"}
+    assert "ghcn" not in station_ids_canon
+    assert ds_canon.observations.loc[pd.Timestamp("2023-05-01"), ("KE000063740", "2m_temperature")] == pytest.approx(24.0)
+    assert ds_canon.observations.loc[pd.Timestamp("2023-05-01"), ("KE000063612", "2m_temperature")] == pytest.approx(31.5)
+    ds_canon.close()
+
+    # 2. Legacy flattened '{station_id}_{parameter}' Parquet compatibility
+    root_legacy = tmp_path / "legacy"
+    obs_legacy = root_legacy / "obs" / "ghcn"
+    meta_legacy = obs_legacy / "metadata"
+    meta_legacy.mkdir(parents=True, exist_ok=True)
+
+    legacy_df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2023-05-01", "2023-05-02"]),
+            "KE000063740_2m_temperature": [23.0, 24.5],
+            "KE000063612_2m_temperature": [30.0, 32.0],
+        }
+    )
+    legacy_df.to_parquet(obs_legacy / "2023.parquet", index=False)
+    pd.DataFrame(
+        {
+            "station_id": ["KE000063740", "KE000063612"],
+            "latitude": [-1.32, 3.12],
+            "longitude": [36.92, 35.62],
+            "elevation": [1624.0, 515.0],
+            "network": ["ghcn", "ghcn"],
+        }
+    ).set_index("station_id").to_parquet(meta_legacy / "installation.parquet")
+
+    ds_legacy = MasharikiWeatherDataset(
+        root_dir=root_legacy,
+        source_obs=["ghcn"],
+        years=[2023],
+        use_hf=False,
+    )
+    station_ids_legacy = set(ds_legacy.observations.columns.get_level_values(0).unique())
+    assert station_ids_legacy == {"KE000063740", "KE000063612"}
+    assert "ghcn" not in station_ids_legacy
+    assert ds_legacy.observations.loc[pd.Timestamp("2023-05-02"), ("KE000063612", "2m_temperature")] == pytest.approx(32.0)
+    ds_legacy.close()
+

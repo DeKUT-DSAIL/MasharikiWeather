@@ -1572,3 +1572,78 @@ class TestTahmoPhase2Remediation:
         assert ds_m.sizes["time"] == 3
         assert pd.DatetimeIndex(ds_m["time"].values).tz is None
 
+
+def test_dataset_reads_tahmo_ordinal_slot_zarr(tmp_path: Path) -> None:
+    """
+    Verify MW-11 round-trip: TAHMOExtractor._write_zarr_ordinal_slots writes
+    compact ("time", "station", "{var}_slot") Zarr arrays and MasharikiWeatherDataset
+    reads them cleanly without Cartesian product explosion while preserving
+    multi-sensor columns and physical values.
+    """
+    obs_dir = tmp_path / "obs" / "tahmo"
+    meta_dir = obs_dir / "metadata"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    times = pd.date_range("2023-06-01 00:00:00", periods=4, freq="h")
+    st1_df = pd.DataFrame(
+        {
+            "time": times,
+            "te_S101": np.array([20.0, 21.0, 22.0, 23.0], dtype=np.float32),
+            "te_S102": np.array([20.5, 21.5, 22.5, 23.5], dtype=np.float32),
+            "pr_S201": np.array([0.0, 1.2, 0.4, 0.0], dtype=np.float32),
+        }
+    )
+    st2_df = pd.DataFrame(
+        {
+            "time": times,
+            "te_S301": np.array([18.0, 19.0, 20.0, 21.0], dtype=np.float32),
+            "rh_S302": np.array([65.0, 66.0, 67.0, 68.0], dtype=np.float32),
+        }
+    )
+
+    zarr_path = obs_dir / "2023.zarr"
+    TAHMOExtractor._write_zarr_ordinal_slots(
+        zarr_path,
+        dataframes={"TA00001": st1_df, "TA00002": st2_df},
+    )
+
+    inst_df = pd.DataFrame(
+        {
+            "station_id": ["TA00001", "TA00002"],
+            "latitude": [-1.28, -0.30],
+            "longitude": [36.82, 36.07],
+            "elevation": [1680.0, 1850.0],
+            "network": ["tahmo", "tahmo"],
+        }
+    ).set_index("station_id")
+    inst_df.to_parquet(meta_dir / "installation.parquet")
+
+    ds = MasharikiWeatherDataset(
+        root_dir=tmp_path,
+        source_obs=["tahmo"],
+        years=[2023],
+        prefer_zarr=True,
+        use_hf=False,
+    )
+    assert not ds.observations.empty
+    assert len(ds.observations) == 4
+    assert isinstance(ds.observations.columns, pd.MultiIndex)
+    assert set(ds.observations.columns.get_level_values(0).unique()) == {"TA00001", "TA00002"}
+
+    # Verify multi-sensor columns survived ordinal-slot decoding without Cartesian explosion
+    ta1_params = set(ds.observations["TA00001"].columns)
+    assert any("S101" in p for p in ta1_params)
+    assert any("S102" in p for p in ta1_params)
+    assert any("S201" in p for p in ta1_params)
+    assert ds.observations.loc[times[1], ("TA00001", next(p for p in ta1_params if "S101" in p))] == pytest.approx(21.0)
+    assert ds.observations.loc[times[1], ("TA00001", next(p for p in ta1_params if "S102" in p))] == pytest.approx(21.5)
+    assert ds.observations.loc[times[1], ("TA00001", next(p for p in ta1_params if "S201" in p))] == pytest.approx(1.2)
+
+    ta2_params = set(ds.observations["TA00002"].columns)
+    assert any("S301" in p for p in ta2_params)
+    assert any("S302" in p for p in ta2_params)
+    assert ds.observations.loc[times[2], ("TA00002", next(p for p in ta2_params if "S301" in p))] == pytest.approx(20.0)
+    assert ds.observations.loc[times[2], ("TA00002", next(p for p in ta2_params if "S302" in p))] == pytest.approx(67.0)
+    ds.close()
+
+

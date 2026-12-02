@@ -196,16 +196,14 @@ def test_default_data_format_netcdf4_and_optional_guards(
             variables=["2m_temperature"],
         )
 
-    # 6. pvlib optional guard in CAMS.fetch_solar_point
-    monkeypatch.setitem(sys.modules, "pvlib", None)
-    cams = CAMS(cache_dir=str(tmp_path / "cams"), soda_email="user@example.com")
-    with pytest.raises(ImportError, match="pvlib"):
-        cams.fetch_solar_point(
-            lat=-1.29,
-            lon=36.82,
-            start_date="2023-01-01",
-            end_date="2023-01-02",
-        )
+    # 6. CAMS.fetch_solar_point pruned per MW-59; verify optional cdsapi guard in CDSInSituExtractor
+    assert not hasattr(CAMS, "fetch_solar_point")
+    monkeypatch.setitem(sys.modules, "cdsapi", None)
+    from masharikiweather.extract.apis.cds_insitu import CDSInSituExtractor
+
+    cds_ext = CDSInSituExtractor(output_dir=tmp_path / "cds", cds_key="dummy-key")
+    with pytest.raises(ImportError, match="cdsapi"):
+        cds_ext._get_client()
 
     # 7. psutil optional guard in resilience.get_available_memory_mb
     monkeypatch.setitem(sys.modules, "psutil", None)
