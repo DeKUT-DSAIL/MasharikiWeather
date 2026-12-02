@@ -321,8 +321,10 @@ def test_imerg_transition_date_boundary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify IMERG switches from Final Run (GPM_3IMERGHH) to Late Run (GPM_3IMERGHHL) on 2025-11-01 UTC."""
-    assert IMERG_TRANSITION_DATE == pd.Timestamp("2025-11-01", tz="UTC")
+    """Verify IMERG switches from Final Run (GPM_3IMERGHH) to Late Run (GPM_3IMERGHHL) on 2025-10-01 UTC."""
+    from masharikiweather.extract.apis.imerg import IMERG_TRANSITION_DATE as IMERG_CORE_TRANSITION_DATE
+    assert IMERG_TRANSITION_DATE == pd.Timestamp("2025-10-01", tz="UTC")
+    assert IMERG_TRANSITION_DATE.tz_localize(None) == pd.Timestamp(IMERG_CORE_TRANSITION_DATE)
     seen_datasets: List[str] = []
 
     class _StubIMERG:
@@ -346,7 +348,7 @@ def test_imerg_transition_date_boundary(
 
     res = materialize_extraction(
         sources=["imerg"],
-        partition_keys=["2025-10-01", "2025-11-01"],
+        partition_keys=["2025-09-01", "2025-10-01"],
         root_dir=tmp_path,
         show_progress=False,
     )

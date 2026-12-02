@@ -79,7 +79,7 @@ DEFAULT_EARTHACCESS_TIMEOUT_SECONDS: float = DEFAULT_EARTHACCESS_TIMEOUT
 # The IMERG V07 Final Run (GPM_3IMERGHH) operational data processing terminated
 # around October 2025. For dates beginning November 1, 2025 onwards, precipitation
 # data is drawn directly from the IMERG Late Run stream (GPM_3IMERGHHL).
-IMERG_TRANSITION_DATE = datetime(2025, 11, 1)
+IMERG_TRANSITION_DATE = datetime(2025, 10, 1)
 IMERG_FINAL_RUN_NAME = "GPM_3IMERGHH"
 IMERG_LATE_RUN_NAME = "GPM_3IMERGHHL"
 
@@ -1290,7 +1290,7 @@ class IMERGExtractor(BaseGriddedExtractor):
 
                 # Operational transition handling:
                 # IMERG V07 Final Run (GPM_3IMERGHH) ended around Oct 2025.
-                # Merge Final Run with Late Run (GPM_3IMERGHHL) for timestamps >= 2025-11-01.
+                # Merge Final Run with Late Run (GPM_3IMERGHHL) for timestamps >= 2025-10-01.
                 if win_start >= IMERG_TRANSITION_DATE:
                     active_dataset = IMERG_LATE_RUN_NAME
                     logger.info(
@@ -1534,7 +1534,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                         batch_written_times = [parse_utc_naive(t) for t in combined.time.values]
 
                         combined.attrs["source_run"] = batch_run_type
-                        combined.attrs["transition_boundary"] = "2025-11-01"
+                        combined.attrs["transition_boundary"] = IMERG_TRANSITION_DATE.strftime("%Y-%m-%d")
 
                         for var in combined.variables:
                             combined[var].encoding.clear()

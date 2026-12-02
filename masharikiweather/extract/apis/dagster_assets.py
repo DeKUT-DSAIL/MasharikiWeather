@@ -68,7 +68,7 @@ STANDARD_RETRY_POLICY: dg.RetryPolicy = dg.RetryPolicy(
     jitter=dg.Jitter.PLUS_MINUS,
 )
 
-IMERG_TRANSITION_DATE: pd.Timestamp = pd.Timestamp("2025-11-01", tz="UTC")
+IMERG_TRANSITION_DATE: pd.Timestamp = pd.Timestamp("2025-10-01", tz="UTC")
 
 EXTRACTION_CONFIG_SCHEMA: Dict[str, Any] = {
     "max_workers": dg.Field(dg.Noneable(int), default_value=None, is_required=False),
@@ -597,7 +597,7 @@ def build_source_asset(
             if start_dt >= transition_naive:
                 init_candidates["dataset_name"] = "GPM_3IMERGHHL"
                 context.log.warning(
-                    f"Partition '{pk_label}' is on or after 2025-11-01 transition boundary; "
+                    f"Partition '{pk_label}' is on or after {IMERG_TRANSITION_DATE.strftime('%Y-%m-%d')} transition boundary; "
                     "switching from IMERG Final Run (GPM_3IMERGHH) to Late Run (GPM_3IMERGHHL)."
                 )
             else:
