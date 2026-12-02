@@ -43,6 +43,7 @@ from masharikiweather.extract.apis.registry import SourceRegistry
 from masharikiweather.extract.apis.resilience import (
     ExtractionCache,
     atomic_write_zarr,
+    earthaccess_timeout_scope,
     inspect_zarr_coverage,
 )
 
@@ -455,9 +456,10 @@ def test_imerg_rejects_partial_or_corrupt_download_from_cache(tmp_path: Path) ->
     assert cache_check.get_status("2023_05") == "failed"
     assert not cache_check.is_done("2023_05")
 
-    # 3. Verify _earthaccess_timeout_scope injects explicit timeout onto requests.Session.request
+    # 3. Verify imerg uses shared thread-safe earthaccess_timeout_scope from resilience.py
     import requests
 
+    assert _earthaccess_timeout_scope is earthaccess_timeout_scope
     observed_timeouts: List[Any] = []
     orig_req = requests.Session.request
     try:
@@ -466,7 +468,7 @@ def test_imerg_rejects_partial_or_corrupt_download_from_cache(tmp_path: Path) ->
             return "ok"
 
         requests.Session.request = _spy_request  # type: ignore[method-assign]
-        with _earthaccess_timeout_scope(25.0):
+        with earthaccess_timeout_scope(25.0):
             sess = requests.Session()
             sess.request("GET", "https://example.org")
             sess.request("GET", "https://example.org", timeout=5.0)
@@ -586,3 +588,86 @@ def test_imerg_subdaily_zarr_resume_and_save_zarr_cache_key(tmp_path: Path) -> N
         request_params={"bbox": bbox, "version": "07", "harmonize": False, "variables": None, "save_zarr": False},
     )
     assert c_zarr.request_hash != c_raw.request_hash
+
+
+def test_imerg_zarr_cross_batch_deduplication_and_multiyear_handle_closure(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. Duplicate granule timestamps spanning across Zarr compilation batches are deduplicated globally (MW-33).
+    2. open_imerg_zarr closes all constituent yearly Zarr handles when combined.close() is called (MW-38).
+    """
+    bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
+    raw_dir = tmp_path / "raw" / "GPM_3IMERGHH" / "2023" / "08"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create 4 granules where t1 is duplicated under two different filenames across batch boundary (batch size = 2)
+    t0 = pd.Timestamp("2023-08-01 00:00:00")
+    t1 = pd.Timestamp("2023-08-01 00:30:00")
+    t2 = pd.Timestamp("2023-08-01 01:00:00")
+    specs = [
+        ("3B-HHR.MS.MRG.3IMERG.20230801-S000000-E002959.0000.V07A.HDF5", t0),
+        ("3B-HHR.MS.MRG.3IMERG.20230801-S003000-E005959.0030.V07A.HDF5", t1),
+        ("3B-HHR.MS.MRG.3IMERG.20230801-S003000-E005959.0030.V07B.HDF5", t1),
+        ("3B-HHR.MS.MRG.3IMERG.20230801-S010000-E012959.0060.V07B.HDF5", t2),
+    ]
+    paths: List[str] = []
+    for fname, ts in specs:
+        secs = (ts - pd.Timestamp("1980-01-06 00:00:00")).total_seconds()
+        paths.append(str(_write_synthetic_imerg_hdf5(raw_dir / fname, time_value=secs, var_name="precipitation")))
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=2)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=["g1", "g2", "g3", "g4"]), \
+         patch("earthaccess.download", return_value=paths):
+        mock_login.return_value.authenticated = True
+        res = ext.extract(
+            start_date="2023-08-01 00:00:00",
+            end_date="2023-08-01 01:00:00",
+            bbox=bbox,
+            convert_to_zarr=True,
+            zarr_chunks={"time": 1, "lat": 4, "lon": 3},
+            show_progress=False,
+        )
+
+    assert res.ok
+    with xr.open_zarr(tmp_path / "zarr" / "2023.zarr", consolidated=False) as ds_out:
+        out_times = [pd.Timestamp(t) for t in ds_out.time.values]
+        assert out_times == [t0, t1, t2]
+
+    # 2. Multi-year open_imerg_zarr closes all underlying yearly stores on combined.close()
+    zdir = tmp_path / "multi_zarr"
+    for yr in (2022, 2023):
+        ds_yr = xr.Dataset(
+            {"precipitation": (("time", "lat", "lon"), np.ones((2, 2, 2), dtype=np.float32))},
+            coords={"time": pd.date_range(f"{yr}-12-31 23:00", periods=2, freq="30min"), "lat": [0.0, 1.0], "lon": [36.0, 37.0]},
+        )
+        atomic_write_zarr(ds_yr, zdir / f"{yr}.zarr")
+
+    closed_stores = 0
+    orig_open_v3 = __import__("masharikiweather.extract.apis.imerg", fromlist=["_open_zarr_v3_first"])._open_zarr_v3_first
+
+    def _tracked_open(p: Path, **kw: Any) -> xr.Dataset:
+        ds_part = orig_open_v3(p, **kw)
+        prev_close = getattr(ds_part, "_close", None)
+
+        def _count_close() -> None:
+            nonlocal closed_stores
+            closed_stores += 1
+            if callable(prev_close):
+                prev_close()
+
+        ds_part.set_close(_count_close)
+        return ds_part
+
+    with patch("masharikiweather.extract.apis.imerg._open_zarr_v3_first", side_effect=_tracked_open):
+        ds_multi = open_imerg_zarr(zdir, "2022-12-31", "2023-12-31", variables=["precipitation"])
+        assert ds_multi.sizes["time"] == 4
+        ds_multi.close()
+    assert closed_stores == 2
+
+    # 3. Failing variable resolution in open_imerg_zarr still closes opened stores
+    closed_stores = 0
+    with patch("masharikiweather.extract.apis.imerg._open_zarr_v3_first", side_effect=_tracked_open):
+        with pytest.raises(VariableNotAvailableError):
+            open_imerg_zarr(zdir, "2022-12-31", "2023-12-31", variables=["nonexistent_var"])
+    assert closed_stores == 1

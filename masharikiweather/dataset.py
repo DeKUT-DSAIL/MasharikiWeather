@@ -42,6 +42,7 @@ from .extract.apis.resilience import (
     atomic_write_file,
     compute_missing_zarr_windows,
     inspect_zarr_coverage,
+    retry_with_backoff,
 )
 from .rechunker import DEFAULT_TIME_CHUNKS, get_zarr_encoding, rechunk_dataset
 
@@ -2007,6 +2008,58 @@ class MasharikiWeatherDataset:
             self.stations_table = pd.DataFrame()
             self.parameters_table = pd.DataFrame()
 
+    def _normalize_opened_gridded_dataset(self, ds: Optional[xr.Dataset]) -> Optional[xr.Dataset]:
+        """
+        Enforce WGS 84 coordinate compliance (``[0, 360) -> [-180, 180]``, ascending
+        lat/lon, ``(y, x)`` normalization) on gridded stores opened by
+        ``_open_zipped_zarr`` and ``_open_gridded_zarr``, preserving ``ds._close``.
+        """
+        if ds is None:
+            return None
+
+        def _chain_close(target: Optional[xr.Dataset]) -> Optional[xr.Dataset]:
+            if target is not None and target is not ds and hasattr(target, "set_close"):
+                prev_close = getattr(target, "_close", None)
+
+                def _close_chained() -> None:
+                    try:
+                        if callable(prev_close):
+                            prev_close()
+                    finally:
+                        try:
+                            ds.close()
+                        except Exception:
+                            pass
+
+                target.set_close(_close_chained)
+            return target
+
+        try:
+            lat_dim, lon_dim = find_spatial_dimensions(ds)
+            if lat_dim is None or lon_dim is None:
+                return _chain_close(self._standardize_coordinates(ds))
+
+            needs_name_std = lat_dim not in ("lat", "latitude") or lon_dim not in ("lon", "longitude")
+            try:
+                std = enforce_wgs84_crs(
+                    ds,
+                    standardize_names=needs_name_std,
+                    wrap_lon_to_180=True,
+                    sort_coords=True,
+                )
+                if "spatial_ref" in std.data_vars:
+                    std = std.set_coords("spatial_ref")
+                return _chain_close(std)
+            except Exception as exc:
+                logger.debug("Falling back to coordinate orientation check: %s", exc)
+                return _chain_close(self._standardize_coordinates(ds))
+        except BaseException:
+            try:
+                ds.close()
+            except Exception:
+                pass
+            raise
+
     def _open_zipped_zarr(self, rel_path: str, lazy: bool = True) -> Optional[xr.Dataset]:
         """
         Open a zipped Zarr dataset from Hugging Face or local path, ensuring
@@ -2026,22 +2079,22 @@ class MasharikiWeatherDataset:
 
         def _attach_close_hook(ds_obj: xr.Dataset, *handles: Any) -> xr.Dataset:
             prev_close = getattr(ds_obj, "_close", None)
+            extra_handles = [h for h in handles if h is not None and h is not ds_obj]
 
             def _close_all() -> None:
                 try:
                     if callable(prev_close):
                         prev_close()
                 finally:
-                    for h in handles:
-                        if h is not None:
-                            try:
-                                if hasattr(h, "close"):
-                                    h.close()
-                                fs_obj = getattr(h, "fs", None)
-                                if fs_obj is not None and hasattr(fs_obj, "close"):
-                                    fs_obj.close()
-                            except Exception:
-                                pass
+                    for h in extra_handles:
+                        try:
+                            if hasattr(h, "close"):
+                                h.close()
+                            fs_obj = getattr(h, "fs", None)
+                            if fs_obj is not None and hasattr(fs_obj, "close"):
+                                fs_obj.close()
+                        except Exception:
+                            pass
 
             if hasattr(ds_obj, "set_close"):
                 ds_obj.set_close(_close_all)
@@ -2068,12 +2121,13 @@ class MasharikiWeatherDataset:
                 ds = _open_zarr_mapper(zip_mapper, chunks)
                 if not lazy:
                     ds = ds.load()
-                std_ds = self._standardize_coordinates(ds)
+                std_ds = self._normalize_opened_gridded_dataset(ds)
+                assert std_ds is not None
                 if not lazy:
                     _attach_close_hook(ds, zip_mapper)
                     ds.close()
                     return std_ds
-                return _attach_close_hook(std_ds, zip_mapper)
+                return _attach_close_hook(std_ds, ds, zip_mapper)
             except Exception:
                 if ds is not None:
                     try:
@@ -2107,7 +2161,7 @@ class MasharikiWeatherDataset:
             ds = _open_zarr_mapper(zip_mapper, chunks)
             if not lazy:
                 ds = ds.load()
-                std_ds = self._standardize_coordinates(ds)
+                std_ds = self._normalize_opened_gridded_dataset(ds)
                 try:
                     ds.close()
                 finally:
@@ -2123,8 +2177,9 @@ class MasharikiWeatherDataset:
                                 pass
                 return std_ds
 
-            std_ds = self._standardize_coordinates(ds)
-            _attach_close_hook(std_ds, zip_mapper, remote_file)
+            std_ds = self._normalize_opened_gridded_dataset(ds)
+            assert std_ds is not None
+            _attach_close_hook(std_ds, ds, zip_mapper, remote_file)
             remote_file = None
             zip_mapper = None
             return std_ds
@@ -2184,7 +2239,7 @@ class MasharikiWeatherDataset:
         # 1. Prioritize Daily Optimized Tier (O(1) Fetch)
         if os.path.exists(optimized_path):
             ds = _open_zarr_any_version(optimized_path, {} if lazy else None)
-            return self._standardize_coordinates(ds)
+            return self._normalize_opened_gridded_dataset(ds)
 
         # 2. Check Raw Download Tier
         if os.path.exists(local_path):
@@ -2213,10 +2268,10 @@ class MasharikiWeatherDataset:
 
             if os.path.exists(local_path):
                 ds = _open_zarr_any_version(local_path, {} if lazy else None)
-                return self._standardize_coordinates(ds)
+                return self._normalize_opened_gridded_dataset(ds)
             if os.path.exists(optimized_path):
                 ds = _open_zarr_any_version(optimized_path, {} if lazy else None)
-                return self._standardize_coordinates(ds)
+                return self._normalize_opened_gridded_dataset(ds)
 
         # 3. Fallback to Hugging Face lazy streaming pipeline if enabled
         if getattr(self, "use_hf", False) and self.fs is not None:
@@ -3078,9 +3133,17 @@ class MasharikiWeatherDataset:
                             continue
 
                         def _download_nc(tmp_path: Path, src_uri: str = hf_nc_path) -> None:
-                            self.fs.get(src_uri, str(tmp_path))
-                            if not tmp_path.exists() or tmp_path.stat().st_size == 0:
-                                raise IOError(f"Downloaded empty topography file from {src_uri}")
+                            def _do_get() -> None:
+                                self.fs.get(src_uri, str(tmp_path))
+                                if not tmp_path.exists() or tmp_path.stat().st_size == 0:
+                                    raise IOError(f"Downloaded empty topography file from {src_uri}")
+
+                            retry_with_backoff(
+                                _do_get,
+                                max_retries=2,
+                                base_delay=0.05,
+                                retry_on=(ConnectionError, TimeoutError, OSError),
+                            )
 
                         atomic_write_file(_download_nc, local_dest)
                         ds_cand = _open_local_nc(local_dest)

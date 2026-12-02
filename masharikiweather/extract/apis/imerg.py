@@ -11,7 +11,6 @@ unit harmonization, and atomic local Zarr group compilation.
 from __future__ import annotations
 
 import calendar
-import contextlib
 import gc
 import json
 import logging
@@ -24,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -42,12 +41,14 @@ from .base import (
 from .credentials import CredentialsError, CredentialsManager
 from .registry import SourceRegistry, SourceSpec, register_source
 from .resilience import (
+    DEFAULT_EARTHACCESS_TIMEOUT,
     ExtractionEstimate,
     _open_zarr_v3_first,
     append_to_zarr,
     atomic_write_zarr,
     clamp_max_workers,
     compute_missing_zarr_windows,
+    earthaccess_timeout_scope,
     get_available_memory_mb,
     inspect_zarr_coverage,
     retry_with_backoff,
@@ -72,7 +73,7 @@ SKIP_VARS: Set[str] = {
 }
 DEFAULT_ZARR_CHUNKS: Dict[str, int] = {"time": 48, "lat": 100, "lon": 100}
 IMERG_RESUME_BBOX_TOLERANCE_DEG: float = 0.04
-DEFAULT_EARTHACCESS_TIMEOUT_SECONDS: float = 60.0
+DEFAULT_EARTHACCESS_TIMEOUT_SECONDS: float = DEFAULT_EARTHACCESS_TIMEOUT
 
 # NASA GPM IMERG Operational Transition (V07 to V08):
 # The IMERG V07 Final Run (GPM_3IMERGHH) operational data processing terminated
@@ -627,54 +628,18 @@ def _align_chunks_to_dataset(chunks: Dict[str, int], ds: xr.Dataset) -> Dict[str
     return aligned
 
 
-@contextlib.contextmanager
-def _earthaccess_timeout_scope(timeout: float) -> Iterator[None]:
-    """
-    Temporarily enforce an explicit default HTTP timeout on ``requests.Session``
-    calls executed within ``earthaccess`` search and download operations.
-    """
-    import requests
+def _list_hdf5_files(directory: Path) -> List[Path]:
+    """List HDF5 granule files in ``directory`` matching .HDF5/.H5 case-insensitively."""
+    if not directory.exists() or not directory.is_dir():
+        return []
+    return sorted(
+        p for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() in (".hdf5", ".h5")
+    )
 
-    orig_session_request = requests.Session.request
-    patched_sessions: List[Tuple[Any, Any]] = []
 
-    def _request_with_timeout(self_sess: requests.Session, method: str, url: str, **kwargs: Any) -> Any:
-        if kwargs.get("timeout") is None:
-            kwargs["timeout"] = timeout
-        return orig_session_request(self_sess, method, url, **kwargs)
-
-    requests.Session.request = _request_with_timeout  # type: ignore[method-assign]
-
-    try:
-        import earthaccess
-
-        for holder in (getattr(earthaccess, "__auth__", None), getattr(earthaccess, "__store__", None)):
-            if holder is None:
-                continue
-            for attr_name in ("_session", "_requests_session", "session"):
-                sess = getattr(holder, attr_name, None)
-                if sess is not None and hasattr(sess, "request") and callable(sess.request):
-                    orig_bound = sess.request
-                    patched_sessions.append((sess, orig_bound))
-
-                    def _bound_req(*args: Any, _orig: Any = orig_bound, **kwargs: Any) -> Any:
-                        if kwargs.get("timeout") is None:
-                            kwargs["timeout"] = timeout
-                        return _orig(*args, **kwargs)
-
-                    sess.request = _bound_req
-    except Exception:
-        pass
-
-    try:
-        yield
-    finally:
-        requests.Session.request = orig_session_request  # type: ignore[method-assign]
-        for sess, orig_bound in patched_sessions:
-            try:
-                sess.request = orig_bound
-            except Exception:
-                pass
+# Alias to the thread-safe, refcounted timeout scope in resilience.py (MW-19)
+_earthaccess_timeout_scope = earthaccess_timeout_scope
 
 
 def _validate_downloaded_granules(
@@ -824,7 +789,7 @@ def _login_earthdata_non_interactive(
     if creds.get("token"):
         os.environ["EARTHDATA_TOKEN"] = str(creds["token"])
 
-    with _earthaccess_timeout_scope(timeout):
+    with earthaccess_timeout_scope(timeout):
         auth = earthaccess.login(strategy="environment")
         if not auth.authenticated:
             auth = earthaccess.login(strategy="netrc")
@@ -1020,32 +985,61 @@ def open_imerg_zarr(
     if not valid_stores:
         raise FileNotFoundError(f"No IMERG Zarr stores matching period {s_dt}..{e_dt} in {root}")
 
+    opened_stores: List[xr.Dataset] = []
     dsets: List[xr.Dataset] = []
-    for p in valid_stores:
-        ds_part = _open_zarr_v3_first(p, chunks={})
-        if variables:
-            resolved = resolve_imerg_variables(variables, ds_part.data_vars, strict=True)
-            keep_vars = list(resolved)
-            if "spatial_ref" in ds_part.data_vars and "spatial_ref" not in keep_vars:
-                keep_vars.append("spatial_ref")
-            ds_part = ds_part[keep_vars]
-        dsets.append(ds_part)
+    try:
+        for p in valid_stores:
+            raw_store = _open_zarr_v3_first(p, chunks={})
+            opened_stores.append(raw_store)
+            ds_part = raw_store
+            if variables:
+                resolved = resolve_imerg_variables(variables, ds_part.data_vars, strict=True)
+                keep_vars = list(resolved)
+                if "spatial_ref" in ds_part.data_vars and "spatial_ref" not in keep_vars:
+                    keep_vars.append("spatial_ref")
+                ds_part = ds_part[keep_vars]
+            dsets.append(ds_part)
 
-    if len(dsets) == 1:
-        combined = dsets[0]
-    else:
-        combined = xr.concat(
-            dsets,
-            dim="time",
-            data_vars="minimal",
-            coords="minimal",
-            compat="override",
-        )
-    combined = combined.sortby("time")
-    _, uniq_idx = np.unique(combined.time.values, return_index=True)
-    if len(uniq_idx) < combined.sizes["time"]:
-        combined = combined.isel(time=np.sort(uniq_idx))
-    return combined.sel(time=slice(s_dt, e_dt))
+        if len(dsets) == 1:
+            combined = dsets[0]
+        else:
+            combined = xr.concat(
+                dsets,
+                dim="time",
+                data_vars="minimal",
+                coords="minimal",
+                compat="override",
+            )
+        combined = combined.sortby("time")
+        _, uniq_idx = np.unique(combined.time.values, return_index=True)
+        if len(uniq_idx) < combined.sizes["time"]:
+            combined = combined.isel(time=np.sort(uniq_idx))
+        result_ds = combined.sel(time=slice(s_dt, e_dt))
+    except BaseException:
+        for raw_store in opened_stores:
+            try:
+                raw_store.close()
+            except Exception:
+                pass
+        raise
+
+    prev_close = getattr(result_ds, "_close", None)
+    distinct_sources = [raw_store for raw_store in opened_stores if raw_store is not result_ds]
+
+    def _close_all_stores() -> None:
+        try:
+            if callable(prev_close):
+                prev_close()
+        finally:
+            for raw_store in distinct_sources:
+                try:
+                    raw_store.close()
+                except Exception:
+                    pass
+
+    if hasattr(result_ds, "set_close"):
+        result_ds.set_close(_close_all_stores)
+    return result_ds
 
 
 IMERG_SPEC: SourceSpec = SourceRegistry.get("imerg")
@@ -1199,6 +1193,7 @@ class IMERGExtractor(BaseGriddedExtractor):
         monthly_windows = t_range.split_by_month()
         years_in_range = sorted({w_s.year for w_s, _ in monthly_windows})
         year_append_after: Dict[int, Optional[pd.Timestamp]] = {}
+        year_coverage: Dict[int, Any] = {}
         year_skip_download: Set[int] = set()
         year_rebuild: Set[int] = set()
 
@@ -1208,6 +1203,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                 cov = inspect_zarr_coverage(store_path, expected_freq=expected_freq)
                 if cov is None:
                     continue
+                year_coverage[yr] = cov
                 ex_min, ex_max, ex_vars, ex_bbox = cov
                 vars_ok = True
                 if variables is not None:
@@ -1308,24 +1304,25 @@ class IMERGExtractor(BaseGriddedExtractor):
                 month_dir.mkdir(parents=True, exist_ok=True)
 
                 if cache.is_done(month_key):
-                    cache.record_hit(month_key)
                     existing_files = _filter_granules_by_time(
-                        sorted(month_dir.glob("*.HDF5")),
+                        _list_hdf5_files(month_dir),
                         pd.Timestamp(win_start),
                         pd.Timestamp(win_end),
                         after_exclusive=append_after,
                     )
-                    result.files.extend(existing_files)
-                    discovered_total += len(existing_files)
-                    pbar.total = discovered_total
-                    pbar.set_postfix(month=month_key, cached=len(existing_files))
-                    pbar.update(len(existing_files))
-                    continue
+                    if existing_files or cache.get_status(month_key) == "empty":
+                        cache.record_hit(month_key)
+                        result.files.extend(existing_files)
+                        discovered_total += len(existing_files)
+                        pbar.total = discovered_total
+                        pbar.set_postfix(month=month_key, cached=len(existing_files))
+                        pbar.update(len(existing_files))
+                        continue
 
                 logger.info("Searching granules (%s): %s to %s", active_dataset, w_start_str, w_end_str)
                 try:
                     def _do_search() -> Any:
-                        with _earthaccess_timeout_scope(self.timeout):
+                        with earthaccess_timeout_scope(self.timeout):
                             return earthaccess.search_data(
                                 short_name=active_dataset,
                                 version=self.version,
@@ -1367,7 +1364,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                         granule_batch = granules[batch_start : batch_start + download_batch_size]
 
                         def _do_download_and_validate(b: Sequence[Any] = granule_batch) -> List[str]:
-                            with _earthaccess_timeout_scope(self.timeout):
+                            with earthaccess_timeout_scope(self.timeout):
                                 raw_dl = earthaccess.download(b, str(month_dir))
                             return _validate_downloaded_granules(raw_dl, expected_count=len(b))
 
@@ -1410,7 +1407,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                 append_after = year_append_after.get(y)
                 is_appending = append_after is not None and store_path.exists() and y not in year_rebuild
 
-                h5_files_for_year: List[Tuple[str, str]] = []
+                h5_candidates: List[Tuple[pd.Timestamp, str, str]] = []
                 for win_start in month_starts:
                     m = win_start.month
                     active_dataset = IMERG_LATE_RUN_NAME if win_start >= IMERG_TRANSITION_DATE else self.dataset_name
@@ -1420,13 +1417,24 @@ class IMERGExtractor(BaseGriddedExtractor):
                         m_dir = self.output_dir / self.dataset_name / str(y) / f"{m:02d}"
                     if m_dir.exists():
                         filtered = _filter_granules_by_time(
-                            sorted(m_dir.glob("*.HDF5")),
+                            _list_hdf5_files(m_dir),
                             yr_start,
                             yr_end,
                             after_exclusive=append_after if is_appending else None,
                         )
                         for fp in filtered:
-                            h5_files_for_year.append((fp, run_type))
+                            g_ts = _parse_imerg_granule_timestamp(fp, fallback_to_header=True)
+                            if g_ts is not None:
+                                h5_candidates.append((g_ts, fp, run_type))
+
+                # Sort chronologically and pre-deduplicate granule timestamps across months/runs (MW-33)
+                h5_candidates.sort(key=lambda item: (item[0], item[1]))
+                seen_file_timestamps: Set[pd.Timestamp] = set()
+                h5_files_for_year: List[Tuple[str, str]] = []
+                for g_ts, fp, run_type in h5_candidates:
+                    if g_ts not in seen_file_timestamps:
+                        seen_file_timestamps.add(g_ts)
+                        h5_files_for_year.append((fp, run_type))
 
                 if not h5_files_for_year:
                     if store_path.exists():
@@ -1448,6 +1456,11 @@ class IMERGExtractor(BaseGriddedExtractor):
                     wrote_any = False
                     decode_errors: List[str] = []
                     decode_lock = threading.Lock()
+                    seen_written_times: Set[pd.Timestamp] = set()
+                    if is_appending and y in year_coverage:
+                        cov_ts = getattr(year_coverage[y], "timestamps", None)
+                        if cov_ts is not None:
+                            seen_written_times.update(pd.Timestamp(t) for t in cov_ts)
 
                     def _decode_item(item: Tuple[str, str]) -> Optional[xr.Dataset]:
                         h5_p, _ = item
@@ -1502,11 +1515,23 @@ class IMERGExtractor(BaseGriddedExtractor):
                         if len(uniq_idx) < combined.sizes["time"]:
                             combined = combined.isel(time=np.sort(uniq_idx))
                         combined = combined.sortby("time").sel(time=slice(yr_start, yr_end))
+                        if combined.sizes.get("time", 0) > 0 and seen_written_times:
+                            batch_times = [parse_utc_naive(t) for t in combined.time.values]
+                            keep_idx = [i for i, bt in enumerate(batch_times) if bt not in seen_written_times]
+                            if not keep_idx:
+                                for ds_one in dsets:
+                                    ds_one.close()
+                                combined.close()
+                                continue
+                            if len(keep_idx) < len(batch_times):
+                                combined = combined.isel(time=keep_idx)
                         if combined.sizes.get("time", 0) == 0:
                             for ds_one in dsets:
                                 ds_one.close()
                             combined.close()
                             continue
+
+                        batch_written_times = [parse_utc_naive(t) for t in combined.time.values]
 
                         combined.attrs["source_run"] = batch_run_type
                         combined.attrs["transition_boundary"] = "2025-11-01"
@@ -1534,6 +1559,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                                 chunks=aligned_chunks,
                             )
                         wrote_any = True
+                        seen_written_times.update(batch_written_times)
 
                         for ds_one in dsets:
                             ds_one.close()
@@ -1544,7 +1570,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                     if not wrote_any:
                         if tmp_store_path is not None and tmp_store_path.exists():
                             shutil.rmtree(tmp_store_path, ignore_errors=True)
-                        if not is_appending:
+                        if not is_appending or decode_errors:
                             err_detail = decode_errors[0] if decode_errors else "No granules within temporal bounds."
                             raise RuntimeError(
                                 f"Failed to compile any IMERG granules for {y}: {err_detail}"

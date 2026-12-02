@@ -651,6 +651,67 @@ class TestTopographyRemediationContracts:
             assert opened is not None
             opened.close()
 
+    def test_open_gridded_and_zipped_zarr_wgs84_and_handle_closure(self, tmp_path: Path) -> None:
+        """Verify _open_gridded_zarr and _open_zipped_zarr wrap [0, 360) -> [-180, 180], normalize (y, x), try v3 first, and close handles."""
+        import zipfile
+
+        # 1. _open_gridded_zarr with [0, 360) longitudes and descending latitudes
+        raw_zarr_dir = tmp_path / "gridded" / "era5" / "2023.zarr"
+        raw_zarr_dir.parent.mkdir(parents=True, exist_ok=True)
+        ds_360 = xr.Dataset(
+            data_vars={"2m_temperature": (["time", "lat", "lon"], np.ones((2, 2, 3), dtype=np.float32) * 20.0)},
+            coords={
+                "time": pd.date_range("2023-01-01", periods=2, freq="h"),
+                "lat": [5.0, -5.0],
+                "lon": [350.0, 0.0, 10.0],
+            },
+        )
+        ds_360.to_zarr(raw_zarr_dir, consolidated=False, zarr_format=3)
+
+        ds_obj = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs="tahmo", rechunk=False, use_hf=False)
+        gridded_closed = 0
+        orig_open_zarr = xr.open_zarr
+
+        def _tracked_open_zarr(*args: Any, **kwargs: Any) -> xr.Dataset:
+            ds_raw = orig_open_zarr(*args, **kwargs)
+            prev_c = getattr(ds_raw, "_close", None)
+
+            def _count_c() -> None:
+                nonlocal gridded_closed
+                gridded_closed += 1
+                if callable(prev_c):
+                    prev_c()
+
+            ds_raw.set_close(_count_c)
+            return ds_raw
+
+        with patch("masharikiweather.dataset.xr.open_zarr", side_effect=_tracked_open_zarr):
+            opened = ds_obj._open_gridded_zarr("era5", 2023, lazy=True)
+            assert opened is not None
+            assert callable(getattr(opened, "_close", None))
+            np.testing.assert_allclose(opened["lat"].values, [-5.0, 5.0])
+            np.testing.assert_allclose(opened["lon"].values, [-10.0, 0.0, 10.0])
+            assert "spatial_ref" not in opened.data_vars
+            opened.close()
+        assert gridded_closed == 1
+
+        # 2. _open_zipped_zarr with local zip archive normalizes [0, 360) and closes mapper cleanly
+        zip_path = tmp_path / "gridded" / "era5" / "2023.zarr.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for item in raw_zarr_dir.rglob("*"):
+                if item.is_file():
+                    zf.write(item, arcname=str(item.relative_to(raw_zarr_dir)))
+
+        gridded_closed = 0
+        with patch("masharikiweather.dataset.xr.open_zarr", side_effect=_tracked_open_zarr):
+            zipped_ds = ds_obj._open_zipped_zarr(str(zip_path), lazy=True)
+            assert zipped_ds is not None
+            assert callable(getattr(zipped_ds, "_close", None))
+            np.testing.assert_allclose(zipped_ds["lat"].values, [-5.0, 5.0])
+            np.testing.assert_allclose(zipped_ds["lon"].values, [-10.0, 0.0, 10.0])
+            zipped_ds.close()
+        assert gridded_closed == 1
+
 
 class TestRemoteHuggingFaceTopographyStreaming:
     """Verification of remote Hugging Face streaming for africa_topography.zarr."""

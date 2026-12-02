@@ -379,20 +379,49 @@ _PL_ONLY_VAR_IDENTIFIERS: Set[str] = (
     | {"q", "r", "rh", "t", "u", "v", "w", "clwc", "ciwc", "pressure_level_temperature"}
 ) - {"geopotential", "z"}
 
-_ERA5_SUPPORTED_VARIABLES: Set[str] = (
+def _build_era5_supported_variables() -> Set[str]:
+    """Build complete ERA5 supported variable and alias set from SourceRegistry."""
+    supported: Set[str] = (
+        set(DEFAULT_SINGLE_LEVEL_FIELDS)
+        | set(DEFAULT_PRESSURE_LEVEL_FIELDS)
+        | set(DEFAULT_WAVE_FIELDS)
+        | set(ERA5_CDS_SHORT_TO_CANONICAL.keys())
+        | set(ERA5_CDS_SHORT_TO_CANONICAL.values())
+        | {
+            "wind_speed_of_gust",
+            "soil_moisture",
+            "soil_temperature",
+            "pressure_level_temperature",
+            "sea_ice_area_fraction",
+            "ci",
+        }
+    )
+    if SourceRegistry.has("era5"):
+        spec = SourceRegistry.get("era5")
+        for key, var_spec in spec.variables.items():
+            for token in (key, var_spec.canonical_name, *var_spec.aliases):
+                cleaned = str(token).strip()
+                if cleaned:
+                    supported.add(cleaned)
+                    supported.add(cleaned.lower())
+    return supported
+
+
+_ERA5_SUPPORTED_VARIABLES: Set[str] = _build_era5_supported_variables()
+
+
+_REGISTRY_CANON_TO_ERA5: Dict[str, str] = {
+    "pressure_level_temperature": "temperature",
+    "soil_moisture": "volumetric_soil_water_layer_1",
+    "soil_temperature": "soil_temperature_level_1",
+    "wind_speed_of_gust": "10m_wind_gust_since_previous_post_processing",
+}
+
+
+_ERA5_NATIVE_CANONICAL_FIELDS: Set[str] = (
     set(DEFAULT_SINGLE_LEVEL_FIELDS)
     | set(DEFAULT_PRESSURE_LEVEL_FIELDS)
     | set(DEFAULT_WAVE_FIELDS)
-    | set(ERA5_CDS_SHORT_TO_CANONICAL.keys())
-    | set(ERA5_CDS_SHORT_TO_CANONICAL.values())
-    | {
-        "wind_speed_of_gust",
-        "soil_moisture",
-        "soil_temperature",
-        "pressure_level_temperature",
-        "sea_ice_area_fraction",
-        "ci",
-    }
 )
 
 
@@ -416,14 +445,18 @@ def canonicalize_era5_variable(var: str) -> str:
     low = cleaned.lower()
     if low in ERA5_CDS_SHORT_TO_CANONICAL:
         return ERA5_CDS_SHORT_TO_CANONICAL[low]
-    if low == "pressure_level_temperature":
-        return "temperature"
-    if low == "soil_moisture":
-        return "volumetric_soil_water_layer_1"
-    if low == "soil_temperature":
-        return "soil_temperature_level_1"
-    if low == "wind_speed_of_gust":
-        return "10m_wind_gust_since_previous_post_processing"
+    if low in _ERA5_NATIVE_CANONICAL_FIELDS:
+        return low
+    if low in _REGISTRY_CANON_TO_ERA5:
+        return _REGISTRY_CANON_TO_ERA5[low]
+    if SourceRegistry.has("era5"):
+        try:
+            resolved_spec = SourceRegistry.resolve_variable("era5", cleaned)
+        except Exception:
+            resolved_spec = None
+        if resolved_spec is not None:
+            canon_name = resolved_spec.canonical_name
+            return _REGISTRY_CANON_TO_ERA5.get(canon_name, canon_name)
     return cleaned
 
 
@@ -1081,7 +1114,8 @@ def _open_single_era5_grib(path: Path, **kwargs: Any) -> xr.Dataset:
     else:
         merged = sub_ds[0] if len(sub_ds) == 1 else xr.merge(sub_ds, compat="override")
 
-    return _normalize_era5_coords_and_time(merged)
+    normalized = _normalize_era5_coords_and_time(merged)
+    return _attach_composite_close(normalized, sub_ds)
 
 
 def open_era5_grib(
@@ -1133,16 +1167,26 @@ def open_era5_grib(
         else:
             expanded_files.append(fpath)
 
-    datasets = [_open_single_era5_grib(f, **kwargs) for f in expanded_files]
-    combined = _merge_era5_datasets(datasets)
+    datasets: List[xr.Dataset] = []
+    try:
+        for f in expanded_files:
+            datasets.append(_open_single_era5_grib(f, **kwargs))
+        combined = _merge_era5_datasets(datasets)
 
-    if harmonize:
-        combined = harmonize_era5_dataset(combined, to_canonical=True)
+        if harmonize:
+            combined = harmonize_era5_dataset(combined, to_canonical=True)
 
-    if find_spatial_dimensions(combined) != (None, None):
-        combined = enforce_wgs84_crs(combined, standardize_names=False, wrap_lon_to_180=True, sort_coords=True)
+        if find_spatial_dimensions(combined) != (None, None):
+            combined = enforce_wgs84_crs(combined, standardize_names=False, wrap_lon_to_180=True, sort_coords=True)
 
-    return combined
+        return _attach_composite_close(combined, datasets)
+    except BaseException:
+        for src in datasets:
+            try:
+                src.close()
+            except Exception:
+                pass
+        raise
 
 
 def _open_single_era5_netcdf(path: Path, **kwargs: Any) -> xr.Dataset:
@@ -1162,36 +1206,74 @@ def _open_single_era5_netcdf(path: Path, **kwargs: Any) -> xr.Dataset:
             f"Failed opening NetCDF file {path} with available engines ({'; '.join(engine_errors)})."
         )
 
-    return _normalize_era5_coords_and_time(ds)
+    try:
+        normalized = _normalize_era5_coords_and_time(ds)
+    except BaseException:
+        try:
+            ds.close()
+        except Exception:
+            pass
+        raise
+    return _attach_composite_close(normalized, [ds])
+
+
+def _attach_composite_close(target: xr.Dataset, sources: Sequence[xr.Dataset]) -> xr.Dataset:
+    """Attach a close callback to ``target`` that closes ``target`` and all ``sources``."""
+    prev_close = getattr(target, "_close", None)
+    distinct_sources = [src for src in sources if src is not target]
+
+    def _close_all() -> None:
+        try:
+            if callable(prev_close):
+                prev_close()
+        finally:
+            for src in distinct_sources:
+                try:
+                    src.close()
+                except Exception:
+                    pass
+
+    if hasattr(target, "set_close"):
+        target.set_close(_close_all)
+    return target
 
 
 def _merge_era5_datasets(datasets: Sequence[xr.Dataset]) -> xr.Dataset:
     """Merge and concatenate normalized ERA5 datasets along ``time`` without duplicate timestamps."""
-    if len(datasets) == 1:
-        combined = datasets[0]
-    else:
-        sample_vars = set(datasets[0].data_vars)
-        same_vars = all(set(d.data_vars) == sample_vars for d in datasets)
-        if same_vars and "time" in datasets[0].dims:
-            combined = xr.concat(list(datasets), dim="time", coords="minimal", compat="override")
+    try:
+        if len(datasets) == 1:
+            combined = datasets[0]
         else:
-            grouped: Dict[Tuple[str, ...], List[xr.Dataset]] = {}
-            for d in datasets:
-                key = tuple(sorted(str(v) for v in d.data_vars))
-                grouped.setdefault(key, []).append(d)
-            merged_groups: List[xr.Dataset] = []
-            for group_ds in grouped.values():
-                if len(group_ds) == 1:
-                    merged_groups.append(group_ds[0])
-                elif "time" in group_ds[0].dims:
-                    merged_groups.append(
-                        xr.concat(group_ds, dim="time", coords="minimal", compat="override")
-                    )
-                else:
-                    merged_groups.append(xr.merge(group_ds, compat="override"))
-            combined = merged_groups[0] if len(merged_groups) == 1 else xr.merge(merged_groups, compat="override")
+            sample_vars = set(datasets[0].data_vars)
+            same_vars = all(set(d.data_vars) == sample_vars for d in datasets)
+            if same_vars and "time" in datasets[0].dims:
+                combined = xr.concat(list(datasets), dim="time", coords="minimal", compat="override")
+            else:
+                grouped: Dict[Tuple[str, ...], List[xr.Dataset]] = {}
+                for d in datasets:
+                    key = tuple(sorted(str(v) for v in d.data_vars))
+                    grouped.setdefault(key, []).append(d)
+                merged_groups: List[xr.Dataset] = []
+                for group_ds in grouped.values():
+                    if len(group_ds) == 1:
+                        merged_groups.append(group_ds[0])
+                    elif "time" in group_ds[0].dims:
+                        merged_groups.append(
+                            xr.concat(group_ds, dim="time", coords="minimal", compat="override")
+                        )
+                    else:
+                        merged_groups.append(xr.merge(group_ds, compat="override"))
+                combined = merged_groups[0] if len(merged_groups) == 1 else xr.merge(merged_groups, compat="override")
 
-    return _normalize_era5_coords_and_time(combined)
+        normalized = _normalize_era5_coords_and_time(combined)
+        return _attach_composite_close(normalized, datasets)
+    except BaseException:
+        for src in datasets:
+            try:
+                src.close()
+            except Exception:
+                pass
+        raise
 
 
 def open_era5_netcdf(
@@ -1236,16 +1318,26 @@ def open_era5_netcdf(
         else:
             expanded_files.append(fpath)
 
-    datasets = [_open_single_era5_netcdf(f, **kwargs) for f in expanded_files]
-    combined = _merge_era5_datasets(datasets)
+    datasets: List[xr.Dataset] = []
+    try:
+        for f in expanded_files:
+            datasets.append(_open_single_era5_netcdf(f, **kwargs))
+        combined = _merge_era5_datasets(datasets)
 
-    if harmonize:
-        combined = harmonize_era5_dataset(combined, to_canonical=True)
+        if harmonize:
+            combined = harmonize_era5_dataset(combined, to_canonical=True)
 
-    if find_spatial_dimensions(combined) != (None, None):
-        combined = enforce_wgs84_crs(combined, standardize_names=False, wrap_lon_to_180=True, sort_coords=True)
+        if find_spatial_dimensions(combined) != (None, None):
+            combined = enforce_wgs84_crs(combined, standardize_names=False, wrap_lon_to_180=True, sort_coords=True)
 
-    return combined
+        return _attach_composite_close(combined, datasets)
+    except BaseException:
+        for src in datasets:
+            try:
+                src.close()
+            except Exception:
+                pass
+        raise
 
 
 @register_source(SourceRegistry.get("era5"), overwrite=True)
@@ -1341,7 +1433,7 @@ class ERA5Extractor(BaseGriddedExtractor):
         """
         try:
             s_dt, e_dt = parse_date_bounds(start_date, end_date, inclusive_date_only=True, hourly_end=True)
-            now_dt = pd.Timestamp.utcnow().tz_localize(None)
+            now_dt = pd.Timestamp.now("UTC").tz_localize(None)
             if s_dt < pd.Timestamp("1940-01-01") or e_dt > now_dt:
                 return False
 
@@ -1415,13 +1507,14 @@ class ERA5Extractor(BaseGriddedExtractor):
         if "time" in out.dims and out.sizes.get("time", 0) > 0 and "time" in out.coords:
             out = out.sel(time=slice(s_dt, e_dt))
 
-        if bbox is not None and find_spatial_dimensions(out) != (None, None):
-            out = slice_bbox_lon_aware(out, bbox=bbox, lat_dim="lat", lon_dim="lon")
+        lat_dim_cur, lon_dim_cur = find_spatial_dimensions(out)
+        if bbox is not None and lat_dim_cur is not None and lon_dim_cur is not None:
+            out = slice_bbox_lon_aware(out, bbox=bbox, lat_dim=lat_dim_cur, lon_dim=lon_dim_cur)
 
         if find_spatial_dimensions(out) != (None, None):
             out = enforce_wgs84_crs(out, standardize_names=False, wrap_lon_to_180=True, sort_coords=True)
 
-        return out
+        return _attach_composite_close(out, [ds])
 
     def _extract_google_arco_slice(
         self,
@@ -2347,9 +2440,10 @@ class ERA5Extractor(BaseGriddedExtractor):
 
         effective_zarr_name = zarr_name or f"{s_dt.year}.zarr"
         append_existing_zarr = False
+        zarr_needs_rebuild = False
         if save_zarr and resume and not overwrite:
             existing_zarr_path = self.output_dir / effective_zarr_name
-            cov = inspect_zarr_coverage(existing_zarr_path, expected_freq="1h")
+            cov = inspect_zarr_coverage(existing_zarr_path)
             if cov is not None:
                 ex_min, ex_max, ex_vars, ex_bbox = cov
                 vars_ok = True
@@ -2359,10 +2453,16 @@ class ERA5Extractor(BaseGriddedExtractor):
                     and not (isinstance(norm_vars, list) and "all" in norm_vars)
                 ):
                     for req_v in norm_vars:
-                        cands = get_era5_variable_candidates(req_v)
-                        if not any(c in ex_vars for c in cands):
-                            vars_ok = False
-                            break
+                        if harmonize:
+                            expected_canon = canonicalize_era5_variable(req_v)
+                            if expected_canon not in ex_vars:
+                                vars_ok = False
+                                break
+                        else:
+                            cands = get_era5_variable_candidates(req_v)
+                            if not any(c in ex_vars for c in cands):
+                                vars_ok = False
+                                break
                 bbox_ok = (
                     ex_bbox is None
                     or (
@@ -2373,7 +2473,12 @@ class ERA5Extractor(BaseGriddedExtractor):
                     )
                 )
                 if vars_ok and bbox_ok:
-                    deltas, needs_rebuild = compute_missing_zarr_windows(s_dt, e_dt, coverage=cov)
+                    deltas, needs_rebuild = compute_missing_zarr_windows(
+                        s_dt,
+                        e_dt,
+                        coverage=cov,
+                        freq=cov.freq or "1h",
+                    )
                     if not needs_rebuild and not deltas:
                         logger.info("Yearly ERA5 Zarr already covers requested period: %s", existing_zarr_path)
                         return existing_zarr_path
@@ -2382,6 +2487,10 @@ class ERA5Extractor(BaseGriddedExtractor):
                         s_str = s_dt.strftime("%Y%m%d")
                         e_str = e_dt.strftime("%Y%m%d")
                         append_existing_zarr = True
+                    else:
+                        zarr_needs_rebuild = True
+                else:
+                    zarr_needs_rebuild = True
 
         effective_data_format = (data_format or self.data_format or "netcdf4").lower().strip()
         effective_chunking = chunking or self.chunking
@@ -2421,7 +2530,7 @@ class ERA5Extractor(BaseGriddedExtractor):
         )
 
         if cache is not None:
-            if save_zarr and cache.is_done("zarr_output"):
+            if save_zarr and not zarr_needs_rebuild and not append_existing_zarr and cache.is_done("zarr_output"):
                 marker_path = cache.get_path("zarr_output")
                 if marker_path is not None and marker_path.is_file():
                     target_zarr = Path(marker_path.read_text(encoding="utf-8").strip())
@@ -2545,6 +2654,10 @@ class ERA5Extractor(BaseGriddedExtractor):
                                 ds_chunk.close()
                             gc.collect()
                         if is_staged:
+                            if not write_target.exists():
+                                raise RuntimeError(
+                                    f"No ERA5 timesteps fell within requested period [{s_dt}, {e_dt}] for {zarr_path.name}."
+                                )
                             if zarr_path.exists():
                                 backup_zarr = zarr_path.parent / f"{zarr_path.name}.{uuid.uuid4().hex}.bak.zarr"
                                 os.replace(zarr_path, backup_zarr)
@@ -2581,14 +2694,16 @@ class ERA5Extractor(BaseGriddedExtractor):
                             w_hi = min(e_dt, day_start + pd.Timedelta(hours=23, minutes=59, seconds=59))
                             if w_lo > w_hi:
                                 continue
+                            raw_opened_parts: List[xr.Dataset] = []
                             opened_parts: List[xr.Dataset] = []
                             try:
                                 for entries in stream_groups.values():
                                     overlapping = [p for t_lo, t_hi, p in entries if t_lo <= w_hi and t_hi >= w_lo]
                                     if not overlapping:
                                         continue
-                                    ds_part = opener(overlapping, harmonize=harmonize)
-                                    ds_part = self._clip_and_standardize_output(ds_part, box, w_lo, w_hi)
+                                    raw_part = opener(overlapping, harmonize=harmonize)
+                                    raw_opened_parts.append(raw_part)
+                                    ds_part = self._clip_and_standardize_output(raw_part, box, w_lo, w_hi)
                                     if ds_part.sizes.get("time", 0) > 0:
                                         opened_parts.append(ds_part)
                                     else:
@@ -2607,9 +2722,15 @@ class ERA5Extractor(BaseGriddedExtractor):
                             finally:
                                 for p_ds in opened_parts:
                                     p_ds.close()
+                                for raw_ds_part in raw_opened_parts:
+                                    raw_ds_part.close()
                             gc.collect()
 
                         if is_staged:
+                            if not write_target.exists():
+                                raise RuntimeError(
+                                    f"No ERA5 timesteps fell within requested period [{s_dt}, {e_dt}] for {zarr_path.name}."
+                                )
                             if zarr_path.exists():
                                 backup_zarr = zarr_path.parent / f"{zarr_path.name}.{uuid.uuid4().hex}.bak.zarr"
                                 os.replace(zarr_path, backup_zarr)

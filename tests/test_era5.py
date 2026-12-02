@@ -491,19 +491,23 @@ def test_era5_harmonize_flag_and_subday_clipping_and_cache_keys(tmp_path: Path) 
         # harmonize=False retains raw K and m
         np.testing.assert_allclose(sub["2t"].values, 300.15, atol=1e-4)
 
-    # Cache provenance distinguishes harmonize=True vs False and data_format
-    z_true = ext.extract(
-        start_date="2023-01-01",
-        end_date="2023-01-01",
-        bbox=SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=36.0, lon_max=37.0),
-        variables=["2m_temperature"],
-        save_zarr=True,
-        zarr_name="cache_test.zarr",
-        use_google_arco=True,
-        harmonize=True,
-        keep_cache=True,
-    )
+        # Cache provenance distinguishes harmonize=True vs False and data_format
+        z_true = ext.extract(
+            start_date="2023-01-01",
+            end_date="2023-01-01",
+            bbox=SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=36.0, lon_max=37.0),
+            variables=["2m_temperature"],
+            save_zarr=True,
+            zarr_name="cache_test.zarr",
+            use_google_arco=True,
+            harmonize=True,
+            keep_cache=True,
+        )
     assert Path(z_true).exists()
+    with xr.open_zarr(str(z_true), consolidated=False) as ds_written:
+        assert "2m_temperature" in ds_written.data_vars
+        np.testing.assert_allclose(ds_written["2m_temperature"].values, 27.0, atol=1e-4)
+        assert ds_written["2m_temperature"].attrs.get("units") == "degC"
     cache_a = ext.create_cache(
         tmp_path,
         request_params={"data_format": "netcdf4", "harmonize": True, "chunking": "geo", "stream": "sfc"},
@@ -513,3 +517,135 @@ def test_era5_harmonize_flag_and_subday_clipping_and_cache_keys(tmp_path: Path) 
         request_params={"data_format": "grib", "harmonize": False, "chunking": "time", "stream": "pl"},
     )
     assert cache_a.request_hash != cache_b.request_hash
+
+
+def test_era5_registry_aliases_and_subdaily_resume_and_handle_closure(tmp_path: Path) -> None:
+    """
+    Verify:
+    1. SourceRegistry ERA5 aliases ('temperature_2m', 'rain', 'eastward_wind', 'surface_air_pressure')
+       validate and canonicalize consistently across ERA5Extractor.
+    2. Sub-daily Zarr resume appends tail hours cleanly and rebuilds when an internal gap exists.
+    3. Multi-file open_era5_netcdf closes all underlying file handles on combined.close().
+    """
+    from masharikiweather.extract.apis.era5 import canonicalize_era5_variable
+    from masharikiweather.extract.apis.resilience import atomic_write_zarr, inspect_zarr_coverage
+
+    assert canonicalize_era5_variable("temperature") == "temperature"
+    assert canonicalize_era5_variable("temperature_2m") == "2m_temperature"
+    assert canonicalize_era5_variable("air_temperature") == "2m_temperature"
+    assert canonicalize_era5_variable("rain") == "total_precipitation"
+    assert canonicalize_era5_variable("eastward_wind") == "10m_u_component_of_wind"
+    assert canonicalize_era5_variable("surface_air_pressure") == "surface_pressure"
+
+    ext = ERA5Extractor(output_dir=tmp_path, use_google_arco=True, use_legacy=False)
+    valid_vars = ext.validate_variables(
+        ["temperature_2m", "rain", "eastward_wind", "surface_air_pressure"],
+        strict=True,
+    )
+    assert valid_vars.is_valid
+    assert len(valid_vars.valid_variables) == 4
+
+    # 2a. Sub-daily Zarr resume: existing 00:00..11:00 -> request 00:00..23:00 appends 12:00..23:00
+    box = SpatialBoundingBox(lat_min=0.0, lat_max=1.0, lon_min=36.0, lon_max=37.0)
+    t_am = pd.date_range("2023-01-01 00:00", "2023-01-01 11:00", freq="1h")
+    ds_am = xr.Dataset(
+        {"2m_temperature": (("time", "lat", "lon"), np.full((len(t_am), 2, 2), 20.0, dtype=np.float32), {"units": "degC"})},
+        coords={"time": t_am, "lat": [0.0, 1.0], "lon": [36.0, 37.0]},
+    )
+    atomic_write_zarr(ds_am, tmp_path / "resume_subday.zarr")
+
+    seen_slices: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+
+    def _fake_slice(bbox: Any, start_date: Any, end_date: Any, **kwargs: Any) -> xr.Dataset:
+        s_t = pd.Timestamp(start_date)
+        e_t = pd.Timestamp(end_date)
+        seen_slices.append((s_t, e_t))
+        ts = pd.date_range(s_t, e_t, freq="1h")
+        return xr.Dataset(
+            {"2m_temperature": (("time", "lat", "lon"), np.full((len(ts), 2, 2), 25.0, dtype=np.float32), {"units": "degC"})},
+            coords={"time": ts, "lat": [0.0, 1.0], "lon": [36.0, 37.0]},
+        )
+
+    with patch.object(ext, "_extract_google_arco_slice", side_effect=_fake_slice):
+        out_path = ext.extract(
+            start_date="2023-01-01",
+            end_date="2023-01-01",
+            bbox=box,
+            variables=["2m_temperature"],
+            save_zarr=True,
+            zarr_name="resume_subday.zarr",
+            use_google_arco=True,
+            resume=True,
+            show_progress=False,
+        )
+    assert out_path == tmp_path / "resume_subday.zarr"
+    assert seen_slices == [(pd.Timestamp("2023-01-01 12:00:00"), pd.Timestamp("2023-01-01 23:00:00"))]
+    cov = inspect_zarr_coverage(out_path, expected_freq="1h")
+    assert cov is not None
+    assert cov.min_time == pd.Timestamp("2023-01-01 00:00:00")
+    assert cov.max_time == pd.Timestamp("2023-01-01 23:00:00")
+    assert cov.internal_gaps == []
+
+    # 2b. Internal gap in existing Zarr forces full rebuild even if cache previously completed
+    t_gapped = pd.DatetimeIndex(
+        list(pd.date_range("2023-01-02 00:00", "2023-01-02 05:00", freq="1h"))
+        + list(pd.date_range("2023-01-02 12:00", "2023-01-02 23:00", freq="1h"))
+    )
+    ds_gap = xr.Dataset(
+        {"2m_temperature": (("time", "lat", "lon"), np.full((len(t_gapped), 2, 2), 20.0, dtype=np.float32), {"units": "degC"})},
+        coords={"time": t_gapped, "lat": [0.0, 1.0], "lon": [36.0, 37.0]},
+    )
+    atomic_write_zarr(ds_gap, tmp_path / "gap_rebuild.zarr")
+    seen_slices.clear()
+    with patch.object(ext, "_extract_google_arco_slice", side_effect=_fake_slice):
+        rebuilt_path = ext.extract(
+            start_date="2023-01-02",
+            end_date="2023-01-02",
+            bbox=box,
+            variables=["2m_temperature"],
+            save_zarr=True,
+            zarr_name="gap_rebuild.zarr",
+            use_google_arco=True,
+            resume=True,
+            show_progress=False,
+        )
+    assert seen_slices == [(pd.Timestamp("2023-01-02 00:00:00"), pd.Timestamp("2023-01-02 23:00:00"))]
+    cov_rebuilt = inspect_zarr_coverage(rebuilt_path, expected_freq="1h")
+    assert cov_rebuilt is not None
+    assert cov_rebuilt.internal_gaps == []
+    assert len(cov_rebuilt.timestamps) == 24
+
+    # 3. Multi-file open_era5_netcdf and _open_single_era5_netcdf preserve real NetCDF4 _close hooks
+    nc1 = tmp_path / "part1.nc"
+    nc2 = tmp_path / "part2.nc"
+    xr.Dataset(
+        {"t2m": (("valid_time", "latitude", "longitude"), np.full((2, 2, 2), 295.15, dtype=np.float32), {"units": "K"})},
+        coords={"valid_time": pd.date_range("2023-01-03 00:00", periods=2, freq="1h"), "latitude": [1.0, 0.0], "longitude": [36.0, 37.0]},
+    ).to_netcdf(nc1)
+    xr.Dataset(
+        {"t2m": (("valid_time", "latitude", "longitude"), np.full((2, 2, 2), 296.15, dtype=np.float32), {"units": "K"})},
+        coords={"valid_time": pd.date_range("2023-01-03 02:00", periods=2, freq="1h"), "latitude": [1.0, 0.0], "longitude": [36.0, 37.0]},
+    ).to_netcdf(nc2)
+
+    closed_count = 0
+    orig_open_lazy = __import__("masharikiweather.extract.apis.era5", fromlist=["_open_dataset_lazy"])._open_dataset_lazy
+
+    def _tracked_open_lazy(p_str: str, engine: Any = None, **kw: Any) -> xr.Dataset:
+        ds_raw = orig_open_lazy(p_str, engine=engine, **kw)
+        prev_close = getattr(ds_raw, "_close", None)
+        assert callable(prev_close)
+
+        def _counting_close() -> None:
+            nonlocal closed_count
+            closed_count += 1
+            prev_close()
+
+        ds_raw.set_close(_counting_close)
+        return ds_raw
+
+    with patch("masharikiweather.extract.apis.era5._open_dataset_lazy", side_effect=_tracked_open_lazy):
+        combined_nc = open_era5_netcdf([nc1, nc2], harmonize=True)
+        assert callable(getattr(combined_nc, "_close", None))
+        assert combined_nc.sizes["time"] == 4
+        combined_nc.close()
+    assert closed_count == 2
