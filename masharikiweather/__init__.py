@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.2.10"
+__version__ = "0.3.0"
 __author__ = "Teofilo Ligawa, Samuel Mbugua, James Muiru, Hilda Muthoni, Ciira wa Maina"
 __authors__ = [
     "Teofilo Ligawa",
