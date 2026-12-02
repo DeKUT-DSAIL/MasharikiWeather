@@ -25,7 +25,7 @@ from masharikiweather.dataset import (
     MasharikiWeatherDataset,
     canonicalize_variable_name,
 )
-from masharikiweather.extract.apis.base import KENYA_BBOX, BaseStationExtractor
+from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX, KENYA_BBOX, BaseStationExtractor
 from masharikiweather.extract.apis.credentials import CredentialsError
 from masharikiweather.extract.apis.registry import SourceRegistry
 from masharikiweather.extract.apis.resilience import ExtractionCache
@@ -34,8 +34,14 @@ from masharikiweather.extract.apis.tahmo import (
     SENSOR_COL_PATTERN,
     TAHMO_CANONICAL_TO_SHORT,
     TAHMO_SHORT_TO_CANONICAL,
+    TAHMO_SPEC,
     TAHMOExtractor,
+    _build_tahmo_source_spec,
+    _get_tahmo_aggregation,
     _split_sensor_column,
+    _to_utc_naive_series,
+    canonicalize_tahmo_variable,
+    tahmo_canonical_to_short,
 )
 from masharikiweather.extract.apis.units import get_aggregation_method, resolve_variable_spec
 
@@ -429,12 +435,13 @@ class TestTahmoMetadata:
             assert phys_type in VALID_PHYSICAL_TYPES, f"Invalid physical_type '{phys_type}' for {code}"
             assert pd.notna(units) and len(str(units).strip()) > 0, f"Empty units for {code}"
 
-        # Verify bidirectional dictionary coverage
+        # Verify bidirectional dictionary coverage and SourceRegistry alignment
+        tahmo_reg_vars = SourceRegistry.get("tahmo").variables
         for code in EXPECTED_33_TAHMO_CODES:
             assert code in TAHMO_SHORT_TO_CANONICAL, f"Missing {code} in TAHMO_SHORT_TO_CANONICAL"
             canon_name = TAHMO_SHORT_TO_CANONICAL[code]
             assert canon_name in TAHMO_CANONICAL_TO_SHORT, f"Missing {canon_name} in TAHMO_CANONICAL_TO_SHORT"
-            assert canon_name in CANONICAL_VARIABLE_METADATA, f"Missing {canon_name} in CANONICAL_VARIABLE_METADATA"
+            assert canon_name in tahmo_reg_vars, f"Missing {canon_name} in SourceRegistry tahmo catalog"
 
     def test_stations_parquet_topography_columns(self, tmp_path: Path) -> None:
         """
@@ -548,6 +555,9 @@ class TestTahmoPhase2Remediation:
         assert issubclass(TAHMOExtractor, BaseStationExtractor)
         assert SourceRegistry.resolve_extractor_class("tahmo") is TAHMOExtractor
         assert getattr(TAHMOExtractor, "source_spec").name == "tahmo"
+        assert TAHMO_SPEC is TAHMOExtractor.source_spec
+        assert TAHMO_SPEC is SourceRegistry.get("tahmo")
+        assert len(TAHMO_SPEC.variables) >= 33
 
         ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
         assert isinstance(ext, BaseStationExtractor)
@@ -868,7 +878,6 @@ class TestTahmoPhase2Remediation:
                 start_date="2023-01-01",
                 end_date="2023-01-10",
                 stations=["TA00001", "TA00002"],
-                variables=["te"],
                 generate_metadata=False,
                 show_progress=False,
             )
@@ -1042,4 +1051,524 @@ class TestTahmoPhase2Remediation:
         inst_df = pd.read_parquet(inst_p)
         assert inst_df["country"].iloc[0] is None
         assert pd.isna(inst_df["elevation"].iloc[0])
+
+    def test_tahmo_physical_deduplication_extract_semi_wide_and_zarr(self, tmp_path: Path) -> None:
+        """
+        Verify MW-33 physically conservative deduplication (sum with min_count=1 for
+        extensive precipitation, max for gust, mean for intensive temperature/rain_rate)
+        across _extract_station, _station_df_to_semi_wide, and _write_zarr_ordinal_slots.
+        """
+        assert _get_tahmo_aggregation("pr") == "sum"
+        assert _get_tahmo_aggregation("pr_S1") == "sum"
+        assert _get_tahmo_aggregation("wg") == "max"
+        assert _get_tahmo_aggregation("te") == "mean"
+        assert _get_tahmo_aggregation("rn") == "mean"
+        assert _get_tahmo_aggregation("tp") == "mean"
+        assert _get_tahmo_aggregation("sr", integrate_radiation=False) == "mean"
+        assert _get_tahmo_aggregation("sr", integrate_radiation=True) == "sum"
+
+        # 1. _extract_station physical deduplication (including all-NaN sum -> NaN)
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+        dup_payload = {
+            "results": [
+                {
+                    "series": [
+                        {
+                            "columns": ["time", "quality", "variable", "sensor", "value"],
+                            "values": [
+                                ["2024-03-01T00:00:00Z", 1, "pr", None, 1.5],
+                                ["2024-03-01T00:00:00Z", 1, "pr", None, 2.5],
+                                ["2024-03-01T01:00:00Z", 0, "pr", None, 9.0],
+                                ["2024-03-01T01:00:00Z", 0, "pr", None, 8.0],
+                                ["2024-03-01T00:00:00Z", 1, "wg", "S1", 6.0],
+                                ["2024-03-01T00:00:00Z", 1, "wg", "S1", 14.0],
+                                ["2024-03-01T00:00:00Z", 1, "te", "S1", 20.0],
+                                ["2024-03-01T00:00:00Z", 1, "te", "S1", 24.0],
+                                ["2024-03-01T00:00:00Z", 1, "rn", None, 4.0],
+                                ["2024-03-01T00:00:00Z", 1, "rn", None, 8.0],
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(ext, "_request", return_value=dup_payload):
+            df_ex = ext._extract_station("TA00001", "2024-03-01", "2024-03-01")
+        t0 = pd.Timestamp("2024-03-01 00:00:00")
+        t1 = pd.Timestamp("2024-03-01 01:00:00")
+        assert float(df_ex.loc[t0, "pr"]) == pytest.approx(4.0)
+        assert pd.isna(df_ex.loc[t1, "pr"])
+        assert float(df_ex.loc[t0, "wg_S1"]) == pytest.approx(14.0)
+        assert float(df_ex.loc[t0, "te_S1"]) == pytest.approx(22.0)
+        assert float(df_ex.loc[t0, "rn"]) == pytest.approx(6.0)
+
+        # 2. _station_df_to_semi_wide physical deduplication (pre-semi-wide and wide)
+        dup_semi = pd.DataFrame(
+            {
+                "time": [t0, t0, t1, t1],
+                "station_id": ["TA00001"] * 4,
+                "sensor_id": ["S1"] * 4,
+                "pr": [1.0, 3.0, np.nan, np.nan],
+                "wg": [5.0, 11.0, 3.0, 7.0],
+                "te": [18.0, 22.0, 21.0, 23.0],
+                "rn": [2.0, 6.0, 1.0, 3.0],
+                "sr": [100.0, 200.0, 50.0, 150.0],
+            }
+        )
+        dedup_semi = TAHMOExtractor._station_df_to_semi_wide(dup_semi, "TA00001")
+        assert len(dedup_semi) == 2
+        row0 = dedup_semi[dedup_semi["time"] == t0].iloc[0]
+        row1 = dedup_semi[dedup_semi["time"] == t1].iloc[0]
+        assert float(row0["pr"]) == pytest.approx(4.0)
+        assert pd.isna(row1["pr"])
+        assert float(row0["wg"]) == pytest.approx(11.0)
+        assert float(row0["te"]) == pytest.approx(20.0)
+        assert float(row0["rn"]) == pytest.approx(4.0)
+        assert float(row0["sr"]) == pytest.approx(150.0)
+
+        dedup_semi_ir = TAHMOExtractor._station_df_to_semi_wide(
+            dup_semi, "TA00001", integrate_radiation=True
+        )
+        assert float(dedup_semi_ir[dedup_semi_ir["time"] == t0].iloc[0]["sr"]) == pytest.approx(300.0)
+
+        # 3. _write_zarr_ordinal_slots physical deduplication (wide & semi-wide inputs)
+        dup_wide = pd.DataFrame(
+            {
+                "pr": np.array([1.2, 2.8], dtype=np.float32),
+                "wg_S1": np.array([8.0, 15.0], dtype=np.float32),
+                "te_S1": np.array([19.0, 21.0], dtype=np.float32),
+                "rn": np.array([3.0, 9.0], dtype=np.float32),
+            },
+            index=pd.DatetimeIndex([t0, t0], name="time"),
+        )
+        zarr_wide = tmp_path / "dedup_wide.zarr"
+        TAHMOExtractor._write_zarr_ordinal_slots(zarr_wide, dataframes={"TA00001": dup_wide})
+        ds_w = ext.open_zarr(zarr_wide)
+        assert float(ds_w["pr"].sel(time=t0, station="TA00001").values) == pytest.approx(4.0)
+        assert float(ds_w["wg"].sel(time=t0, station="TA00001", wg_slot=0).values) == pytest.approx(15.0)
+        assert float(ds_w["te"].sel(time=t0, station="TA00001", te_slot=0).values) == pytest.approx(20.0)
+        assert float(ds_w["rn"].sel(time=t0, station="TA00001").values) == pytest.approx(6.0)
+
+        pf = tmp_path / "dup_semi.parquet"
+        dup_semi.to_parquet(pf, index=False)
+        zarr_semi = tmp_path / "dedup_semi.zarr"
+        TAHMOExtractor._write_zarr_ordinal_slots(zarr_semi, station_files=[("TA00001", pf)])
+        ds_s = ext.open_zarr(zarr_semi)
+        assert float(ds_s["pr"].sel(time=t0, station="TA00001", pr_slot=0).values) == pytest.approx(4.0)
+        assert float(ds_s["wg"].sel(time=t0, station="TA00001", wg_slot=0).values) == pytest.approx(11.0)
+        assert float(ds_s["te"].sel(time=t0, station="TA00001", te_slot=0).values) == pytest.approx(20.0)
+        assert float(ds_s["rn"].sel(time=t0, station="TA00001", rn_slot=0).values) == pytest.approx(4.0)
+
+    def test_tahmo_33_variable_parity_with_registry_and_sensor_case_insensitivity(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify MW-32 / MW-02 33-variable parity with SourceRegistry.get('tahmo'),
+        fallback SourceSpec variable population, tp non-collision with ERA5,
+        and case-insensitive SENSOR_COL_PATTERN splitting.
+        """
+        reg_spec = SourceRegistry.get("tahmo")
+        assert TAHMO_SPEC is reg_spec
+
+        # Fallback _build_tahmo_source_spec populates variables when tahmo is absent
+        with patch.object(SourceRegistry, "has", return_value=False):
+            fallback_spec = _build_tahmo_source_spec()
+        assert len(fallback_spec.variables) >= 33
+        assert "surface_downwelling_shortwave_flux" in fallback_spec.variables
+
+        # 33-variable parity against SourceRegistry.get("tahmo").variables
+        assert len(DEFAULT_TAHMO_PARAMETERS) == 33
+        for param in DEFAULT_TAHMO_PARAMETERS:
+            code = param["short_code"]
+            canon = param["canonical_name"]
+            assert TAHMO_SHORT_TO_CANONICAL[code] == canon
+            assert TAHMO_CANONICAL_TO_SHORT[canon] == code
+            reg_var = SourceRegistry.resolve_variable("tahmo", code)
+            assert reg_var.canonical_name == canon
+            assert param["units"] == reg_var.canonical_unit
+            assert param["resampling_method"] == reg_var.aggregation
+            assert param["standard_name"] == reg_var.cf_standard_name
+            assert param["physical_type"] == reg_var.physical_type
+
+        # Specific MW-02 / MW-32 canonical alignments and aliases
+        assert canonicalize_tahmo_variable("sr") == "surface_downwelling_shortwave_flux"
+        assert canonicalize_tahmo_variable("ssrd") == "surface_solar_radiation_downwards"
+        assert tahmo_canonical_to_short("surface_solar_radiation_downwards") == "sr"
+        assert canonicalize_tahmo_variable("rn") == "precipitation_rate"
+        assert tahmo_canonical_to_short("rain_rate") == "rn"
+        assert canonicalize_tahmo_variable("tp") == "temperature_probe"
+        assert tahmo_canonical_to_short("precipitation_temperature") == "tp"
+
+        # Zarr metadata for 'tp' must resolve to TAHMO temperature_probe (degC/mean), NOT ERA5 total_precipitation
+        idx = pd.date_range("2024-01-01", periods=2, freq="h")
+        zarr_tp = tmp_path / "tp_check.zarr"
+        TAHMOExtractor._write_zarr_ordinal_slots(
+            zarr_tp,
+            dataframes={"TA00001": pd.DataFrame({"tp": np.array([15.0, 16.0], dtype=np.float32)}, index=idx)},
+        )
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
+        ds_tp = ext.open_zarr(zarr_tp)
+        assert ds_tp["tp"].attrs["canonical_name"] == "temperature_probe"
+        assert ds_tp["tp"].attrs["units"] == "degC"
+        assert ds_tp["tp"].attrs["resampling_method"] == "mean"
+
+        # Case-insensitive SENSOR_COL_PATTERN matching while leaving uv_index untouched
+        assert _split_sensor_column("te_SENSOR_1") == ("te", "SENSOR_1")
+        assert _split_sensor_column("te_Sensor_1") == ("te", "Sensor_1")
+        assert _split_sensor_column("te_sensor_1") == ("te", "sensor_1")
+        assert _split_sensor_column("te_s1") == ("te", "s1")
+        assert _split_sensor_column("te_1") == ("te", "1")
+        assert _split_sensor_column("uv_index") == ("uv_index", None)
+        assert SENSOR_COL_PATTERN.match("te_SENSOR_1") is not None
+        assert SENSOR_COL_PATTERN.match("uv_index") is None
+
+    def test_tahmo_scoped_parquet_filename_hashing(self, tmp_path: Path) -> None:
+        """
+        Verify MW-30 scoped Parquet filename hashing: default calls write '{year}.parquet'
+        and '{code}_{s}_{e}.parquet', while scoped dataset/bbox/variables/harmonize/
+        integrate_radiation calls write distinct hashed filenames without overwriting.
+        """
+        idx = pd.date_range("2024-01-01", periods=2, freq="h")
+        sample_df = pd.DataFrame(
+            {
+                "te_S1": np.array([21.0, 22.0], dtype=np.float32),
+                "pr": np.array([0.0, 1.0], dtype=np.float32),
+            },
+            index=idx,
+        )
+        mock_stations = pd.DataFrame(
+            [
+                {
+                    "station_code": "TA00001",
+                    "name": "Nairobi",
+                    "lat": -1.28,
+                    "lon": 36.82,
+                    "elevation": 1680.0,
+                    "country": "KE",
+                    "status": 1,
+                    "start_date": pd.Timestamp("2018-01-01"),
+                }
+            ]
+        )
+
+        ext_ctrl = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+        ext_raw = TAHMOExtractor(
+            output_dir=tmp_path, api_key="k", api_secret="s", dataset="raw", request_delay=0.0
+        )
+
+        with patch.object(ext_ctrl, "_extract_station", return_value=sample_df), \
+             patch.object(ext_ctrl, "get_stations", return_value=mock_stations), \
+             patch.object(ext_raw, "_extract_station", return_value=sample_df):
+            # Default unscoped yearly & station paths
+            res_default = ext_ctrl.extract(
+                "2024-01-01", "2024-01-02", stations=["TA00001"], generate_metadata=False, show_progress=False
+            )
+            res_default_st = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                parquet_layout="station",
+                generate_metadata=False,
+                show_progress=False,
+            )
+            # Scoped variants
+            res_raw = ext_raw.extract(
+                "2024-01-01", "2024-01-02", stations=["TA00001"], generate_metadata=False, show_progress=False
+            )
+            res_bbox_ke = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                bbox=KENYA_BBOX,
+                generate_metadata=False,
+                show_progress=False,
+            )
+            res_bbox_ea = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                bbox=EAST_AFRICA_BBOX,
+                generate_metadata=False,
+                show_progress=False,
+            )
+            res_var_te = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                variables=["te"],
+                generate_metadata=False,
+                show_progress=False,
+            )
+            res_var_pr = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                variables=["pr"],
+                generate_metadata=False,
+                show_progress=False,
+            )
+            res_st_scoped = ext_ctrl.extract(
+                "2024-01-01",
+                "2024-01-02",
+                stations=["TA00001"],
+                variables=["te"],
+                parquet_layout="station",
+                generate_metadata=False,
+                show_progress=False,
+            )
+
+        assert Path(res_default["2024"]).name == "2024.parquet"
+        assert Path(res_default_st["TA00001"]).name == "TA00001_20240101_20240102.parquet"
+        assert Path(res_st_scoped["TA00001"]).name.startswith("TA00001_20240101_20240102_")
+        assert Path(res_st_scoped["TA00001"]).name != Path(res_default_st["TA00001"]).name
+
+        yearly_paths = [
+            Path(res_default["2024"]),
+            Path(res_raw["2024"]),
+            Path(res_bbox_ke["2024"]),
+            Path(res_bbox_ea["2024"]),
+            Path(res_var_te["2024"]),
+            Path(res_var_pr["2024"]),
+        ]
+        assert len({p.name for p in yearly_paths}) == len(yearly_paths)
+        for p in yearly_paths:
+            assert p.exists()
+
+    def test_tahmo_integrate_radiation_provenance_cache_index_and_fail_fast(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify MW-41 / MW-11:
+        1. b'mw_integrate_radiation' Parquet provenance metadata and Zarr root/slot/sr attrs.
+        2. save_parquet=False cache hit restores tz-naive sorted DatetimeIndex(name='time').
+        3. Fail-fast on CredentialsError and SSLError across multi-station extract().
+        4. Legacy .station_cache guard for non-default dataset/harmonize/integrate_radiation.
+        """
+        import pyarrow.parquet as pq
+
+        idx = pd.date_range("2024-05-01", periods=2, freq="5min", name="time")
+        sr_df = pd.DataFrame(
+            {
+                "sr": np.array([150000.0, 180000.0], dtype=np.float32),
+                "te_S1": np.array([22.0, 22.5], dtype=np.float32),
+            },
+            index=idx,
+        )
+
+        # 1. integrate_radiation provenance in yearly Parquet & ordinal-slot Zarr
+        ir_dir = tmp_path / "ir_case"
+        ext_ir = TAHMOExtractor(output_dir=ir_dir, api_key="k", api_secret="s", request_delay=0.0)
+        with patch.object(ext_ir, "_extract_station", return_value=sr_df):
+            res_ir = ext_ir.extract(
+                "2024-05-01",
+                "2024-05-01",
+                stations=["TA00001"],
+                integrate_radiation=True,
+                save_zarr=True,
+                generate_metadata=False,
+                show_progress=False,
+            )
+        pq_path = Path(res_ir["2024"])
+        meta = pq.read_schema(pq_path).metadata or {}
+        assert meta.get(b"mw_integrate_radiation") == b"True"
+        assert (
+            TAHMOExtractor._inspect_existing_yearly_parquet(
+                pq_path, expected_integrate_radiation=True
+            )
+            is not None
+        )
+        assert (
+            TAHMOExtractor._inspect_existing_yearly_parquet(
+                pq_path, expected_integrate_radiation=False
+            )
+            is None
+        )
+
+        ds_zarr = ext_ir.open_zarr(res_ir["_zarr"])
+        assert ds_zarr.attrs["source"] == "tahmo"
+        assert ds_zarr.attrs["layout"] == "ordinal_slots"
+        assert ds_zarr.attrs["schema_version"] == 1
+        assert ds_zarr.attrs["dataset"] == "controlled"
+        assert ds_zarr["te"].attrs["slot_dim"] == "te_slot"
+        assert ds_zarr["te"].attrs["sensor_id_var"] == "te_sensor_id"
+        assert ds_zarr["sr"].attrs["canonical_name"] == "surface_solar_radiation_downwards"
+        assert ds_zarr["sr"].attrs["units"] == "J m**-2"
+        assert ds_zarr["sr"].attrs["resampling_method"] == "sum"
+
+        # 2. save_parquet=False cache hit preserves tz-naive sorted DatetimeIndex(name="time")
+        mem_dir = tmp_path / "mem_cache"
+        ext_mem = TAHMOExtractor(output_dir=mem_dir, api_key="k", api_secret="s", request_delay=0.0)
+        with patch.object(ext_mem, "_extract_station", return_value=sr_df) as spy_fetch:
+            res_fresh = ext_mem.extract(
+                "2024-05-01",
+                "2024-05-01",
+                stations=["TA00001"],
+                save_parquet=False,
+                keep_cache=True,
+                generate_metadata=False,
+                show_progress=False,
+            )
+            assert spy_fetch.call_count == 1
+            res_hit = ext_mem.extract(
+                "2024-05-01",
+                "2024-05-01",
+                stations=["TA00001"],
+                save_parquet=False,
+                resume=True,
+                keep_cache=True,
+                generate_metadata=False,
+                show_progress=False,
+            )
+            assert spy_fetch.call_count == 1
+        df_fresh = res_fresh["TA00001"]
+        df_hit = res_hit["TA00001"]
+        assert isinstance(df_hit.index, pd.DatetimeIndex)
+        assert df_hit.index.name == "time"
+        assert df_hit.index.tz is None
+        assert df_hit.index.is_monotonic_increasing
+        assert list(df_hit.columns) == list(df_fresh.columns)
+        pd.testing.assert_index_equal(df_hit.index, df_fresh.index)
+
+        # 3. Fail-fast CredentialsError and SSLError (never repeat across remaining stations)
+        for fatal_exc in (
+            CredentialsError("TAHMO DataHub", "HTTP 401"),
+            requests.exceptions.SSLError("TLS failure"),
+        ):
+            ff_dir = tmp_path / f"ff_{type(fatal_exc).__name__}"
+            ext_ff = TAHMOExtractor(
+                output_dir=ff_dir, api_key="k", api_secret="s", request_delay=0.0, max_workers=1
+            )
+            with patch.object(ext_ff, "_extract_station", side_effect=fatal_exc) as spy_ff:
+                with pytest.raises(type(fatal_exc)):
+                    ext_ff.extract(
+                        "2024-05-01",
+                        "2024-05-01",
+                        stations=["TA00001", "TA00002", "TA00003"],
+                        generate_metadata=False,
+                        show_progress=False,
+                    )
+                assert spy_ff.call_count == 1
+
+            with patch.object(ext_ff, "_extract_station", side_effect=fatal_exc) as spy_ff_st:
+                with pytest.raises(type(fatal_exc)):
+                    ext_ff.extract(
+                        "2024-05-01",
+                        "2024-05-01",
+                        stations=["TA00001", "TA00002", "TA00003"],
+                        parquet_layout="station",
+                        generate_metadata=False,
+                        show_progress=False,
+                    )
+                assert spy_ff_st.call_count == 1
+
+        # 4. Legacy .station_cache guard rejects untagged cache when dataset='raw'
+        leg_dir = tmp_path / "legacy_guard"
+        leg_cache = leg_dir / ".station_cache" / "2024"
+        leg_cache.mkdir(parents=True)
+        pd.DataFrame({"time": idx, "te_S1": [10.0, 11.0]}).to_parquet(
+            leg_cache / "TA00001.parquet", index=False
+        )
+        ext_leg_raw = TAHMOExtractor(
+            output_dir=leg_dir, api_key="k", api_secret="s", dataset="raw", request_delay=0.0
+        )
+        with patch.object(ext_leg_raw, "_extract_station", return_value=sr_df) as spy_leg:
+            ext_leg_raw.extract(
+                "2024-05-01",
+                "2024-05-01",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+            )
+            assert spy_leg.call_count == 1
+
+        # 5. existing_prev_path cleanup & original yearly Parquet preservation on unhandled failure
+        rb_dir = tmp_path / "prev_rollback"
+        rb_dir.mkdir(parents=True)
+        seed_pq = rb_dir / "2024.parquet"
+        pd.DataFrame(
+            {
+                "time": pd.date_range("2024-05-01", "2024-05-02", freq="D"),
+                "station_id": "TA00001",
+                "sensor_id": "S1",
+                "te": np.float32(20.0),
+            }
+        ).to_parquet(seed_pq, index=False)
+        ext_rb = TAHMOExtractor(output_dir=rb_dir, api_key="k", api_secret="s", request_delay=0.0, max_workers=1)
+        with patch.object(
+            ext_rb, "_extract_station", side_effect=CredentialsError("TAHMO DataHub", "HTTP 401")
+        ):
+            with pytest.raises(CredentialsError):
+                ext_rb.extract(
+                    "2024-05-01",
+                    "2024-05-05",
+                    stations=["TA00001", "TA00002"],
+                    generate_metadata=False,
+                    show_progress=False,
+                )
+        assert seed_pq.exists()
+        assert list(rb_dir.glob("*.prev")) == []
+        assert len(pd.read_parquet(seed_pq)) == 2
+
+    def test_tahmo_mixed_iso8601_timestamps_pandas3(self, tmp_path: Path) -> None:
+        """
+        Verify MW-25 / MW-27 mixed ISO8601 timestamp parsing (+03:00, Z, .500Z)
+        under pandas 3.0 across _to_utc_naive_series, _extract_station,
+        _station_df_to_semi_wide, and _write_zarr_ordinal_slots.
+        """
+        mixed_series = pd.Series(
+            [
+                "2024-06-01T03:00:00+03:00",
+                "2024-06-01T00:05:00Z",
+                "2024-06-01T00:10:00.500Z",
+            ]
+        )
+        parsed = _to_utc_naive_series(mixed_series)
+        assert parsed.dt.tz is None
+        assert parsed.iloc[0] == pd.Timestamp("2024-06-01 00:00:00")
+        assert parsed.iloc[1] == pd.Timestamp("2024-06-01 00:05:00")
+        assert parsed.iloc[2] == pd.Timestamp("2024-06-01 00:10:00.500000")
+
+        ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
+        mixed_payload = {
+            "results": [
+                {
+                    "series": [
+                        {
+                            "columns": ["time", "quality", "variable", "sensor", "value"],
+                            "values": [
+                                ["2024-06-01T03:00:00+03:00", 1, "te", "S1", 20.0],
+                                ["2024-06-01T00:05:00Z", 1, "te", "S1", 21.0],
+                                ["2024-06-01T00:10:00.500Z", 1, "te", "S1", 22.0],
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with patch.object(ext, "_request", return_value=mixed_payload):
+            df_ex = ext._extract_station("TA00001", "2024-06-01", "2024-06-01")
+        assert len(df_ex) == 3
+        assert df_ex.index.tz is None
+        assert pd.Timestamp("2024-06-01 00:00:00") in df_ex.index
+        assert pd.Timestamp("2024-06-01 00:10:00.500000") in df_ex.index
+
+        raw_mixed_df = pd.DataFrame(
+            {
+                "time": [
+                    "2024-06-01T03:00:00+03:00",
+                    "2024-06-01T00:05:00Z",
+                    "2024-06-01T00:10:00.500Z",
+                ],
+                "te_S1": np.array([20.0, 21.0, 22.0], dtype=np.float32),
+            }
+        )
+        semi = TAHMOExtractor._station_df_to_semi_wide(raw_mixed_df, "TA00001")
+        assert len(semi) == 3
+        assert semi["time"].dt.tz is None
+
+        zarr_mixed = tmp_path / "mixed_iso.zarr"
+        TAHMOExtractor._write_zarr_ordinal_slots(zarr_mixed, dataframes={"TA00001": raw_mixed_df})
+        ds_m = ext.open_zarr(zarr_mixed)
+        assert ds_m.sizes["time"] == 3
+        assert pd.DatetimeIndex(ds_m["time"].values).tz is None
 

@@ -23,7 +23,7 @@ import pathlib
 import shutil
 import warnings
 import xml.etree.ElementTree as ET
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -146,6 +146,7 @@ GHCNDailyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
     "tobs": ("TOBS", lambda x: x / 10.0),
     "obs_temp": ("TOBS", lambda x: x / 10.0),
     "observation_temp": ("TOBS", lambda x: x / 10.0),
+    "observation_temperature": ("TOBS", lambda x: x / 10.0),
     # 2. Daily rainfall & multi-day precipitation (tenths of mm -> mm)
     "total_precipitation": ("PRCP", lambda x: x / 10.0),
     "tp": ("PRCP", lambda x: x / 10.0),
@@ -169,17 +170,22 @@ GHCNDailyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
     "evap": ("EVAP", lambda x: x / 10.0),
     "pan_evap": ("EVAP", lambda x: x / 10.0),
     "pan_evaporation": ("EVAP", lambda x: x / 10.0),
-    # 4. Wind speed & wind gusts (tenths of m/s -> m/s)
+    # 4. Wind speed, wind direction, wind gusts & humidity
     "ws10m": ("AWND", lambda x: x / 10.0),
     "awnd": ("AWND", lambda x: x / 10.0),
     "wind_speed": ("AWND", lambda x: x / 10.0),
     "wind": ("AWND", lambda x: x / 10.0),
     "ws": ("AWND", lambda x: x / 10.0),
+    "awdr": ("AWDR", lambda x: x),
+    "wind_direction": ("AWDR", lambda x: x),
+    "wind_from_direction": ("AWDR", lambda x: x),
     "wind_speed_of_gust": ("WSFG", lambda x: x / 10.0),
     "wsfg": ("WSFG", lambda x: x / 10.0),
     "wind_gust": ("WSFG", lambda x: x / 10.0),
     "gust": ("WSFG", lambda x: x / 10.0),
     "peak_gust": ("WSFG", lambda x: x / 10.0),
+    "rhav": ("RHAV", lambda x: x),
+    "relative_humidity": ("RHAV", lambda x: x),
     # 5. Diagnostic weather type indicators
     "thunderstorm_indicator": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
     "wt03": ("WT03", lambda x: np.where(pd.notna(x), 1.0, np.nan)),
@@ -243,12 +249,63 @@ GHCNHourlyLexicon: Dict[str, Tuple[str, Callable[[Any], Any]]] = {
     "v10m": ("v10m", lambda x: x),
     "v10": ("v10m", lambda x: x),
     "surface_pressure": ("station_level_pressure", lambda x: x * 100.0),
+    "station_level_pressure": ("station_level_pressure", lambda x: x * 100.0),
     "stp": ("station_level_pressure", lambda x: x * 100.0),
     "sp": ("station_level_pressure", lambda x: x * 100.0),
     "mean_sea_level_pressure": ("sea_level_pressure", lambda x: x * 100.0),
+    "sea_level_pressure": ("sea_level_pressure", lambda x: x * 100.0),
     "slp": ("sea_level_pressure", lambda x: x * 100.0),
     "mslp": ("sea_level_pressure", lambda x: x * 100.0),
 }
+
+_GHCN_LOCAL_CANONICAL_ALIASES: Dict[str, str] = {
+    "station_level_pressure": "surface_pressure",
+    "observation_temperature": "2m_temperature",
+}
+
+
+def _canonicalize_ghcn_variable(name: str) -> str:
+    """
+    Canonicalize a GHCN variable name or alias via ``SourceRegistry.get("ghcn")``
+    first, falling back to ``units.canonicalize_variable_name``.
+
+    Shape contract: scalar string -> canonical variable name string.
+    """
+    raw = str(name).strip()
+    if not raw:
+        return raw
+    try:
+        ghcn_spec = SourceRegistry.get("ghcn")
+        matched = SourceRegistry._match_variable_in_spec(ghcn_spec, raw)
+        if matched is not None:
+            return matched.canonical_name
+    except Exception:
+        pass
+    clean = raw.lower().replace("-", "_").replace(" ", "_")
+    if clean in _GHCN_LOCAL_CANONICAL_ALIASES:
+        return _GHCN_LOCAL_CANONICAL_ALIASES[clean]
+    return canonicalize_variable_name(raw)
+
+
+def _get_ghcn_aggregation_method(name: str, *, default: str = "mean") -> str:
+    """
+    Resolve the physically conservative aggregation method for a GHCN variable
+    via ``SourceRegistry.get("ghcn")`` first, falling back to
+    ``units.get_aggregation_method``.
+
+    Shape contract: scalar string -> aggregation operator name string.
+    """
+    raw = str(name).strip()
+    if not raw:
+        return default
+    try:
+        ghcn_spec = SourceRegistry.get("ghcn")
+        matched = SourceRegistry._match_variable_in_spec(ghcn_spec, raw)
+        if matched is not None:
+            return matched.aggregation
+    except Exception:
+        pass
+    return get_aggregation_method(raw, default=default)  # type: ignore[arg-type]
 
 
 def resolve_daily_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], str]:
@@ -262,13 +319,24 @@ def resolve_daily_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], st
         elem, conv = GHCNDailyLexicon[clean]
         return elem, conv, clean
 
+    try:
+        spec = SourceRegistry.resolve_variable("ghcn", clean)
+    except Exception:
+        spec = None
+    if spec is not None:
+        for candidate in (spec.canonical_name, *spec.aliases):
+            cand_clean = str(candidate).strip().lower().replace("-", "_").replace(" ", "_")
+            if cand_clean in GHCNDailyLexicon:
+                elem, conv = GHCNDailyLexicon[cand_clean]
+                return elem, conv, clean
+
     upper = str(var_name).strip().upper()
     tenth_div = {"TMAX", "TMIN", "TAVG", "AWND", "PRCP", "MDPR", "EVAP", "TOBS", "WSFG"}
     if upper in tenth_div:
         return upper, (lambda x: x / 10.0), upper.lower()
     if upper == "SNWD":
         return upper, (lambda x: x / 1000.0), upper.lower()
-    if upper in {"DAPR", "SNOW", "WT03", "WT08", "DTR"}:
+    if upper in {"DAPR", "SNOW", "WT03", "WT08", "DTR", "AWDR", "RHAV"}:
         return upper, (lambda x: x), upper.lower()
     return upper, (lambda x: x), clean
 
@@ -283,6 +351,18 @@ def resolve_hourly_variable(var_name: str) -> Tuple[str, Callable[[Any], Any], s
     if clean in GHCNHourlyLexicon:
         col, conv = GHCNHourlyLexicon[clean]
         return col, conv, clean
+
+    try:
+        spec = SourceRegistry.resolve_variable("ghcn", clean)
+    except Exception:
+        spec = None
+    if spec is not None:
+        for candidate in (spec.canonical_name, *spec.aliases):
+            cand_clean = str(candidate).strip().lower().replace("-", "_").replace(" ", "_")
+            if cand_clean in GHCNHourlyLexicon:
+                col, conv = GHCNHourlyLexicon[cand_clean]
+                return col, conv, clean
+
     return clean, (lambda x: x), clean
 
 
@@ -369,15 +449,19 @@ def clean_daily_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFra
         regex=True,
     )
     is_temp = var.str.contains("t2m|tmax|tmin|tavg|temp|tobs", regex=True) & ~is_dtr
-    is_prcp = var.str.contains("tp|prcp|rain|precip", regex=True) & ~is_mdpr & ~is_dapr
-    is_wind = var.str.contains("ws|wind|awnd|gust", regex=True)
+    is_prcp = var.str.contains(r"^pr$|tp|prcp|rain|precip", regex=True) & ~is_mdpr & ~is_dapr
+    is_wdir = var.str.contains("awdr|wind_dir|wind_from_dir", regex=True)
+    is_wind = var.str.contains("ws|wind|awnd|gust", regex=True) & ~is_wdir
+    is_rh = var.str.contains(r"^rh$|rhav|relative_humidity", regex=True)
     is_evap = var.str.contains("evap", regex=True)
 
     clean.loc[is_temp & ((obs < -25.0) | (obs > 55.0)), "observation"] = np.nan
     clean.loc[is_mdpr & ((obs < 0.0) | (obs > 1500.0)), "observation"] = np.nan
     clean.loc[is_prcp & ((obs < 0.0) | (obs > 500.0)), "observation"] = np.nan
     clean.loc[is_dapr & ((obs < 1.0) | (obs > 365.0)), "observation"] = np.nan
+    clean.loc[is_wdir & ((obs < 0.0) | (obs > 360.0)), "observation"] = np.nan
     clean.loc[is_wind & ((obs < 0.0) | (obs > 80.0)), "observation"] = np.nan
+    clean.loc[is_rh & ((obs < 0.0) | (obs > 100.0)), "observation"] = np.nan
     clean.loc[is_evap & ((obs < 0.0) | (obs > 50.0)), "observation"] = np.nan
     clean.loc[is_dtr & ((obs < 0.0) | (obs > 40.0)), "observation"] = np.nan
 
@@ -670,7 +754,7 @@ def _deduplicate_long_observations(
     grouped_parts: List[pd.DataFrame] = []
 
     for var_val, grp in work.groupby(variable_col, sort=False):
-        method = get_aggregation_method(str(var_val), default="mean")
+        method = _get_ghcn_aggregation_method(str(var_val), default="mean")
         agg_spec: Dict[str, Any] = {
             value_col: "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
         }
@@ -1532,8 +1616,8 @@ class GHCNDaily(_GHCNBase):
         Validate observation date ranges and element availability for configured stations.
         """
         st_df = self.get_stations_dataframe(include_inventory=True)
-        dt_start_yr = pd.to_datetime(start_date).year if start_date else 1980
-        dt_end_yr = pd.to_datetime(end_date).year if end_date else datetime.now().year
+        dt_start_yr = parse_utc_naive(start_date).year if start_date else 1980
+        dt_end_yr = parse_utc_naive(end_date).year if end_date else datetime.now().year
 
         vars_to_check = variables or ["tp", "t2m_max", "t2m_min"]
         needs_rain = any(
@@ -1610,8 +1694,8 @@ class GHCNDaily(_GHCNBase):
         Validate operational date ranges and sensor activeness per ``(station, variable)``.
         """
         st_df = self.get_stations_dataframe(include_inventory=False)
-        dt_start_yr = pd.to_datetime(start_date).year if start_date else 1980
-        dt_end_yr = pd.to_datetime(end_date).year if end_date else datetime.now().year
+        dt_start_yr = parse_utc_naive(start_date).year if start_date else 1980
+        dt_end_yr = parse_utc_naive(end_date).year if end_date else datetime.now().year
 
         vars_to_check = variables or ["tp", "t2m_max", "t2m_min"]
         var_inv = self.get_variable_inventory(cache_dir=self.cache_dir)
@@ -1795,7 +1879,7 @@ class GHCNDaily(_GHCNBase):
                         raw_frames.append(df_part)
                         fetched_stations.add(st)
 
-                ncei_needed_stations = set(self.stations) - fetched_stations
+                ncei_needed_stations = (set(self.stations) - fetched_stations) | set(s3_errors.keys())
             else:
                 years = list(range(dt_start.year, dt_end.year + 1))
                 station_batches = [
@@ -1843,6 +1927,7 @@ class GHCNDaily(_GHCNBase):
                 if isinstance(res, pd.DataFrame) and not res.empty:
                     df_ncei = res.copy()
                     df_ncei["DATE"] = df_ncei["DATE"].astype(str).str.replace("-", "", regex=False)
+                    added_for_st = False
                     for v, (elem, unit_conv) in elem_map.items():
                         if elem in df_ncei.columns:
                             sub = pd.DataFrame()
@@ -1855,10 +1940,34 @@ class GHCNDaily(_GHCNBase):
                             else:
                                 sub["Q_FLAG"] = ""
                             sub["variable"] = v
-                            raw_frames.append(sub.dropna(subset=["DATA_VALUE"]))
+                            valid_sub = sub.dropna(subset=["DATA_VALUE"])
+                            if not valid_sub.empty:
+                                # Drop any prior S3 rows for (st, v) so NCEI fallback replaces
+                                # rather than duplicating extensive variables (e.g., PRCP)
+                                pruned_frames: List[pd.DataFrame] = []
+                                for existing_df in raw_frames:
+                                    if (
+                                        "ID" in existing_df.columns
+                                        and "variable" in existing_df.columns
+                                    ):
+                                        keep_mask = ~(
+                                            (existing_df["ID"].astype(str) == str(st))
+                                            & (existing_df["variable"].astype(str) == str(v))
+                                        )
+                                        if bool(keep_mask.all()):
+                                            pruned_frames.append(existing_df)
+                                        elif bool(keep_mask.any()):
+                                            pruned_frames.append(existing_df.loc[keep_mask].copy())
+                                    else:
+                                        pruned_frames.append(existing_df)
+                                raw_frames = pruned_frames
+                                raw_frames.append(valid_sub)
+                                added_for_st = True
+                    if added_for_st:
+                        s3_errors.pop(st, None)
                 elif st in s3_errors:
                     raise s3_errors[st]
-        elif s3_errors:
+        if s3_errors:
             first_err = next(iter(s3_errors.values()))
             raise first_err
 
@@ -2404,21 +2513,22 @@ class GHCNHourly(_GHCNBase):
 
             tasks_yr = [(_bounded_year(st, yr), st) for st in self.stations for yr in years]
             results_yr = await asyncio.gather(*(t[0] for t in tasks_yr), return_exceptions=True)
+            year_frames: List[Tuple[str, pd.DataFrame]] = []
             year_errors: Dict[str, BaseException] = {}
             for (_, st), res in zip(tasks_yr, results_yr):
                 if isinstance(res, BaseException):
                     year_errors[st] = res
                     continue
                 if isinstance(res, pd.DataFrame) and not res.empty:
-                    frames.append(res)
+                    year_frames.append((st, res))
 
             if method == "auto":
                 seen_stations = {
                     str(r["STATION"].iloc[0])
-                    for r in frames
+                    for _, r in year_frames
                     if "STATION" in r.columns and not r.empty
                 }
-                missing_stations = set(self.stations) - seen_stations
+                missing_stations = (set(self.stations) - seen_stations) | set(year_errors.keys())
                 if missing_stations:
                     async def _fallback_por(st: str) -> pd.DataFrame:
                         async with semaphore:
@@ -2430,9 +2540,15 @@ class GHCNHourly(_GHCNBase):
                         if isinstance(res, BaseException):
                             raise res
                         if isinstance(res, pd.DataFrame) and not res.empty:
-                            frames.append(res)
-            elif year_errors:
+                            # Authoritative POR replaces prior per-year S3 frames for this station
+                            # so overlapping years never double extensive variables (e.g., precip)
+                            year_frames = [(s, f) for s, f in year_frames if s != st]
+                            year_frames.append((st, res))
+                            if "STATION" not in res.columns or st in set(res["STATION"].astype(str)):
+                                year_errors.pop(st, None)
+            if year_errors:
                 raise next(iter(year_errors.values()))
+            frames.extend(f for _, f in year_frames)
 
         if not frames:
             empty_long = pd.DataFrame(
@@ -2443,7 +2559,10 @@ class GHCNHourly(_GHCNBase):
             return empty_long
 
         df = pd.concat(frames, ignore_index=True)
-        parsed_dates = pd.to_datetime(df["DATE"], utc=True, errors="coerce")
+        try:
+            parsed_dates = pd.to_datetime(df["DATE"], utc=True, errors="coerce", format="mixed")
+        except TypeError:
+            parsed_dates = pd.to_datetime(df["DATE"], utc=True, errors="coerce")
         df["DATE"] = parsed_dates.dt.tz_convert("UTC").dt.tz_localize(None)
         df = df.dropna(subset=["DATE"]).copy()
         df = df[(df["DATE"] >= dt_start) & (df["DATE"] <= dt_end)].copy()
@@ -2457,7 +2576,11 @@ class GHCNHourly(_GHCNBase):
             df["u10m"] = -np.sin(rad) * ws
             df["v10m"] = -np.cos(rad) * ws
 
-        needs_rh = any(resolve_hourly_variable(v)[2] in {"rh", "relative_humidity"} for v in variables)
+        needs_rh = any(
+            resolve_hourly_variable(v)[0] == "relative_humidity"
+            or resolve_hourly_variable(v)[2] in {"rh", "relative_humidity"}
+            for v in variables
+        )
         if needs_rh:
             if "relative_humidity" not in df.columns or df["relative_humidity"].isna().all():
                 if "temperature" in df.columns and "dew_point_temperature" in df.columns:
@@ -2595,7 +2718,7 @@ def to_wide(
         # Physically conservative aggregation per variable (sum for precip, max for gust, mean for states)
         parts = []
         for var_name, grp in df_clean.groupby(var_col, sort=False):
-            method = get_aggregation_method(str(var_name), default="mean")
+            method = _get_ghcn_aggregation_method(str(var_name), default="mean")
             fn = "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
             piv = grp.pivot_table(
                 index="time",
@@ -2671,7 +2794,7 @@ def _build_ghcn_supported_variables() -> Set[str]:
     pool.update(GHCNHourlyLexicon.keys())
     pool.update({
         "TMAX", "TMIN", "TAVG", "PRCP", "MDPR", "DAPR", "EVAP",
-        "AWND", "WSFG", "TOBS", "SNOW", "SNWD", "WT03", "WT08", "DTR",
+        "AWND", "AWDR", "WSFG", "TOBS", "RHAV", "SNOW", "SNWD", "WT03", "WT08", "DTR",
     })
     return pool
 
@@ -2691,7 +2814,7 @@ class GHCNExtractor(BaseStationExtractor):
 
     extractor_name: str = "ghcnd"
     network_name: str = "ghcn"
-    modality = "station"
+    modality: Literal["station", "gridded", "point", "static"] = "station"
     supported_variables: Optional[Set[str]] = _GHCN_SUPPORTED_VARIABLES
 
     def __init__(
@@ -2757,7 +2880,7 @@ class GHCNExtractor(BaseStationExtractor):
         canon_cols: List[str] = []
         if requested_vars:
             for v in requested_vars:
-                c_name = canonicalize_variable_name(v) if harmonize else str(v)
+                c_name = _canonicalize_ghcn_variable(v) if harmonize else str(v)
                 if c_name not in canon_cols:
                     canon_cols.append(c_name)
 
@@ -2777,7 +2900,7 @@ class GHCNExtractor(BaseStationExtractor):
             if "variable" in work.columns and "observation" in work.columns:
                 work["time"] = pd.to_datetime(work["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
                 if harmonize:
-                    work["variable"] = work["variable"].map(lambda x: canonicalize_variable_name(str(x)))
+                    work["variable"] = work["variable"].map(lambda x: _canonicalize_ghcn_variable(str(x)))
                 work = _deduplicate_long_observations(
                     work,
                     time_col="time",
@@ -2799,7 +2922,7 @@ class GHCNExtractor(BaseStationExtractor):
             rename_map: Dict[str, str] = {}
             for col in semi.columns:
                 if col not in ("time", "station_id"):
-                    canon = canonicalize_variable_name(str(col))
+                    canon = _canonicalize_ghcn_variable(str(col))
                     if canon != col:
                         rename_map[col] = canon
             if rename_map:
@@ -2825,7 +2948,7 @@ class GHCNExtractor(BaseStationExtractor):
         if "station" in out.columns and "station_id" not in out.columns:
             out["station_id"] = out["station"].astype(str)
         if harmonize and "variable" in out.columns:
-            out["variable"] = out["variable"].map(lambda x: canonicalize_variable_name(str(x)))
+            out["variable"] = out["variable"].map(lambda x: _canonicalize_ghcn_variable(str(x)))
             out = _deduplicate_long_observations(out)
         return out
 
@@ -2833,9 +2956,10 @@ class GHCNExtractor(BaseStationExtractor):
         """Clean both ExtractionCache and temporary raw GHCN cache when ``keep_cache=False``."""
         if keep_cache:
             return
-        removed = cache.cleanup(keep_on_failure=True)
+        has_failures = bool(cache.get_failed())
+        cache.cleanup(keep_on_failure=True)
         raw_cache = self.output_dir / "cache"
-        if removed and raw_cache.exists():
+        if not has_failures and raw_cache.exists():
             shutil.rmtree(raw_cache, ignore_errors=True)
 
     def extract(
@@ -2882,9 +3006,32 @@ class GHCNExtractor(BaseStationExtractor):
             else (list(self.stations) if self.stations is not None else None)
         )
 
+        res_str = self.resolution.lower()
+        is_hourly = res_str.startswith("hour")
+        ghcn_cls: Union[type[GHCNDaily], type[GHCNHourly]] = GHCNHourly if is_hourly else GHCNDaily
+        ghcn_cache_dir = str(self.output_dir / "cache")
+
         t_range = self.validate_temporal_range(start_date, end_date)
+        validated_stations: Optional[List[str]] = explicit_stations
         if explicit_stations:
-            self.validate_stations(explicit_stations, strict=True)
+            if is_hourly and not dry_run:
+                validated_stations = [
+                    GHCNHourly.resolve_station(s, cache_dir=ghcn_cache_dir)[0] for s in explicit_stations
+                ]
+            elif is_hourly and dry_run:
+                meta_path = pathlib.Path(ghcn_cache_dir) / "ghcnh-station-list.csv"
+                if meta_path.is_file() and meta_path.stat().st_size > 0:
+                    validated_stations = [
+                        GHCNHourly.resolve_station(s, cache_dir=ghcn_cache_dir)[0] for s in explicit_stations
+                    ]
+                else:
+                    validated_stations = [
+                        s
+                        for s in explicit_stations
+                        if not (len(s) == 4 and s.isalpha()) and not (len(s) == 5 and s.isdigit())
+                    ]
+            if validated_stations:
+                self.validate_stations(validated_stations, strict=True)
         if variables is not None:
             self.validate_variables(variables, strict=True)
         self.validate_temporal_bounds(t_range, strict=False)
@@ -2900,17 +3047,13 @@ class GHCNExtractor(BaseStationExtractor):
                 stations=explicit_stations,
             )
 
-        res_str = self.resolution.lower()
-        is_hourly = res_str.startswith("hour")
-        ghcn_cls: Union[type[GHCNDaily], type[GHCNHourly]] = GHCNHourly if is_hourly else GHCNDaily
-        ghcn_cache_dir = str(self.output_dir / "cache")
-
         # MW-06 & MW-21: Resolve station list upfront (intersecting explicit stations & bbox if both provided;
         # never defaulting to AFRICA_BBOX when explicit stations are passed without bbox).
         if explicit_stations is not None:
+            station_inputs = validated_stations if validated_stations is not None else explicit_stations
             if target_bounds is not None:
                 resolved_inst = ghcn_cls(
-                    stations=explicit_stations,
+                    stations=station_inputs,
                     region=None,
                     bounds=target_bounds,
                     cache_dir=ghcn_cache_dir,
@@ -2919,9 +3062,7 @@ class GHCNExtractor(BaseStationExtractor):
                 )
                 resolved_stations = list(resolved_inst.stations)
             elif is_hourly:
-                resolved_stations = [
-                    GHCNHourly.resolve_station(s, cache_dir=ghcn_cache_dir)[0] for s in explicit_stations
-                ]
+                resolved_stations = list(dict.fromkeys(station_inputs))
             else:
                 resolved_stations = list(dict.fromkeys(explicit_stations))
         else:
@@ -2961,7 +3102,8 @@ class GHCNExtractor(BaseStationExtractor):
                 "stations": sorted(resolved_stations),
                 "resolution": self.resolution,
                 "region": self.region if explicit_stations is None and parsed_bbox is None else None,
-                "format": format,
+                "format": "semi_wide_parquet" if save_parquet else format.lower(),
+                "save_parquet": bool(save_parquet),
                 "apply_qc": self.apply_qc,
                 "harmonize": harmonize,
                 "version": "v2",
@@ -3083,6 +3225,7 @@ class GHCNExtractor(BaseStationExtractor):
                         batch_size=batch_size,
                         delete_inputs=False,
                     )
+                    cache.save_bytes("ghcn_data", out_file.name.encode("utf-8"), suffix=".done")
                 else:
                     empty_semi = self._to_canonical_semi_wide(
                         pd.DataFrame(), harmonize=harmonize, requested_vars=vars_to_fetch
@@ -3099,9 +3242,13 @@ class GHCNExtractor(BaseStationExtractor):
 
             combined_long = pd.concat(batch_frames, ignore_index=True)
             combined_long = _deduplicate_long_observations(combined_long)
-            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             if format.lower() == "wide":
-                return to_wide(combined_long)
+                wide_df = to_wide(combined_long)
+                cache.save_parquet("ghcn_data", wide_df)
+                self._cleanup_caches(cache, keep_cache=eff_keep_cache)
+                return wide_df
+            cache.save_parquet("ghcn_data", combined_long)
+            self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return combined_long
 
         ghcn_inst = ghcn_cls(

@@ -5,7 +5,7 @@ Covers API trimming, SourceRegistry registration, bounding-box and explicit-stat
 intersection, inventory coercion and vectorization, QC ordering before derived
 variables, GHCNh quality-code filtering, PyArrow predicate pushdown and batching,
 HTTP error propagation vs empty-cache poisoning, canonical MultiIndex wide output,
-hashed atomic Parquet writes, and MasharikiWeatherDataset roundtrip integration.
+hashed atomic Parquet writes, cache isolation, and Phase 2 catalog roundtrip.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ import pytest
 import requests
 
 import masharikiweather.extract.apis.ghcnd as ghcnd_mod
-from masharikiweather.dataset import MasharikiWeatherDataset
 from masharikiweather.extract.apis.base import (
     KENYA_BBOX,
     BaseStationExtractor,
@@ -37,12 +36,16 @@ from masharikiweather.extract.apis.ghcnd import (
     GHCNDailyLexicon,
     GHCNExtractor,
     GHCNHourly,
+    GHCNHourlyLexicon,
+    _canonicalize_ghcn_variable,
+    _get_ghcn_aggregation_method,
     clean_daily_dataframe,
     resolve_daily_variable,
+    resolve_hourly_variable,
     to_wide,
 )
 from masharikiweather.extract.apis.registry import SourceRegistry
-from masharikiweather.extract.apis.resilience import ExtractionCache
+from masharikiweather.extract.apis.resilience import ExtractionCache, ExtractionEstimate
 
 
 # ==============================================================================
@@ -97,7 +100,11 @@ def test_ghcn_trimmed_dead_api_and_registry_contract() -> None:
     assert hasattr(GHCNHourly, "_fetch")
 
     assert issubclass(GHCNExtractor, BaseStationExtractor)
+    assert GHCNExtractor.modality == "station"
+    assert SourceRegistry.get("ghcn").name == "ghcn"
+    assert SourceRegistry.get("ghcnd").name == "ghcn"
     assert SourceRegistry.resolve_extractor_class("ghcn") is GHCNExtractor
+    assert SourceRegistry.resolve_extractor_class("ghcnd") is GHCNExtractor
     assert getattr(GHCNExtractor, "source_spec").name == "ghcn"
 
 
@@ -668,7 +675,7 @@ def test_ghcn_to_wide_multiindex_and_hashed_atomic_parquet(tmp_path: Path, monke
 def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify GHCNExtractor Parquet and catalogs load cleanly into MasharikiWeatherDataset with per-station IDs (MW-12)."""
+    """Verify GHCNExtractor writes canonical Phase 2 semi-wide Parquet and metadata catalogs with per-station IDs (MW-12)."""
     root = tmp_path / "mw_root"
     ghcn_dir = root / "obs" / "ghcn"
     ghcn_dir.mkdir(parents=True, exist_ok=True)
@@ -707,20 +714,494 @@ def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
     assert pd.isna(inst_df.loc[inst_df["station_id"] == "KE000063612", "elevation"].iloc[0])
     assert inst_df["country"].isna().all()
     assert param_p.is_file()
+    param_df = pd.read_parquet(param_p)
+    assert {"parameter_id", "canonical_name", "units", "resampling_method"}.issubset(param_df.columns)
+    assert "2m_temperature_max" in set(param_df["parameter_id"])
 
     semi_df = pd.read_parquet(out_pq)
     assert list(semi_df.columns) == ["time", "station_id", "2m_temperature_max"]
+    assert pd.api.types.is_datetime64_any_dtype(semi_df["time"])
+    assert semi_df["time"].dt.tz is None
     assert set(semi_df["station_id"]) == {"KE000063740", "KE000063612"}
+    assert "ghcn" not in set(semi_df["station_id"])
+    row_jkia = semi_df[(semi_df["time"] == pd.Timestamp("2024-01-01")) & (semi_df["station_id"] == "KE000063740")]
+    row_lodwar = semi_df[(semi_df["time"] == pd.Timestamp("2024-01-02")) & (semi_df["station_id"] == "KE000063612")]
+    assert row_jkia["2m_temperature_max"].iloc[0] == pytest.approx(28.0)
+    assert row_lodwar["2m_temperature_max"].iloc[0] == pytest.approx(35.0)
 
-    ds = MasharikiWeatherDataset(
-        root_dir=root,
-        years=[2024],
-        source_obs=["ghcn"],
-        interpolate_topo=False,
+
+# ==============================================================================
+# Phase 2 Compliance: Hourly ICAO, Units, Canonicalization, Error & Cache Safety
+# ==============================================================================
+
+
+def test_ghcn_hourly_extractor_icao_pressure_canonical_t_and_auto_503(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify hourly ICAO resolution, hPa->Pa conversion, 't'->'2m_temperature', and auto 503 failure marking."""
+    hourly_meta = _make_hourly_metadata([
+        {"ID": "KEI0000HKJK", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "NAIROBI", "ICAO": "HKJK"}
+    ])
+    monkeypatch.setattr(GHCNHourly, "get_station_metadata", classmethod(lambda cls, cache_dir="": hourly_meta))
+
+    raw_hourly = pd.DataFrame({
+        "STATION": ["KEI0000HKJK"],
+        "DATE": ["2024-01-01T06:00:00Z"],
+        "LATITUDE": [-1.32],
+        "LONGITUDE": [36.92],
+        "ELEVATION": [1624.0],
+        "temperature": [22.5],
+        "station_level_pressure": [835.2],
+        "sea_level_pressure": [1013.2],
+    })
+
+    async def _fake_st_year(self: GHCNHourly, station: str, year: int, access_method: str = "auto") -> pd.DataFrame:
+        return raw_hourly.copy()
+
+    monkeypatch.setattr(GHCNHourly, "_fetch_station_year", _fake_st_year)
+
+    ext = GHCNExtractor(output_dir=tmp_path / "hourly_ok", resolution="hourly")
+    wide_df = ext.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        stations=["HKJK"],
+        variables=["t", "station_level_pressure", "sea_level_pressure"],
+        save_parquet=False,
+        format="wide",
+        show_progress=False,
     )
-    obs = ds.observations
-    assert ("KE000063740", "2m_temperature_max") in obs.columns
-    assert ("KE000063612", "2m_temperature_max") in obs.columns
-    assert ("ghcn", "2m_temperature_max") not in obs.columns
-    assert obs.loc[pd.Timestamp("2024-01-01"), ("KE000063740", "2m_temperature_max")] == pytest.approx(28.0)
-    assert obs.loc[pd.Timestamp("2024-01-02"), ("KE000063612", "2m_temperature_max")] == pytest.approx(35.0)
+    assert isinstance(wide_df, pd.DataFrame)
+    assert ("KEI0000HKJK", "2m_temperature") in wide_df.columns
+    assert ("KEI0000HKJK", "pressure_level_temperature") not in wide_df.columns
+    assert ("KEI0000HKJK", "surface_pressure") in wide_df.columns
+    assert ("KEI0000HKJK", "mean_sea_level_pressure") in wide_df.columns
+    assert wide_df[("KEI0000HKJK", "2m_temperature")].iloc[0] == pytest.approx(22.5)
+    assert wide_df[("KEI0000HKJK", "surface_pressure")].iloc[0] == pytest.approx(83520.0)
+    assert wide_df[("KEI0000HKJK", "mean_sea_level_pressure")].iloc[0] == pytest.approx(101320.0)
+
+    # HTTP 503 under method='auto' with empty POR fallback must mark_failed (NOT mark_empty)
+    resp_503 = requests.Response()
+    resp_503.status_code = 503
+    resp_503.reason = "Service Unavailable"
+    err_503 = requests.HTTPError("HTTP 503 Service Unavailable", response=resp_503)
+
+    async def _fail_st_year(self: GHCNHourly, station: str, year: int, access_method: str = "auto") -> pd.DataFrame:
+        raise err_503
+
+    async def _empty_por(self: GHCNHourly, station: str) -> pd.DataFrame:
+        return pd.DataFrame()
+
+    monkeypatch.setattr(GHCNHourly, "_fetch_station_year", _fail_st_year)
+    monkeypatch.setattr(GHCNHourly, "_fetch_station_por", _empty_por)
+
+    err_dir = tmp_path / "hourly_503"
+    ext_err = GHCNExtractor(output_dir=err_dir, resolution="hourly")
+    with pytest.raises(requests.HTTPError, match="503"):
+        ext_err.extract(
+            start_date="2024-01-01",
+            end_date="2024-01-01",
+            stations=["HKJK"],
+            variables=["t"],
+            save_parquet=True,
+            resume=True,
+            keep_cache=True,
+            show_progress=False,
+        )
+
+    manifest_files = list((err_dir / ".extract_cache").rglob("manifest.json"))
+    assert len(manifest_files) == 1
+    manifest = json.loads(manifest_files[0].read_text(encoding="utf-8"))
+    assert manifest["partitions"]["ghcn_data"]["status"] == "failed"
+
+
+def test_ghcn_alternating_save_parquet_and_wide_no_cache_collision(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify alternating save_parquet=True and save_parquet=False on same output_dir never collides."""
+    meta = _make_daily_metadata([
+        {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"}
+    ])
+    monkeypatch.setattr(GHCNDaily, "get_station_metadata", classmethod(lambda cls, cache_dir="": meta))
+
+    fetch_count = 0
+
+    async def _fake_fetch(self: GHCNDaily, **kwargs: Any) -> pd.DataFrame:
+        nonlocal fetch_count
+        fetch_count += 1
+        return pd.DataFrame({
+            "time": [pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02")],
+            "lat": [-1.32, -1.32],
+            "lon": [36.92, 36.92],
+            "elev": [1624.0, 1624.0],
+            "station": ["KE000063740", "KE000063740"],
+            "observation": [28.0, 29.5],
+            "variable": ["t2m_max", "t2m_max"],
+            "lat_lon": ["-1.32_36.92", "-1.32_36.92"],
+        })
+
+    monkeypatch.setattr(GHCNDaily, "_fetch", _fake_fetch)
+
+    out_dir = tmp_path / "shared_cache_dir"
+    ext = GHCNExtractor(output_dir=out_dir)
+
+    pq_path = ext.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        stations=["KE000063740"],
+        variables=["t2m_max"],
+        save_parquet=True,
+        format="wide",
+        resume=True,
+        keep_cache=True,
+        show_progress=False,
+    )
+    assert isinstance(pq_path, Path) and pq_path.is_file()
+    semi_df = pd.read_parquet(pq_path)
+    assert list(semi_df.columns) == ["time", "station_id", "2m_temperature_max"]
+
+    wide_df = ext.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        stations=["KE000063740"],
+        variables=["t2m_max"],
+        save_parquet=False,
+        format="wide",
+        resume=True,
+        keep_cache=True,
+        show_progress=False,
+    )
+    assert isinstance(wide_df, pd.DataFrame)
+    assert isinstance(wide_df.columns, pd.MultiIndex)
+    assert wide_df.columns.names == ["station_id", "parameter"]
+    assert ("KE000063740", "2m_temperature_max") in wide_df.columns
+    assert wide_df[("KE000063740", "2m_temperature_max")].iloc[0] == pytest.approx(28.0)
+
+    # Re-run both modes from cache without refetching or corrupting schemas
+    calls_before_resume = fetch_count
+    pq_path_2 = ext.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        stations=["KE000063740"],
+        variables=["t2m_max"],
+        save_parquet=True,
+        format="wide",
+        resume=True,
+        keep_cache=True,
+        show_progress=False,
+    )
+    wide_df_2 = ext.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-02",
+        stations=["KE000063740"],
+        variables=["t2m_max"],
+        save_parquet=False,
+        format="wide",
+        resume=True,
+        keep_cache=True,
+        show_progress=False,
+    )
+    assert fetch_count == calls_before_resume
+    assert pq_path_2 == pq_path
+    assert isinstance(wide_df_2.columns, pd.MultiIndex)
+    assert ("KE000063740", "2m_temperature_max") in wide_df_2.columns
+
+
+def test_ghcn_daily_partial_variable_s3_503_propagates_with_ncei_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify partial-variable S3 HTTP 503 is not swallowed when another station enters NCEI fallback."""
+    meta = _make_daily_metadata([
+        {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"},
+        {"ID": "KE000063612", "LAT": 3.12, "LON": 35.62, "ELEV": 515.0, "NAME": "LODWAR"},
+    ])
+    monkeypatch.setattr(GHCNDaily, "get_station_metadata", classmethod(lambda cls, cache_dir="": meta))
+
+    resp_503 = requests.Response()
+    resp_503.status_code = 503
+    resp_503.reason = "Service Unavailable"
+    err_503 = requests.HTTPError("HTTP 503 Service Unavailable", response=resp_503)
+
+    async def _partial_s3(self: GHCNDaily, station: str, element: str) -> pd.DataFrame:
+        if station == "KE000063740" and element == "TMAX":
+            return pd.DataFrame({
+                "ID": ["KE000063740"],
+                "DATE": ["20240101"],
+                "DATA_VALUE": [280.0],
+                "Q_FLAG": [""],
+            })
+        if station == "KE000063740" and element == "PRCP":
+            raise err_503
+        # KE000063612 absent on S3 -> enters NCEI fallback
+        return pd.DataFrame()
+
+    async def _ncei_only_st2(self: GHCNDaily, station: str) -> pd.DataFrame:
+        if station == "KE000063612":
+            return pd.DataFrame({
+                "STATION": ["KE000063612"],
+                "DATE": ["2024-01-01"],
+                "TMAX": [340.0],
+                "PRCP": [50.0],
+            })
+        return pd.DataFrame()
+
+    monkeypatch.setattr(GHCNDaily, "_fetch_station_element", _partial_s3)
+    monkeypatch.setattr(GHCNDaily, "_fetch_ncei_station", _ncei_only_st2)
+
+    daily = GHCNDaily(stations=["KE000063740", "KE000063612"], cache_dir=str(tmp_path / "partial_503"))
+    with pytest.raises(requests.HTTPError, match="503"):
+        daily._run_async(
+            daily._fetch(
+                variables=["t2m_max", "precipitation"],
+                start_date="2024-01-01",
+                end_date="2024-01-01",
+                format="long",
+            )
+        )
+
+    # When NCEI recovers KE000063740 with valid non-empty data, error is cleared
+    async def _ncei_recovers_both(self: GHCNDaily, station: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            "STATION": [station],
+            "DATE": ["2024-01-01"],
+            "TMAX": [280.0 if station == "KE000063740" else 340.0],
+            "PRCP": [120.0 if station == "KE000063740" else 50.0],
+        })
+
+    monkeypatch.setattr(GHCNDaily, "_fetch_ncei_station", _ncei_recovers_both)
+    recovered = daily._run_async(
+        daily._fetch(
+            variables=["t2m_max", "precipitation"],
+            start_date="2024-01-01",
+            end_date="2024-01-01",
+            format="long",
+        )
+    )
+    assert set(recovered["station"]) == {"KE000063740", "KE000063612"}
+    st1_prcp = recovered[(recovered["station"] == "KE000063740") & (recovered["variable"] == "precipitation")]
+    assert st1_prcp["observation"].iloc[0] == pytest.approx(12.0)
+
+
+def test_ghcn_lexicon_canonicalization_aggregation_and_pr_qc() -> None:
+    """Verify GHCN canonicalization, lexicon parity, to_wide aggregation (dapr/wt03/wt08), and 'pr' QC bounds."""
+    assert _canonicalize_ghcn_variable("t") == "2m_temperature"
+    assert _canonicalize_ghcn_variable("dapr") == "multiday_precipitation_days"
+    assert _canonicalize_ghcn_variable("multiday_days") == "multiday_precipitation_days"
+    assert _canonicalize_ghcn_variable("wt03") == "thunderstorm_indicator"
+    assert _canonicalize_ghcn_variable("wt08") == "dust_haze_indicator"
+    assert _canonicalize_ghcn_variable("obs_temp") == "2m_temperature"
+    assert _canonicalize_ghcn_variable("stp") == "surface_pressure"
+    assert _canonicalize_ghcn_variable("slp") == "mean_sea_level_pressure"
+
+    assert _get_ghcn_aggregation_method("dapr") == "sum"
+    assert _get_ghcn_aggregation_method("wt03") == "max"
+    assert _get_ghcn_aggregation_method("wt08") == "max"
+
+    # Daily & hourly lexicon parity + SourceRegistry resolution fallback
+    elem_obs, conv_obs, _ = resolve_daily_variable("observation_temperature")
+    assert elem_obs == "TOBS" and conv_obs(245.0) == pytest.approx(24.5)
+    assert resolve_daily_variable("awdr")[0] == "AWDR"
+    assert resolve_daily_variable("wind_direction")[0] == "AWDR"
+    assert resolve_daily_variable("wind_from_direction")[0] == "AWDR"
+    assert resolve_daily_variable("rhav")[0] == "RHAV"
+    assert resolve_daily_variable("relative_humidity")[0] == "RHAV"
+    elem_air, conv_air, _ = resolve_daily_variable("air_temperature")
+    assert elem_air == "TAVG" and conv_air(210.0) == pytest.approx(21.0)
+
+    col_stp, conv_stp, _ = resolve_hourly_variable("station_level_pressure")
+    assert col_stp == "station_level_pressure" and conv_stp(840.0) == pytest.approx(84000.0)
+    col_slp, conv_slp, _ = resolve_hourly_variable("sea_level_pressure")
+    assert col_slp == "sea_level_pressure" and conv_slp(1012.5) == pytest.approx(101250.0)
+    col_msl, conv_msl, _ = resolve_hourly_variable("msl")
+    assert col_msl == "sea_level_pressure" and conv_msl(1010.0) == pytest.approx(101000.0)
+    assert "station_level_pressure" in GHCNHourlyLexicon
+    assert "sea_level_pressure" in GHCNHourlyLexicon
+
+    # to_wide physical aggregation for dapr (sum), wt03 (max), wt08 (max)
+    dup_df = pd.DataFrame({
+        "time": ["2024-01-01"] * 6,
+        "station": ["KE000063740"] * 6,
+        "variable": ["dapr", "dapr", "wt03", "wt03", "wt08", "wt08"],
+        "observation": [2.0, 3.0, 0.0, 1.0, 0.0, 1.0],
+    })
+    wide = to_wide(dup_df)
+    assert wide[("KE000063740", "dapr")].iloc[0] == pytest.approx(5.0)
+    assert wide[("KE000063740", "wt03")].iloc[0] == pytest.approx(1.0)
+    assert wide[("KE000063740", "wt08")].iloc[0] == pytest.approx(1.0)
+
+    # clean_daily_dataframe enforces [0.0, 500.0] mm bounds on 'pr' alias
+    pr_df = pd.DataFrame({
+        "variable": ["pr", "pr", "pr", "pr", "pr"],
+        "observation": [-5.0, 0.0, 42.5, 500.0, 550.0],
+    })
+    cleaned_pr = clean_daily_dataframe(pr_df, apply_qc=True)
+    assert cleaned_pr["observation"].tolist() == pytest.approx([0.0, 42.5, 500.0])
+
+
+def test_ghcn_extractor_dry_run(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify GHCNExtractor.extract(..., dry_run=True) returns ExtractionEstimate without network I/O."""
+    monkeypatch.setattr(
+        ghcnd_mod,
+        "http_get_bytes",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Network call prohibited during dry_run")),
+    )
+
+    ext_daily = GHCNExtractor(output_dir=tmp_path / "dry_daily", resolution="daily")
+    est_daily = ext_daily.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-31",
+        stations=["KE000063740", "KE000063612"],
+        variables=["t2m_max", "precipitation"],
+        dry_run=True,
+    )
+    assert isinstance(est_daily, ExtractionEstimate)
+    assert est_daily.num_units >= 1
+    assert est_daily.estimated_requests >= 1
+    assert est_daily.estimated_size_mb >= 0.0
+
+    ext_hourly = GHCNExtractor(output_dir=tmp_path / "dry_hourly", resolution="hourly")
+    est_hourly = ext_hourly.extract(
+        start_date="2024-01-01",
+        end_date="2024-01-07",
+        stations=["HKJK"],
+        variables=["t", "station_level_pressure"],
+        dry_run=True,
+    )
+    assert isinstance(est_hourly, ExtractionEstimate)
+    assert est_hourly.num_units >= 1
+    assert est_hourly.estimated_requests >= 1
+
+
+def test_ghcn_daily_qc_preserves_wind_direction_and_bounds_rh() -> None:
+    """Verify wind_direction/wind_from_direction use [0, 360] deg bounds and RH uses [0, 100] % (MW-35)."""
+    df = pd.DataFrame({
+        "variable": [
+            "wind_direction",
+            "wind_direction",
+            "wind_direction",
+            "wind_from_direction",
+            "awdr",
+            "wind_speed",
+            "wind_speed",
+            "relative_humidity",
+            "relative_humidity",
+            "rhav",
+        ],
+        "observation": [45.0, 270.0, 400.0, 180.0, 355.0, 12.0, 95.0, 65.0, 120.0, -5.0],
+    })
+    cleaned = clean_daily_dataframe(df, apply_qc=True)
+    kept_pairs = list(zip(cleaned["variable"].tolist(), cleaned["observation"].tolist()))
+    assert kept_pairs == [
+        ("wind_direction", 45.0),
+        ("wind_direction", 270.0),
+        ("wind_from_direction", 180.0),
+        ("awdr", 355.0),
+        ("wind_speed", 12.0),
+        ("relative_humidity", 65.0),
+    ]
+
+
+def test_ghcn_daily_ncei_fallback_does_not_double_s3_precipitation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify NCEI fallback replaces prior S3 extensive observations rather than doubling PRCP (MW-20/MW-33)."""
+    meta = _make_daily_metadata([
+        {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"},
+    ])
+    monkeypatch.setattr(GHCNDaily, "get_station_metadata", classmethod(lambda cls, cache_dir="": meta))
+
+    resp_503 = requests.Response()
+    resp_503.status_code = 503
+    resp_503.reason = "Service Unavailable"
+    err_503 = requests.HTTPError("HTTP 503 Service Unavailable", response=resp_503)
+
+    async def _partial_s3(self: GHCNDaily, station: str, element: str) -> pd.DataFrame:
+        if element == "PRCP":
+            return pd.DataFrame({
+                "ID": [station],
+                "DATE": ["20240101"],
+                "DATA_VALUE": [100.0],  # 10.0 mm
+                "Q_FLAG": [""],
+            })
+        raise err_503
+
+    async def _ncei_full(self: GHCNDaily, station: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            "STATION": [station],
+            "DATE": ["2024-01-01"],
+            "PRCP": [100.0],  # 10.0 mm
+            "TMAX": [280.0],  # 28.0 degC
+        })
+
+    monkeypatch.setattr(GHCNDaily, "_fetch_station_element", _partial_s3)
+    monkeypatch.setattr(GHCNDaily, "_fetch_ncei_station", _ncei_full)
+
+    daily = GHCNDaily(stations=["KE000063740"], cache_dir=str(tmp_path / "daily_no_double"))
+    out = daily._run_async(
+        daily._fetch(
+            variables=["precipitation", "t2m_max"],
+            start_date="2024-01-01",
+            end_date="2024-01-01",
+            format="long",
+        )
+    )
+    prcp_vals = out.loc[out["variable"] == "precipitation", "observation"].tolist()
+    tmax_vals = out.loc[out["variable"] == "t2m_max", "observation"].tolist()
+    assert prcp_vals == pytest.approx([10.0])
+    assert tmax_vals == pytest.approx([28.0])
+
+
+def test_ghcn_hourly_por_fallback_does_not_double_s3_precipitation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Verify POR fallback replaces prior per-year S3 frames rather than doubling overlapping-year precip (MW-20/MW-33)."""
+    meta = _make_hourly_metadata([
+        {"ID": "KEI0000HKJK", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA", "ICAO": "HKJK"},
+    ])
+    monkeypatch.setattr(GHCNHourly, "get_station_metadata", classmethod(lambda cls, cache_dir="": meta))
+
+    resp_503 = requests.Response()
+    resp_503.status_code = 503
+    resp_503.reason = "Service Unavailable"
+    err_503 = requests.HTTPError("HTTP 503 Service Unavailable", response=resp_503)
+
+    async def _partial_year(
+        self: GHCNHourly, station: str, year: int, access_method: str = "auto"
+    ) -> pd.DataFrame:
+        if year == 2023:
+            return pd.DataFrame({
+                "STATION": [station],
+                "DATE": ["2023-06-01T12:00:00"],
+                "LATITUDE": [-1.32],
+                "LONGITUDE": [36.92],
+                "ELEVATION": [1624.0],
+                "precipitation": [5.0],
+                "precipitation_Quality_Code": ["5"],
+            })
+        raise err_503
+
+    async def _por_full(self: GHCNHourly, station: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            "STATION": [station, station],
+            "DATE": ["2023-06-01T12:00:00", "2024-06-01T12:00:00"],
+            "LATITUDE": [-1.32, -1.32],
+            "LONGITUDE": [36.92, 36.92],
+            "ELEVATION": [1624.0, 1624.0],
+            "precipitation": [5.0, 3.0],
+            "precipitation_Quality_Code": ["5", "5"],
+        })
+
+    monkeypatch.setattr(GHCNHourly, "_fetch_station_year", _partial_year)
+    monkeypatch.setattr(GHCNHourly, "_fetch_station_por", _por_full)
+
+    hourly = GHCNHourly(stations=["KEI0000HKJK"], cache_dir=str(tmp_path / "hourly_no_double"))
+    out = hourly._run_async(
+        hourly._fetch(
+            variables=["precipitation"],
+            start_date="2023-01-01",
+            end_date="2024-12-31",
+            format="long",
+            access_method="auto",
+        )
+    )
+    out = out.sort_values("time").reset_index(drop=True)
+    assert out["observation"].tolist() == pytest.approx([5.0, 3.0])

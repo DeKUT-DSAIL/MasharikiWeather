@@ -24,7 +24,6 @@ import ssl
 import threading
 import time
 import uuid
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
@@ -70,43 +69,44 @@ API_BASE_URL = "https://datahub.tahmo.org"
 MAX_REQUEST_DAYS = 365
 DATASETS = ("controlled", "raw")
 SENSOR_COL_PATTERN = re.compile(
-    r"^(?P<variable>[a-zA-Z0-9_]+?)_(?P<sensor>(?:[sS]\d+|\d+|sensor_?\d+))$"
+    r"^(?P<variable>[a-zA-Z0-9_]+?)_(?P<sensor>(?:s\d+|\d+|sensor_?\d+))$",
+    re.IGNORECASE,
 )
 
 # Bidirectional Cross-Source Harmonization Registry for TAHMO (33 Variables)
 TAHMO_SHORT_TO_CANONICAL: Dict[str, str] = {
-    # 33 primary short codes
+    # 33 primary short codes (aligned 1:1 with SourceRegistry.get("tahmo").variables)
     "ap": "surface_pressure",
     "cp": "convective_precipitation",
     "dw": "water_depth",
-    "ec": "electrical_conductivity",
-    "ew": "pore_water_electrical_conductivity",
-    "ht": "humidity_sensor_temperature",
+    "ec": "soil_electrical_conductivity",
+    "ew": "water_electrical_conductivity",
+    "ht": "relative_humidity_sensor_temperature",
     "lb": "logger_battery_voltage",
-    "ld": "lightning_distance",
+    "ld": "lightning_average_distance",
     "le": "lightning_strike_count",
-    "lp": "logger_pressure",
-    "lt": "logger_temperature",
-    "mp": "matric_potential",
+    "lp": "logger_internal_pressure",
+    "lt": "logger_internal_temperature",
+    "mp": "soil_matric_potential",
     "pd": "precipitation_drop_count",
     "pr": "total_precipitation",
-    "pt": "precipitation_tip_count",
+    "pt": "tipping_bucket_tip_count",
     "pw": "permittivity_pore_water",
     "rh": "relative_humidity",
-    "rn": "rain_rate",
+    "rn": "precipitation_rate",
     "sd": "sunshine_duration",
     "sm": "soil_moisture",
-    "sr": "surface_solar_radiation_downwards",
+    "sr": "surface_downwelling_shortwave_flux",
     "tc": "canopy_temperature",
     "td": "2m_dewpoint_temperature",
     "te": "2m_temperature",
-    "tp": "precipitation_temperature",
+    "tp": "temperature_probe",
     "uv": "uv_index",
     "vp": "vapor_pressure",
-    "wd": "wind_from_direction",
+    "wd": "wind_direction",
     "wg": "wind_speed_of_gust",
     "wl": "water_level",
-    "wq": "water_discharge",
+    "wq": "water_volume_transport_in_river",
     "ws": "wind_speed",
     "wv": "water_velocity",
     # Backward compatibility and common aliases
@@ -116,64 +116,93 @@ TAHMO_SHORT_TO_CANONICAL: Dict[str, str] = {
     "precipitation": "total_precipitation",
     "cumulative_precip": "convective_precipitation",
     "cumulative_precipitation": "convective_precipitation",
-    "rad": "surface_solar_radiation_downwards",
-    "solar_radiation": "surface_solar_radiation_downwards",
+    "rad": "surface_downwelling_shortwave_flux",
+    "solar_radiation": "surface_downwelling_shortwave_flux",
+    "ghi": "surface_downwelling_shortwave_flux",
+    "shortwave_radiation": "surface_downwelling_shortwave_flux",
+    "surface_downwelling_shortwave_flux": "surface_downwelling_shortwave_flux",
+    "ssrd": "surface_solar_radiation_downwards",
+    "surface_solar_radiation_downwards": "surface_solar_radiation_downwards",
+    "rain_rate": "precipitation_rate",
+    "rainfall_rate": "precipitation_rate",
+    "precip_rate": "precipitation_rate",
     "pres": "surface_pressure",
     "pressure": "surface_pressure",
     "dewpoint": "2m_dewpoint_temperature",
     "dew_point_temperature": "2m_dewpoint_temperature",
+    "wind_from_direction": "wind_direction",
     "wind_gust": "wind_speed_of_gust",
     "gust": "wind_speed_of_gust",
+    "lightning_distance": "lightning_average_distance",
     "lightning_events": "lightning_strike_count",
     "logger_battery": "logger_battery_voltage",
+    "logger_pressure": "logger_internal_pressure",
+    "logger_temperature": "logger_internal_temperature",
+    "electrical_conductivity": "soil_electrical_conductivity",
+    "pore_water_electrical_conductivity": "water_electrical_conductivity",
+    "humidity_sensor_temperature": "relative_humidity_sensor_temperature",
+    "matric_potential": "soil_matric_potential",
+    "precipitation_tip_count": "tipping_bucket_tip_count",
+    "precipitation_temperature": "temperature_probe",
+    "water_discharge": "water_volume_transport_in_river",
     "volumetric_soil_moisture": "soil_moisture",
-    "surface_downwelling_shortwave_flux": "surface_solar_radiation_downwards",
-    "ssrd": "surface_solar_radiation_downwards",
 }
 
 TAHMO_CANONICAL_TO_SHORT: Dict[str, str] = {
-    # 33 canonical names to primary short codes
+    # 33 canonical names and backward-compatible aliases to primary short codes
     "surface_pressure": "ap",
+    "pres": "ap",
+    "pressure": "ap",
     "convective_precipitation": "cp",
     "cumulative_precipitation": "cp",
+    "cumulative_precip": "cp",
     "water_depth": "dw",
-    "electrical_conductivity": "ec",
     "soil_electrical_conductivity": "ec",
-    "pore_water_electrical_conductivity": "ew",
+    "electrical_conductivity": "ec",
     "water_electrical_conductivity": "ew",
-    "humidity_sensor_temperature": "ht",
+    "pore_water_electrical_conductivity": "ew",
     "relative_humidity_sensor_temperature": "ht",
+    "humidity_sensor_temperature": "ht",
     "logger_battery_voltage": "lb",
     "logger_battery": "lb",
-    "lightning_distance": "ld",
+    "battery_voltage": "lb",
     "lightning_average_distance": "ld",
+    "lightning_distance": "ld",
     "lightning_strike_count": "le",
     "lightning_event_count": "le",
     "lightning_events": "le",
-    "logger_pressure": "lp",
+    "lightning_strikes": "le",
     "logger_internal_pressure": "lp",
-    "logger_temperature": "lt",
+    "logger_pressure": "lp",
     "logger_internal_temperature": "lt",
-    "matric_potential": "mp",
+    "logger_temperature": "lt",
     "soil_matric_potential": "mp",
+    "matric_potential": "mp",
     "precipitation_drop_count": "pd",
+    "drop_count": "pd",
     "total_precipitation": "pr",
     "precipitation": "pr",
     "precip": "pr",
-    "precipitation_tip_count": "pt",
     "tipping_bucket_tip_count": "pt",
+    "precipitation_tip_count": "pt",
+    "tip_count": "pt",
     "permittivity_pore_water": "pw",
     "relative_humidity": "rh",
-    "rain_rate": "rn",
     "precipitation_rate": "rn",
+    "rain_rate": "rn",
+    "rainfall_rate": "rn",
+    "precip_rate": "rn",
     "rainfall_amount": "rn",
     "sunshine_duration": "sd",
     "soil_moisture": "sm",
     "volumetric_soil_moisture": "sm",
-    "surface_solar_radiation_downwards": "sr",
+    "vwc": "sm",
     "surface_downwelling_shortwave_flux": "sr",
+    "surface_solar_radiation_downwards": "sr",
     "ssrd": "sr",
     "solar_radiation": "sr",
+    "shortwave_radiation": "sr",
+    "ghi": "sr",
     "rad": "sr",
     "canopy_temperature": "tc",
     "2m_dewpoint_temperature": "td",
@@ -182,24 +211,27 @@ TAHMO_CANONICAL_TO_SHORT: Dict[str, str] = {
     "2m_temperature": "te",
     "temperature": "te",
     "temp": "te",
-    "precipitation_temperature": "tp",
     "temperature_probe": "tp",
+    "precipitation_temperature": "tp",
     "uv_index": "uv",
     "ultraviolet_radiation": "uv",
+    "ultraviolet_index": "uv",
     "vapor_pressure": "vp",
-    "wind_from_direction": "wd",
+    "vapour_pressure": "vp",
     "wind_direction": "wd",
+    "wind_from_direction": "wd",
     "wind_speed_of_gust": "wg",
     "wind_gust": "wg",
     "gust": "wg",
     "water_level": "wl",
-    "water_discharge": "wq",
     "water_volume_transport_in_river": "wq",
+    "water_discharge": "wq",
+    "discharge": "wq",
     "wind_speed": "ws",
     "water_velocity": "wv",
 }
 
-# Standard parameters catalog inventory for TAHMO (33 Variables)
+# Standard parameters catalog inventory for TAHMO (33 Variables, aligned with registry.py & units.py)
 DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
     {
         "parameter": "surface_pressure",
@@ -225,35 +257,35 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "parameter": "water_depth",
         "canonical_name": "water_depth",
         "short_code": "dw",
-        "standard_name": "depth_to_water_table",
-        "units": "mm",
+        "standard_name": "depth",
+        "units": "m",
         "physical_type": "HYDROLOGICAL",
         "resampling_method": "mean",
-        "description": "Surface water depth or depth to water level.",
+        "description": "Depth of water column above sensor datum or channel bed.",
     },
     {
-        "parameter": "electrical_conductivity",
-        "canonical_name": "electrical_conductivity",
+        "parameter": "soil_electrical_conductivity",
+        "canonical_name": "soil_electrical_conductivity",
         "short_code": "ec",
-        "standard_name": "electrical_conductivity",
-        "units": "mS cm-1",
+        "standard_name": "soil_electrical_conductivity",
+        "units": "mS cm**-1",
         "physical_type": "ELECTRICAL",
         "resampling_method": "mean",
         "description": "Bulk soil electrical conductivity.",
     },
     {
-        "parameter": "pore_water_electrical_conductivity",
-        "canonical_name": "pore_water_electrical_conductivity",
+        "parameter": "water_electrical_conductivity",
+        "canonical_name": "water_electrical_conductivity",
         "short_code": "ew",
-        "standard_name": "electrical_conductivity_of_water",
-        "units": "mS cm-1",
+        "standard_name": "sea_water_electrical_conductivity",
+        "units": "mS cm**-1",
         "physical_type": "ELECTRICAL",
         "resampling_method": "mean",
-        "description": "Electrical conductivity of soil pore water.",
+        "description": "Aqueous electrical conductivity of surface or pore water.",
     },
     {
-        "parameter": "humidity_sensor_temperature",
-        "canonical_name": "humidity_sensor_temperature",
+        "parameter": "relative_humidity_sensor_temperature",
+        "canonical_name": "relative_humidity_sensor_temperature",
         "short_code": "ht",
         "standard_name": "temperature",
         "units": "degC",
@@ -272,28 +304,28 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Data logger battery voltage or state of charge.",
     },
     {
-        "parameter": "lightning_distance",
-        "canonical_name": "lightning_distance",
+        "parameter": "lightning_average_distance",
+        "canonical_name": "lightning_average_distance",
         "short_code": "ld",
-        "standard_name": "lightning_strike_distance",
+        "standard_name": "lightning_distance",
         "units": "km",
         "physical_type": "PHYSICAL",
         "resampling_method": "mean",
-        "description": "Estimated distance to detected lightning strike event.",
+        "description": "Estimated average distance to detected lightning strike events.",
     },
     {
         "parameter": "lightning_strike_count",
         "canonical_name": "lightning_strike_count",
         "short_code": "le",
-        "standard_name": "number_of_lightning_flashes",
-        "units": "counts",
+        "standard_name": "number_of_lightning_discharges",
+        "units": "count",
         "physical_type": "DIAGNOSTIC",
         "resampling_method": "sum",
         "description": "Number of detected lightning strike events.",
     },
     {
-        "parameter": "logger_pressure",
-        "canonical_name": "logger_pressure",
+        "parameter": "logger_internal_pressure",
+        "canonical_name": "logger_internal_pressure",
         "short_code": "lp",
         "standard_name": "air_pressure",
         "units": "Pa",
@@ -302,8 +334,8 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Barometric pressure inside logger enclosure.",
     },
     {
-        "parameter": "logger_temperature",
-        "canonical_name": "logger_temperature",
+        "parameter": "logger_internal_temperature",
+        "canonical_name": "logger_internal_temperature",
         "short_code": "lt",
         "standard_name": "temperature",
         "units": "degC",
@@ -312,10 +344,10 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Internal temperature of data logger enclosure.",
     },
     {
-        "parameter": "matric_potential",
-        "canonical_name": "matric_potential",
+        "parameter": "soil_matric_potential",
+        "canonical_name": "soil_matric_potential",
         "short_code": "mp",
-        "standard_name": "soil_matric_potential",
+        "standard_name": "soil_water_potential",
         "units": "kPa",
         "physical_type": "HYDROLOGICAL",
         "resampling_method": "mean",
@@ -325,8 +357,8 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "parameter": "precipitation_drop_count",
         "canonical_name": "precipitation_drop_count",
         "short_code": "pd",
-        "standard_name": "number_of_hydrometeors",
-        "units": "counts",
+        "standard_name": "number_of_precipitation_drops",
+        "units": "count",
         "physical_type": "PRECIPITATION",
         "resampling_method": "sum",
         "description": "Optical disdrometer raindrop count.",
@@ -342,11 +374,11 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Cumulative liquid precipitation measured by tipping bucket or optical rain gauge.",
     },
     {
-        "parameter": "precipitation_tip_count",
-        "canonical_name": "precipitation_tip_count",
+        "parameter": "tipping_bucket_tip_count",
+        "canonical_name": "tipping_bucket_tip_count",
         "short_code": "pt",
-        "standard_name": "number_of_tipping_bucket_tips",
-        "units": "counts",
+        "standard_name": "number_of_rain_gauge_tips",
+        "units": "count",
         "physical_type": "PRECIPITATION",
         "resampling_method": "sum",
         "description": "Number of tipping bucket rain gauge tips.",
@@ -372,14 +404,14 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Near-surface relative humidity measured at ~2m.",
     },
     {
-        "parameter": "rain_rate",
-        "canonical_name": "rain_rate",
+        "parameter": "precipitation_rate",
+        "canonical_name": "precipitation_rate",
         "short_code": "rn",
         "standard_name": "rainfall_rate",
         "units": "mm h-1",
         "physical_type": "PRECIPITATION",
-        "resampling_method": "sum",
-        "description": "Instantaneous rainfall rate or precipitation intensity.",
+        "resampling_method": "mean",
+        "description": "Instantaneous or step-averaged liquid precipitation rate.",
     },
     {
         "parameter": "sunshine_duration",
@@ -396,26 +428,26 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "canonical_name": "soil_moisture",
         "short_code": "sm",
         "standard_name": "volume_fraction_of_water_in_soil",
-        "units": "m3 m-3",
+        "units": "m**3 m**-3",
         "physical_type": "HYDROLOGICAL",
         "resampling_method": "mean",
         "description": "Volumetric soil water content.",
     },
     {
-        "parameter": "surface_solar_radiation_downwards",
-        "canonical_name": "surface_solar_radiation_downwards",
+        "parameter": "surface_downwelling_shortwave_flux",
+        "canonical_name": "surface_downwelling_shortwave_flux",
         "short_code": "sr",
         "standard_name": "surface_downwelling_shortwave_flux_in_air",
-        "units": "W m-2",
+        "units": "W m**-2",
         "physical_type": "RADIATION",
         "resampling_method": "mean",
-        "description": "Downwelling shortwave solar radiation flux.",
+        "description": "Instantaneous or step-mean downwelling shortwave solar irradiance.",
     },
     {
         "parameter": "canopy_temperature",
         "canonical_name": "canopy_temperature",
         "short_code": "tc",
-        "standard_name": "canopy_temperature",
+        "standard_name": "surface_temperature",
         "units": "degC",
         "physical_type": "PHYSICAL",
         "resampling_method": "mean",
@@ -442,14 +474,14 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Near-surface dry bulb air temperature at ~2m elevation.",
     },
     {
-        "parameter": "precipitation_temperature",
-        "canonical_name": "precipitation_temperature",
+        "parameter": "temperature_probe",
+        "canonical_name": "temperature_probe",
         "short_code": "tp",
         "standard_name": "temperature",
         "units": "degC",
         "physical_type": "PHYSICAL",
         "resampling_method": "mean",
-        "description": "Temperature of hydrometeors / precipitation sensor element.",
+        "description": "Auxiliary contact-probe temperature measurement.",
     },
     {
         "parameter": "uv_index",
@@ -465,15 +497,15 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "parameter": "vapor_pressure",
         "canonical_name": "vapor_pressure",
         "short_code": "vp",
-        "standard_name": "water_vapor_pressure",
+        "standard_name": "water_vapor_partial_pressure_in_air",
         "units": "Pa",
         "physical_type": "PHYSICAL",
         "resampling_method": "mean",
         "description": "Atmospheric water vapor partial pressure.",
     },
     {
-        "parameter": "wind_from_direction",
-        "canonical_name": "wind_from_direction",
+        "parameter": "wind_direction",
+        "canonical_name": "wind_direction",
         "short_code": "wd",
         "standard_name": "wind_from_direction",
         "units": "degrees",
@@ -486,7 +518,7 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "canonical_name": "wind_speed_of_gust",
         "short_code": "wg",
         "standard_name": "wind_speed_of_gust",
-        "units": "m s-1",
+        "units": "m s**-1",
         "physical_type": "PHYSICAL",
         "resampling_method": "max",
         "description": "Peak instantaneous horizontal wind gust speed.",
@@ -502,11 +534,11 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "description": "Surface water level or water table elevation.",
     },
     {
-        "parameter": "water_discharge",
-        "canonical_name": "water_discharge",
+        "parameter": "water_volume_transport_in_river",
+        "canonical_name": "water_volume_transport_in_river",
         "short_code": "wq",
         "standard_name": "water_volume_transport_in_river_channel",
-        "units": "m3 s-1",
+        "units": "m**3 s**-1",
         "physical_type": "HYDROLOGICAL",
         "resampling_method": "mean",
         "description": "Volumetric stream or river water discharge.",
@@ -516,7 +548,7 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "canonical_name": "wind_speed",
         "short_code": "ws",
         "standard_name": "wind_speed",
-        "units": "m s-1",
+        "units": "m s**-1",
         "physical_type": "PHYSICAL",
         "resampling_method": "mean",
         "description": "Horizontal scalar wind speed at ~2m mast.",
@@ -526,7 +558,7 @@ DEFAULT_TAHMO_PARAMETERS: List[Dict[str, Any]] = [
         "canonical_name": "water_velocity",
         "short_code": "wv",
         "standard_name": "water_velocity",
-        "units": "m s-1",
+        "units": "m s**-1",
         "physical_type": "HYDROLOGICAL",
         "resampling_method": "mean",
         "description": "Surface or channel water flow velocity.",
@@ -609,15 +641,123 @@ def tahmo_canonical_to_short(var: str) -> str:
     return raw
 
 
+def _to_utc_naive_series(series: pd.Series) -> pd.Series:
+    """
+    Parse a Series of timestamps (including mixed ISO8601 offsets and fractional
+    seconds under pandas 3.0) into tz-naive UTC datetime64 values.
+
+    Mathematical docstring:
+    Input: Series of length N containing timestamps in arbitrary UTC offsets.
+    Output: Series of length N with tz-naive UTC timestamps t_utc = t - Delta_tz.
+    """
+    try:
+        parsed = pd.to_datetime(series, utc=True, format="mixed")
+    except TypeError:
+        parsed = pd.to_datetime(series, utc=True)
+    return parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+
+
+def _get_tahmo_aggregation(var_name: str, *, integrate_radiation: bool = False) -> str:
+    """
+    Resolve the physically conservative aggregation operator for a TAHMO variable
+    or sensor-qualified column name.
+
+    Mathematical docstring:
+    Input: Variable name or '<var>_<sensor>' label; integrate_radiation flag.
+    Output: Aggregation operator in {'sum', 'max', 'min', 'mean', 'last', 'static'}.
+            Returns 'sum' for integrated radiation ('sr' with integrate_radiation=True),
+            'max' for wind gust ('wg'), 'sum' for extensive accumulations/counts
+            ('pr', 'cp', 'pd', 'pt', 'le', 'sd'), and 'mean' for intensive state/rate variables.
+    """
+    base_var, _ = _split_sensor_column(str(var_name))
+    short_code = tahmo_canonical_to_short(base_var)
+    if integrate_radiation and short_code == "sr":
+        return "sum"
+    try:
+        return SourceRegistry.resolve_variable("tahmo", base_var).aggregation
+    except Exception:
+        try:
+            return SourceRegistry.resolve_variable("tahmo", short_code).aggregation
+        except Exception:
+            spec = resolve_variable_spec(base_var)
+            if spec is not None:
+                return spec.aggregation
+            return "mean"
+
+
+def _apply_physical_agg(grouped: Any, agg: str) -> pd.Series:
+    """Apply a physically conservative aggregation operator to a pandas SeriesGroupBy."""
+    if agg == "sum":
+        return grouped.sum(min_count=1)
+    if agg == "max":
+        return grouped.max()
+    if agg == "min":
+        return grouped.min()
+    if agg == "last":
+        return grouped.last()
+    return grouped.mean()
+
+
+def _physical_groupby_aggregate(
+    df: pd.DataFrame,
+    group_cols: Sequence[str],
+    value_cols: Sequence[str],
+    *,
+    integrate_radiation: bool = False,
+) -> pd.DataFrame:
+    """
+    Deduplicate rows sharing identical ``group_cols`` keys using physically
+    conservative per-variable aggregation operators (``sum(min_count=1)``,
+    ``max``, ``min``, ``last``, or ``mean``).
+
+    Mathematical docstring:
+    Input: DataFrame of shape ``(N_rows, |group_cols| + |value_cols|)``.
+    Output: Deduplicated DataFrame of shape ``(N_unique_keys, |group_cols| + |value_cols|)``
+            with float32 value columns and no duplicate key tuples.
+    """
+    keys = list(group_cols)
+    if df.empty or not value_cols:
+        return df.drop_duplicates(subset=keys, keep="last").reset_index(drop=True)
+    if not df.duplicated(subset=keys).any():
+        return df
+
+    gb = df.groupby(keys, sort=True, dropna=False)
+    agg_cols: Dict[str, pd.Series] = {}
+    for vc in value_cols:
+        agg_op = _get_tahmo_aggregation(str(vc), integrate_radiation=integrate_radiation)
+        agg_cols[vc] = _apply_physical_agg(gb[vc], agg_op).astype(np.float32)
+    return pd.DataFrame(agg_cols).reset_index()
+
+
 def _build_tahmo_source_spec() -> SourceSpec:
     """Resolve the built-in TAHMO SourceSpec from SourceRegistry."""
     SourceRegistry._ensure_builtins()
     if SourceRegistry.has("tahmo"):
         return SourceRegistry.get("tahmo")
+    try:
+        from .registry import _build_tahmo_variables
+
+        fallback_vars = _build_tahmo_variables()
+    except Exception:
+        from .units import VariableSpec
+
+        fallback_vars = {
+            p["canonical_name"]: VariableSpec(
+                canonical_name=p["canonical_name"],
+                canonical_unit=p["units"],
+                aggregation=p["resampling_method"],
+                aliases=(p["short_code"],),
+                description=p["description"],
+                cf_standard_name=p["standard_name"],
+                physical_type=p["physical_type"],
+            )
+            for p in DEFAULT_TAHMO_PARAMETERS
+        }
     return SourceSpec(
         name="tahmo",
         modality="station",
         extractor_cls="masharikiweather.extract.apis.tahmo:TAHMOExtractor",
+        variables=fallback_vars,
         aliases=("tahmo_station", "tahmo_stations", "tahmo_station_observations"),
         native_resolution="5min",
         default_partition_cadence="monthly",
@@ -1235,8 +1375,22 @@ class TAHMOExtractor(BaseStationExtractor):
             return pd.DataFrame()
 
         combined = pd.concat(flat_frames, ignore_index=True)
-        combined["time"] = pd.to_datetime(combined["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
-        combined = combined.drop_duplicates(subset=["time", "col"], keep="last")
+        combined["time"] = _to_utc_naive_series(combined["time"])
+        if combined.duplicated(subset=["time", "col"]).any():
+            agg_parts: List[pd.DataFrame] = []
+            for col_name, grp in combined.groupby("col", sort=False):
+                agg_op = _get_tahmo_aggregation(str(col_name), integrate_radiation=False)
+                series_agg = _apply_physical_agg(grp.groupby("time", sort=False)["value"], agg_op)
+                agg_parts.append(
+                    pd.DataFrame(
+                        {
+                            "time": series_agg.index,
+                            "col": col_name,
+                            "value": series_agg.to_numpy(dtype=np.float32),
+                        }
+                    )
+                )
+            combined = pd.concat(agg_parts, ignore_index=True)
         pivoted = combined.pivot(index="time", columns="col", values="value").astype(np.float32)
         pivoted.index.name = "time"
         pivoted = pivoted.sort_index()
@@ -1379,9 +1533,15 @@ class TAHMOExtractor(BaseStationExtractor):
         return slices
 
     @staticmethod
-    def _station_df_to_semi_wide(df: pd.DataFrame, station_code: str) -> pd.DataFrame:
+    def _station_df_to_semi_wide(
+        df: pd.DataFrame,
+        station_code: str,
+        *,
+        integrate_radiation: bool = False,
+    ) -> pd.DataFrame:
         """
-        Convert a single station DataFrame into O(1)-width semi-wide format with tz-naive UTC time.
+        Convert a single station DataFrame into O(1)-width semi-wide format with tz-naive UTC time
+        and physically conservative deduplication on ``(time, station_id, sensor_id)``.
 
         Mathematical docstring:
         Input: DataFrame indexed by time with sensor-qualified columns (e.g. 'te_S001402')
@@ -1398,12 +1558,21 @@ class TAHMOExtractor(BaseStationExtractor):
                 work = work.rename(columns={"index": "time"})
             else:
                 work = work.rename_axis("time").reset_index()
-        work["time"] = pd.to_datetime(work["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
+        work["time"] = _to_utc_naive_series(work["time"])
 
         if "sensor_id" in work.columns:
             if "station_id" not in work.columns:
                 work["station_id"] = station_code
-            return work
+            var_cols = [c for c in work.columns if c not in ("time", "station_id", "sensor_id")]
+            for vc in var_cols:
+                work[vc] = pd.to_numeric(work[vc], errors="coerce").astype(np.float32)
+            work = _physical_groupby_aggregate(
+                work,
+                ["time", "station_id", "sensor_id"],
+                var_cols,
+                integrate_radiation=integrate_radiation,
+            )
+            return work.sort_values(by=["time", "sensor_id"]).reset_index(drop=True)
 
         # Group columns by sensor_id without splitting multi-word variable names like uv_index
         sensor_groups: Dict[str, Dict[str, str]] = {}
@@ -1436,8 +1605,97 @@ class TAHMOExtractor(BaseStationExtractor):
             return pd.DataFrame(columns=["time", "station_id", "sensor_id"])
 
         combined = pd.concat(parts, axis=0, ignore_index=True, sort=False)
+        all_var_cols = [c for c in combined.columns if c not in ("time", "station_id", "sensor_id")]
+        combined = _physical_groupby_aggregate(
+            combined,
+            ["time", "station_id", "sensor_id"],
+            all_var_cols,
+            integrate_radiation=integrate_radiation,
+        )
         combined = combined.sort_values(by=["time", "sensor_id"]).reset_index(drop=True)
         return combined
+
+    @staticmethod
+    def _restore_station_time_index(df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Restore a sorted tz-naive UTC ``DatetimeIndex`` named ``"time"`` from a
+        cached single-station DataFrame so ``save_parquet=False`` cache hits match
+        fresh ``_extract_station`` outputs identically.
+        """
+        if df.empty:
+            return df
+        out = df.copy()
+        if "time" in out.columns:
+            out["time"] = _to_utc_naive_series(out["time"])
+            out = out.set_index("time")
+        elif "index" in out.columns:
+            out["index"] = _to_utc_naive_series(out["index"])
+            out = out.set_index("index")
+        else:
+            out.index = pd.DatetimeIndex(_to_utc_naive_series(pd.Series(out.index)))
+        out.index.name = "time"
+        return out.sort_index()
+
+    @staticmethod
+    def _is_compatible_legacy_station_parquet(
+        parquet_path: Path,
+        *,
+        expected_dataset: str,
+        expected_harmonize: bool,
+        expected_integrate_radiation: bool,
+        req_vars: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """
+        Validate that a legacy per-station cache Parquet is readable and compatible
+        with requested dataset tier, harmonization, radiation integration, and variables.
+        """
+        try:
+            import pyarrow.parquet as pq
+
+            schema = pq.read_schema(parquet_path)
+            meta = schema.metadata or {}
+
+            if b"mw_dataset" in meta:
+                if meta[b"mw_dataset"].decode("utf-8", errors="ignore") != expected_dataset:
+                    return False
+            elif expected_dataset != "controlled":
+                return False
+
+            if b"mw_harmonize" in meta:
+                if meta[b"mw_harmonize"].decode("utf-8", errors="ignore") != str(bool(expected_harmonize)):
+                    return False
+            elif not expected_harmonize:
+                return False
+
+            if b"mw_integrate_radiation" in meta:
+                if meta[b"mw_integrate_radiation"].decode("utf-8", errors="ignore") != str(
+                    bool(expected_integrate_radiation)
+                ):
+                    return False
+            elif expected_integrate_radiation:
+                return False
+
+            if req_vars:
+                ex_base_vars: Set[str] = set()
+                for c in schema.names:
+                    if c in ("time", "station_id", "station", "sensor_id", "index"):
+                        continue
+                    base_c, _ = _split_sensor_column(str(c))
+                    ex_base_vars.add(base_c)
+                    ex_base_vars.add(base_c.lower())
+                    ex_base_vars.add(tahmo_canonical_to_short(base_c))
+                for v in req_vars:
+                    v_str = str(v)
+                    v_short = tahmo_canonical_to_short(v_str)
+                    if (
+                        v_str not in ex_base_vars
+                        and v_str.lower() not in ex_base_vars
+                        and v_short not in ex_base_vars
+                    ):
+                        return False
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def _inspect_existing_yearly_parquet(
@@ -1445,6 +1703,7 @@ class TAHMOExtractor(BaseStationExtractor):
         *,
         expected_dataset: Optional[str] = None,
         expected_harmonize: Optional[bool] = None,
+        expected_integrate_radiation: Optional[bool] = None,
     ) -> Optional[
         Tuple[
             pd.Timestamp,
@@ -1458,7 +1717,8 @@ class TAHMOExtractor(BaseStationExtractor):
         Inspect an existing yearly TAHMO Parquet for global and per-station temporal coverage.
 
         Returns ``None`` if the file is corrupt, unreadable, empty, lacks required columns,
-        or has mismatched dataset/harmonize provenance metadata so the caller rebuilds it cleanly.
+        or has mismatched dataset/harmonize/integrate_radiation provenance metadata so the
+        caller rebuilds it cleanly.
 
         Mathematical docstring:
         Output: ``(min_day, max_day, stations_set, schema_cols, per_station_bounds)`` where
@@ -1470,13 +1730,26 @@ class TAHMOExtractor(BaseStationExtractor):
             schema = pq.read_schema(yearly_path)
             schema_cols = set(schema.names)
             meta = schema.metadata or {}
-            if expected_dataset is not None and b"mw_dataset" in meta:
-                recorded_ds = meta[b"mw_dataset"].decode("utf-8", errors="ignore")
-                if recorded_ds != expected_dataset:
+            if expected_dataset is not None:
+                if b"mw_dataset" in meta:
+                    recorded_ds = meta[b"mw_dataset"].decode("utf-8", errors="ignore")
+                    if recorded_ds != expected_dataset:
+                        return None
+                elif expected_dataset != "controlled":
                     return None
-            if expected_harmonize is not None and b"mw_harmonize" in meta:
-                recorded_harm = meta[b"mw_harmonize"].decode("utf-8", errors="ignore")
-                if recorded_harm != str(bool(expected_harmonize)):
+            if expected_harmonize is not None:
+                if b"mw_harmonize" in meta:
+                    recorded_harm = meta[b"mw_harmonize"].decode("utf-8", errors="ignore")
+                    if recorded_harm != str(bool(expected_harmonize)):
+                        return None
+                elif not expected_harmonize:
+                    return None
+            if expected_integrate_radiation is not None:
+                if b"mw_integrate_radiation" in meta:
+                    recorded_ir = meta[b"mw_integrate_radiation"].decode("utf-8", errors="ignore")
+                    if recorded_ir != str(bool(expected_integrate_radiation)):
+                        return None
+                elif expected_integrate_radiation:
                     return None
 
             read_cols = [c for c in ("time", "station_id") if c in schema_cols]
@@ -1487,9 +1760,7 @@ class TAHMOExtractor(BaseStationExtractor):
             if meta_df.empty:
                 return None
 
-            meta_df["time"] = (
-                pd.to_datetime(meta_df["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
-            )
+            meta_df["time"] = _to_utc_naive_series(meta_df["time"])
             meta_df = meta_df.dropna(subset=["time", "station_id"])
             if meta_df.empty:
                 return None
@@ -1545,6 +1816,7 @@ class TAHMOExtractor(BaseStationExtractor):
         *,
         dataset_tier: Optional[str] = None,
         harmonize: Optional[bool] = None,
+        integrate_radiation: Optional[bool] = None,
     ) -> Optional[Path]:
         """
         Atomically stream semi-wide per-station Parquet files into a single yearly Parquet
@@ -1595,6 +1867,8 @@ class TAHMOExtractor(BaseStationExtractor):
             schema_meta[b"mw_dataset"] = str(dataset_tier).encode("utf-8")
         if harmonize is not None:
             schema_meta[b"mw_harmonize"] = str(bool(harmonize)).encode("utf-8")
+        if integrate_radiation is not None:
+            schema_meta[b"mw_integrate_radiation"] = str(bool(integrate_radiation)).encode("utf-8")
         unified_schema = pa.schema(fields, metadata=schema_meta if schema_meta else None)
 
         dest_path = Path(dest_path)
@@ -1611,16 +1885,16 @@ class TAHMOExtractor(BaseStationExtractor):
                     del df
                     continue
                 if "sensor_id" not in df.columns:
-                    df = cls._station_df_to_semi_wide(df, code)
+                    df = cls._station_df_to_semi_wide(
+                        df, code, integrate_radiation=bool(integrate_radiation)
+                    )
                     if df.empty:
                         del df
                         continue
                 else:
                     if "time" not in df.columns:
                         df = df.reset_index()
-                    df["time"] = (
-                        pd.to_datetime(df["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
-                    )
+                    df["time"] = _to_utc_naive_series(df["time"])
 
                 n_rows = len(df)
                 arrays: List[pa.Array] = [
@@ -1665,18 +1939,25 @@ class TAHMOExtractor(BaseStationExtractor):
         zarr_path: Path,
         station_files: Optional[Sequence[Tuple[str, Path]]] = None,
         dataframes: Optional[Dict[str, pd.DataFrame]] = None,
+        *,
+        integrate_radiation: bool = False,
+        dataset_tier: str = "controlled",
     ) -> Optional[Path]:
         """
         Atomically write a multi-station Zarr store using ordinal sensor slots and incremental
         per-variable writes.
 
         Schema preserved (`MW-11`):
+        - Root dataset attributes: ``source="tahmo"``, ``layout="ordinal_slots"``,
+          ``schema_version=1``, ``dataset=dataset_tier``.
         - Single-sensor variables without sensor IDs: ``(time, station)``
         - Multi-sensor / sensor-qualified variables:
           ``(time, station, {var}_slot)`` + ``{var}_sensor_id(station, {var}_slot)``
+          with per-variable ``slot_dim`` and ``sensor_id_var`` attributes.
 
-        Stages into a sibling UUID ``.tmp.zarr`` directory and swaps atomically via
-        ``os.replace`` with automatic backup rollback on failure.
+        Deduplicates overlapping timestamps using physically conservative per-variable
+        aggregation (`MW-33`) and stages into a sibling UUID ``.tmp.zarr`` directory,
+        swapping atomically via ``os.replace`` with automatic backup rollback on failure.
         """
         import xarray as xr
 
@@ -1708,14 +1989,10 @@ class TAHMOExtractor(BaseStationExtractor):
         for code in station_codes:
             df_st = frames_by_station[code].copy()
             if "time" in df_st.columns:
-                df_st["time"] = (
-                    pd.to_datetime(df_st["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
-                )
+                df_st["time"] = _to_utc_naive_series(df_st["time"])
             else:
                 df_st = df_st.rename_axis("time").reset_index()
-                df_st["time"] = (
-                    pd.to_datetime(df_st["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
-                )
+                df_st["time"] = _to_utc_naive_series(df_st["time"])
 
             if "sensor_id" in df_st.columns:
                 master_time = master_time.union(pd.DatetimeIndex(df_st["time"].unique()))
@@ -1730,8 +2007,17 @@ class TAHMOExtractor(BaseStationExtractor):
                                 sensor_table[v][code].append(norm_sid)
                 norm_frames[code] = df_st
             else:
+                val_cols = [c for c in df_st.columns if c not in ("time", "station_id", "station")]
+                if df_st["time"].duplicated().any():
+                    for vc in val_cols:
+                        df_st[vc] = pd.to_numeric(df_st[vc], errors="coerce").astype(np.float32)
+                    df_st = _physical_groupby_aggregate(
+                        df_st[["time"] + val_cols],
+                        ["time"],
+                        val_cols,
+                        integrate_radiation=integrate_radiation,
+                    )
                 df_st = df_st.set_index("time").sort_index()
-                df_st = df_st.loc[~df_st.index.duplicated(keep="last")]
                 master_time = master_time.union(df_st.index)
                 for col in df_st.columns:
                     var_name, sid_opt = _split_sensor_column(str(col))
@@ -1754,6 +2040,12 @@ class TAHMOExtractor(BaseStationExtractor):
         target_zarr.parent.mkdir(parents=True, exist_ok=True)
         tmp_zarr = target_zarr.parent / f"{target_zarr.name}.{uuid.uuid4().hex}.tmp.zarr"
         param_meta_by_code = {p["short_code"]: p for p in DEFAULT_TAHMO_PARAMETERS}
+        root_attrs: Dict[str, Any] = {
+            "source": "tahmo",
+            "layout": "ordinal_slots",
+            "schema_version": 1,
+            "dataset": str(dataset_tier),
+        }
 
         backup_zarr: Optional[Path] = None
         try:
@@ -1768,18 +2060,37 @@ class TAHMOExtractor(BaseStationExtractor):
                 n_s = len(station_codes)
 
                 var_attrs: Dict[str, Any] = {}
-                p_meta = param_meta_by_code.get(tahmo_canonical_to_short(var))
-                if p_meta is not None:
-                    var_attrs["units"] = p_meta["units"]
-                    var_attrs["standard_name"] = p_meta["standard_name"]
-                    var_attrs["resampling_method"] = p_meta["resampling_method"]
+                short_code = tahmo_canonical_to_short(var)
+                resolved_spec = None
+                if integrate_radiation and short_code == "sr":
+                    try:
+                        resolved_spec = SourceRegistry.resolve_variable(
+                            "tahmo", "surface_solar_radiation_downwards"
+                        )
+                    except Exception:
+                        resolved_spec = resolve_variable_spec("surface_solar_radiation_downwards")
                 else:
-                    spec = resolve_variable_spec(var)
-                    if spec is not None:
-                        var_attrs["units"] = spec.canonical_unit
-                        if spec.cf_standard_name:
-                            var_attrs["standard_name"] = spec.cf_standard_name
-                        var_attrs["resampling_method"] = spec.aggregation
+                    try:
+                        resolved_spec = SourceRegistry.resolve_variable("tahmo", var)
+                    except Exception:
+                        try:
+                            resolved_spec = SourceRegistry.resolve_variable("tahmo", short_code)
+                        except Exception:
+                            resolved_spec = resolve_variable_spec(var)
+
+                if resolved_spec is not None:
+                    var_attrs["canonical_name"] = resolved_spec.canonical_name
+                    var_attrs["units"] = resolved_spec.canonical_unit
+                    if resolved_spec.cf_standard_name:
+                        var_attrs["standard_name"] = resolved_spec.cf_standard_name
+                    var_attrs["resampling_method"] = resolved_spec.aggregation
+                else:
+                    p_meta = param_meta_by_code.get(short_code)
+                    if p_meta is not None:
+                        var_attrs["canonical_name"] = p_meta["canonical_name"]
+                        var_attrs["units"] = p_meta["units"]
+                        var_attrs["standard_name"] = p_meta["standard_name"]
+                        var_attrs["resampling_method"] = p_meta["resampling_method"]
 
                 if is_2d:
                     matrix = np.full((n_t, n_s), np.nan, dtype=np.float32)
@@ -1787,8 +2098,15 @@ class TAHMOExtractor(BaseStationExtractor):
                         f_st = norm_frames[code]
                         if "sensor_id" in f_st.columns:
                             if var in f_st.columns:
-                                sub = f_st[f_st[var].notna()].drop_duplicates(subset=["time"], keep="last")
+                                sub = f_st.loc[f_st[var].notna(), ["time", var]]
                                 if not sub.empty:
+                                    if sub["time"].duplicated().any():
+                                        sub = _physical_groupby_aggregate(
+                                            sub,
+                                            ["time"],
+                                            [var],
+                                            integrate_radiation=integrate_radiation,
+                                        )
                                     locs = master_time_naive.get_indexer(pd.DatetimeIndex(sub["time"]))
                                     valid = locs >= 0
                                     matrix[locs[valid], s_idx] = sub[var].to_numpy(dtype=np.float32)[valid]
@@ -1799,9 +2117,13 @@ class TAHMOExtractor(BaseStationExtractor):
                     ds_var = xr.Dataset(
                         data_vars={var: (("time", "station"), matrix, var_attrs)},
                         coords={"time": master_time_naive, "station": station_codes},
+                        attrs=root_attrs,
                     )
                 else:
                     slot_dim = f"{var}_slot"
+                    sensor_id_var = f"{var}_sensor_id"
+                    var_attrs["slot_dim"] = slot_dim
+                    var_attrs["sensor_id_var"] = sensor_id_var
                     matrix = np.full((n_t, n_s, max_slots), np.nan, dtype=np.float32)
                     sensor_ids = np.full((n_s, max_slots), "", dtype="<U32")
                     for s_idx, code in enumerate(station_codes):
@@ -1810,13 +2132,22 @@ class TAHMOExtractor(BaseStationExtractor):
                             sensor_ids[s_idx, slot_idx] = sid if sid else "primary"
                             if "sensor_id" in f_st.columns:
                                 target_sid = sid if sid else "primary"
-                                sub = f_st[f_st["sensor_id"].astype(str) == target_sid].drop_duplicates(
-                                    subset=["time"], keep="last"
-                                )
-                                if not sub.empty and var in sub.columns:
-                                    locs = master_time_naive.get_indexer(pd.DatetimeIndex(sub["time"]))
-                                    valid = locs >= 0
-                                    matrix[locs[valid], s_idx, slot_idx] = sub[var].to_numpy(dtype=np.float32)[valid]
+                                if var in f_st.columns:
+                                    sub = f_st.loc[
+                                        f_st["sensor_id"].astype(str) == target_sid,
+                                        ["time", var],
+                                    ]
+                                    if not sub.empty:
+                                        if sub["time"].duplicated().any():
+                                            sub = _physical_groupby_aggregate(
+                                                sub,
+                                                ["time"],
+                                                [var],
+                                                integrate_radiation=integrate_radiation,
+                                            )
+                                        locs = master_time_naive.get_indexer(pd.DatetimeIndex(sub["time"]))
+                                        valid = locs >= 0
+                                        matrix[locs[valid], s_idx, slot_idx] = sub[var].to_numpy(dtype=np.float32)[valid]
                             else:
                                 col = f"{var}_{sid}" if sid else var
                                 if col in f_st.columns:
@@ -1827,9 +2158,10 @@ class TAHMOExtractor(BaseStationExtractor):
                     ds_var = xr.Dataset(
                         data_vars={
                             var: (("time", "station", slot_dim), matrix, var_attrs),
-                            f"{var}_sensor_id": (("station", slot_dim), sensor_ids),
+                            sensor_id_var: (("station", slot_dim), sensor_ids),
                         },
                         coords={"time": master_time_naive, "station": station_codes, slot_dim: list(range(max_slots))},
+                        attrs=root_attrs,
                     )
 
                 if first_write:
@@ -2040,6 +2372,29 @@ class TAHMOExtractor(BaseStationExtractor):
             "integrate_radiation": integrate_radiation,
         }
         req_hash = compute_parameter_hash(req_params, length=8)
+        is_default_parquet_scope = (
+            self.dataset == "controlled"
+            and effective_harmonize is True
+            and integrate_radiation is False
+            and parsed_bbox is None
+            and norm_req_vars is None
+        )
+        if is_default_parquet_scope:
+            parquet_scope_suffix = ""
+        else:
+            parquet_scope_params: Dict[str, Any] = {
+                "dataset": self.dataset,
+                "harmonize": effective_harmonize,
+                "integrate_radiation": integrate_radiation,
+                "bbox": parsed_bbox.to_dict() if parsed_bbox is not None else None,
+                "variables": (
+                    sorted({tahmo_canonical_to_short(v) for v in norm_req_vars})
+                    if norm_req_vars is not None
+                    else None
+                ),
+            }
+            parquet_scope_suffix = f"_{compute_parameter_hash(parquet_scope_params, length=8)}"
+
         cache = self.create_cache(
             self.output_dir,
             request_params=req_params,
@@ -2054,9 +2409,10 @@ class TAHMOExtractor(BaseStationExtractor):
             if save_parquet and parquet_layout in ("yearly", "both"):
                 year_slices = self._split_date_range_by_year(s_dt, e_dt)
                 for year, y_start, y_end in year_slices:
-                    yearly_path = self.output_dir / f"{year}.parquet"
+                    yearly_path = self.output_dir / f"{year}{parquet_scope_suffix}.parquet"
                     station_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
                     existing_prev_path: Optional[Path] = None
+                    new_tmp_path: Optional[Path] = None
                     is_incremental_delta = False
 
                     if resume and not overwrite and yearly_path.exists() and parquet_layout == "yearly" and not save_zarr:
@@ -2064,20 +2420,27 @@ class TAHMOExtractor(BaseStationExtractor):
                             yearly_path,
                             expected_dataset=self.dataset,
                             expected_harmonize=effective_harmonize,
+                            expected_integrate_radiation=integrate_radiation,
                         )
                         if inspected is not None:
                             _, _, _, ex_cols, per_station_bounds = inspected
                             vars_ok = True
                             if norm_req_vars is not None:
+                                ex_base_vars: Set[str] = set()
+                                for c in ex_cols:
+                                    if c in ("time", "station_id", "station", "sensor_id", "index"):
+                                        continue
+                                    base_c, _ = _split_sensor_column(str(c))
+                                    ex_base_vars.add(base_c)
+                                    ex_base_vars.add(base_c.lower())
+                                    ex_base_vars.add(tahmo_canonical_to_short(base_c))
                                 for v in norm_req_vars:
                                     v_str = str(v)
                                     v_short = tahmo_canonical_to_short(v_str)
-                                    if not any(
-                                        c == v_str
-                                        or c == v_short
-                                        or c.startswith(f"{v_str}_")
-                                        or c.startswith(f"{v_short}_")
-                                        for c in ex_cols
+                                    if (
+                                        v_str not in ex_base_vars
+                                        and v_str.lower() not in ex_base_vars
+                                        and v_short not in ex_base_vars
                                     ):
                                         vars_ok = False
                                         break
@@ -2127,109 +2490,141 @@ class TAHMOExtractor(BaseStationExtractor):
                     cached_count = 0
                     fetched_count = 0
 
-                    for code in target_codes:
-                        windows_for_code = station_windows.get(code, [(y_start, y_end)])
-                        if is_incremental_delta and not windows_for_code:
-                            cached_count += 1
-                            continue
+                    try:
+                        for code in target_codes:
+                            windows_for_code = station_windows.get(code, [(y_start, y_end)])
+                            if is_incremental_delta and not windows_for_code:
+                                cached_count += 1
+                                continue
 
-                        part_key = f"{year}/{code}"
-                        if not is_incremental_delta and cache.is_done(part_key):
-                            cache.record_hit(part_key)
-                            cached_count += 1
-                            cached_p = cache.get_path(part_key)
-                            if cached_p is not None:
-                                if parquet_layout == "both":
-                                    st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}.parquet"
-                                    if not st_path.exists():
-                                        atomic_write_file(cached_p.read_bytes(), st_path)
-                                    station_files.append((code, st_path))
-                                    results[f"{code}_{year}"] = st_path
-                                else:
-                                    station_files.append((code, cached_p))
-                            continue
+                            part_key = f"{year}/{code}"
+                            if not is_incremental_delta and cache.is_done(part_key):
+                                cache.record_hit(part_key)
+                                cached_count += 1
+                                cached_p = cache.get_path(part_key)
+                                if cached_p is not None:
+                                    if parquet_layout == "both":
+                                        st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                        if not st_path.exists():
+                                            atomic_write_file(cached_p.read_bytes(), st_path)
+                                        station_files.append((code, st_path))
+                                        results[f"{code}_{year}"] = st_path
+                                    else:
+                                        station_files.append((code, cached_p))
+                                continue
 
-                        legacy_path = (
-                            self.output_dir / f"{code}_{ys_str}_{ye_str}.parquet"
-                            if parquet_layout == "both"
-                            else legacy_cache_dir / f"{code}.parquet"
-                        )
-                        if not is_incremental_delta and resume and not overwrite and legacy_path.exists():
-                            cached_count += 1
-                            station_files.append((code, legacy_path))
-                            if parquet_layout == "both":
-                                results[f"{code}_{year}"] = legacy_path
-                            continue
-
-                        pending_codes.append(code)
-
-                    def _fetch_station_for_year(code: str) -> Tuple[str, Optional[Path]]:
-                        part_key = f"{year}/{code}"
-                        try:
-                            windows_to_fetch = station_windows.get(code, [(y_start, y_end)])
-                            delta_frames: List[pd.DataFrame] = []
-                            for w_s, w_e in windows_to_fetch:
-                                df_win = self._extract_station(
-                                    station_code=code,
-                                    start_date=w_s,
-                                    end_date=w_e,
-                                    variables=norm_req_vars,
-                                    harmonize=effective_harmonize,
-                                    integrate_radiation=integrate_radiation,
-                                    rate_limiter=rate_limiter,
+                            legacy_path = (
+                                self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                if parquet_layout == "both"
+                                else legacy_cache_dir / f"{code}.parquet"
+                            )
+                            if (
+                                not is_incremental_delta
+                                and resume
+                                and not overwrite
+                                and legacy_path.exists()
+                                and self._is_compatible_legacy_station_parquet(
+                                    legacy_path,
+                                    expected_dataset=self.dataset,
+                                    expected_harmonize=effective_harmonize,
+                                    expected_integrate_radiation=integrate_radiation,
+                                    req_vars=norm_req_vars,
                                 )
-                                if not df_win.empty:
-                                    delta_frames.append(df_win)
+                            ):
+                                cached_count += 1
+                                station_files.append((code, legacy_path))
+                                if parquet_layout == "both":
+                                    results[f"{code}_{year}"] = legacy_path
+                                continue
 
-                            if not delta_frames:
-                                logger.info("No data returned for station %s (%d).", code, year)
-                                if not is_incremental_delta:
-                                    cache.mark_empty(part_key)
-                                return code, None
+                            pending_codes.append(code)
 
-                            df = pd.concat(delta_frames, axis=0) if len(delta_frames) > 1 else delta_frames[0]
-                            del delta_frames
-                            semi_df = self._station_df_to_semi_wide(df, code)
-                            del df
-                            if semi_df.empty:
-                                if not is_incremental_delta:
-                                    cache.mark_empty(part_key)
-                                return code, None
-                            if is_incremental_delta:
-                                delta_stem = f"{code}_{year}_delta_{uuid.uuid4().hex[:8]}.parquet"
-                                delta_p = cache.cache_dir / delta_stem
-                                atomic_write_parquet(semi_df, delta_p, index=False)
+                        def _fetch_station_for_year(code: str) -> Tuple[str, Optional[Path]]:
+                            part_key = f"{year}/{code}"
+                            try:
+                                windows_to_fetch = station_windows.get(code, [(y_start, y_end)])
+                                delta_frames: List[pd.DataFrame] = []
+                                for w_s, w_e in windows_to_fetch:
+                                    df_win = self._extract_station(
+                                        station_code=code,
+                                        start_date=w_s,
+                                        end_date=w_e,
+                                        variables=norm_req_vars,
+                                        harmonize=effective_harmonize,
+                                        integrate_radiation=integrate_radiation,
+                                        rate_limiter=rate_limiter,
+                                    )
+                                    if not df_win.empty:
+                                        delta_frames.append(df_win)
+
+                                if not delta_frames:
+                                    logger.info("No data returned for station %s (%d).", code, year)
+                                    if not is_incremental_delta:
+                                        cache.mark_empty(part_key)
+                                    return code, None
+
+                                df = pd.concat(delta_frames, axis=0) if len(delta_frames) > 1 else delta_frames[0]
+                                del delta_frames
+                                semi_df = self._station_df_to_semi_wide(
+                                    df, code, integrate_radiation=integrate_radiation
+                                )
+                                del df
+                                if semi_df.empty:
+                                    if not is_incremental_delta:
+                                        cache.mark_empty(part_key)
+                                    return code, None
+                                if is_incremental_delta:
+                                    delta_stem = f"{code}_{year}_delta_{uuid.uuid4().hex[:8]}.parquet"
+                                    delta_p = cache.cache_dir / delta_stem
+                                    atomic_write_parquet(semi_df, delta_p, index=False)
+                                    del semi_df
+                                    gc.collect()
+                                    return code, delta_p
+                                cached_p = cache.save_parquet(part_key, semi_df)
+                                if parquet_layout == "both":
+                                    st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                    atomic_write_parquet(semi_df, st_path, index=False)
+                                    del semi_df
+                                    gc.collect()
+                                    return code, st_path
                                 del semi_df
                                 gc.collect()
-                                return code, delta_p
-                            cached_p = cache.save_parquet(part_key, semi_df)
-                            if parquet_layout == "both":
-                                st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}.parquet"
-                                atomic_write_parquet(semi_df, st_path, index=False)
-                                del semi_df
-                                gc.collect()
-                                return code, st_path
-                            del semi_df
-                            gc.collect()
-                            return code, cached_p
-                        except Exception as e:
-                            logger.error("Failed to extract station %s (%d): %s", code, year, e)
-                            self.failed_stations[code] = str(e)
-                            cache.mark_failed(part_key, e)
-                            return code, None
+                                return code, cached_p
+                            except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
+                                raise
+                            except Exception as e:
+                                logger.error("Failed to extract station %s (%d): %s", code, year, e)
+                                self.failed_stations[code] = str(e)
+                                cache.mark_failed(part_key, e)
+                                return code, None
 
-                    with self.progress_bar(
-                        total=len(target_codes),
-                        initial=cached_count,
-                        unit="station",
-                        desc=f"TAHMO {year}",
-                        show_progress=show_progress,
-                    ) as pbar:
-                        if effective_workers and effective_workers > 1 and len(pending_codes) > 1:
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
-                                futures = {executor.submit(_fetch_station_for_year, c): c for c in pending_codes}
-                                for fut in concurrent.futures.as_completed(futures):
-                                    code, p = fut.result()
+                        with self.progress_bar(
+                            total=len(target_codes),
+                            initial=cached_count,
+                            unit="station",
+                            desc=f"TAHMO {year}",
+                            show_progress=show_progress,
+                        ) as pbar:
+                            if effective_workers and effective_workers > 1 and len(pending_codes) > 1:
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                                    futures = {executor.submit(_fetch_station_for_year, c): c for c in pending_codes}
+                                    try:
+                                        for fut in concurrent.futures.as_completed(futures):
+                                            code, p = fut.result()
+                                            fetched_count += 1
+                                            if p is not None:
+                                                station_files.append((code, p))
+                                                if parquet_layout == "both":
+                                                    results[f"{code}_{year}"] = p
+                                            pbar.set_postfix(cached=cached_count, fetched=fetched_count)
+                                            pbar.update(1)
+                                    except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
+                                        for pending_fut in futures:
+                                            pending_fut.cancel()
+                                        raise
+                            else:
+                                for code in pending_codes:
+                                    code, p = _fetch_station_for_year(code)
                                     fetched_count += 1
                                     if p is not None:
                                         station_files.append((code, p))
@@ -2237,48 +2632,68 @@ class TAHMOExtractor(BaseStationExtractor):
                                             results[f"{code}_{year}"] = p
                                     pbar.set_postfix(cached=cached_count, fetched=fetched_count)
                                     pbar.update(1)
-                        else:
-                            for code in pending_codes:
-                                code, p = _fetch_station_for_year(code)
-                                fetched_count += 1
-                                if p is not None:
-                                    station_files.append((code, p))
-                                    if parquet_layout == "both":
-                                        results[f"{code}_{year}"] = p
-                                pbar.set_postfix(cached=cached_count, fetched=fetched_count)
-                                pbar.update(1)
 
-                    station_files.sort(key=lambda item: item[0])
-                    all_station_files.extend(station_files)
-                    if existing_prev_path is not None and existing_prev_path.exists():
-                        if station_files:
-                            new_tmp_path = yearly_path.with_name(f"{yearly_path.name}.{uuid.uuid4().hex}.new")
-                            written_new = self._write_yearly_parquet_streaming(
+                        station_files.sort(key=lambda item: item[0])
+                        all_station_files.extend(station_files)
+                        if existing_prev_path is not None and existing_prev_path.exists():
+                            if station_files:
+                                new_tmp_path = yearly_path.with_name(f"{yearly_path.name}.{uuid.uuid4().hex}.new")
+                                written_new = self._write_yearly_parquet_streaming(
+                                    station_files,
+                                    new_tmp_path,
+                                    dataset_tier=self.dataset,
+                                    harmonize=effective_harmonize,
+                                    integrate_radiation=integrate_radiation,
+                                )
+                                merge_inputs = (
+                                    [written_new, existing_prev_path]
+                                    if written_new is not None
+                                    else [existing_prev_path]
+                                )
+                                written_year = stream_merge_parquet(merge_inputs, yearly_path, delete_inputs=True)
+                            else:
+                                os.replace(existing_prev_path, yearly_path)
+                                written_year = yearly_path
+                        else:
+                            written_year = self._write_yearly_parquet_streaming(
                                 station_files,
-                                new_tmp_path,
+                                yearly_path,
                                 dataset_tier=self.dataset,
                                 harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
                             )
-                            merge_inputs = [existing_prev_path] + ([written_new] if written_new is not None else [])
-                            written_year = stream_merge_parquet(merge_inputs, yearly_path, delete_inputs=True)
-                        else:
-                            os.replace(existing_prev_path, yearly_path)
-                            written_year = yearly_path
-                    else:
-                        written_year = self._write_yearly_parquet_streaming(
-                            station_files,
-                            yearly_path,
-                            dataset_tier=self.dataset,
-                            harmonize=effective_harmonize,
-                        )
-                    if written_year is not None:
-                        results[str(year)] = written_year
-                        logger.info("Compiled yearly TAHMO Parquet (%d stations): %s", len(station_files), written_year)
+                        if written_year is not None:
+                            results[str(year)] = written_year
+                            logger.info("Compiled yearly TAHMO Parquet (%d stations): %s", len(station_files), written_year)
+                    except BaseException:
+                        if existing_prev_path is not None and existing_prev_path.exists():
+                            if not yearly_path.exists():
+                                try:
+                                    os.replace(existing_prev_path, yearly_path)
+                                except OSError:
+                                    pass
+                        raise
+                    finally:
+                        if new_tmp_path is not None and new_tmp_path.exists():
+                            try:
+                                new_tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        if existing_prev_path is not None and existing_prev_path.exists():
+                            try:
+                                existing_prev_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
                 if save_zarr and all_station_files:
                     name = zarr_name or f"tahmo_stations_{s_str}_{e_str}_{req_hash}.zarr"
                     zarr_path = self.output_dir / name
-                    written_zarr = self._write_zarr_ordinal_slots(zarr_path, station_files=all_station_files)
+                    written_zarr = self._write_zarr_ordinal_slots(
+                        zarr_path,
+                        station_files=all_station_files,
+                        integrate_radiation=integrate_radiation,
+                        dataset_tier=self.dataset,
+                    )
                     if written_zarr is not None:
                         results["_zarr"] = written_zarr
                         logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
@@ -2288,7 +2703,7 @@ class TAHMOExtractor(BaseStationExtractor):
                 fetched_count = 0
 
                 for code in target_codes:
-                    parquet_path = self.output_dir / f"{code}_{s_str}_{e_str}.parquet"
+                    parquet_path = self.output_dir / f"{code}_{s_str}_{e_str}{parquet_scope_suffix}.parquet"
                     if cache.is_done(code):
                         cache.record_hit(code)
                         cached_count += 1
@@ -2299,9 +2714,9 @@ class TAHMOExtractor(BaseStationExtractor):
                                     atomic_write_file(cached_p.read_bytes(), parquet_path)
                                 results[code] = parquet_path
                                 if save_zarr:
-                                    dataframes[code] = cache.load_parquet(code)
+                                    dataframes[code] = self._restore_station_time_index(cache.load_parquet(code))
                             else:
-                                df_cached = cache.load_parquet(code)
+                                df_cached = self._restore_station_time_index(cache.load_parquet(code))
                                 results[code] = df_cached
                                 if save_zarr:
                                     dataframes[code] = df_cached
@@ -2327,7 +2742,7 @@ class TAHMOExtractor(BaseStationExtractor):
                     pending_codes.append(code)
 
                 def _fetch_single_station(code: str) -> Tuple[str, Optional[pd.DataFrame], Optional[Path]]:
-                    parquet_path = self.output_dir / f"{code}_{s_str}_{e_str}.parquet"
+                    parquet_path = self.output_dir / f"{code}_{s_str}_{e_str}{parquet_scope_suffix}.parquet"
                     try:
                         df = self._extract_station(
                             station_code=code,
@@ -2343,13 +2758,13 @@ class TAHMOExtractor(BaseStationExtractor):
                             cache.mark_empty(code)
                             return code, None, None
 
-                        cache.save_parquet(code, df.reset_index())
+                        out_df = df.rename_axis("time").reset_index()
+                        cache.save_parquet(code, out_df)
                         saved_p = None
                         if save_parquet:
                             import pyarrow as pa
                             import pyarrow.parquet as pq
 
-                            out_df = df.reset_index()
                             tbl = pa.Table.from_pandas(out_df, preserve_index=False)
                             existing_meta = tbl.schema.metadata or {}
                             merged_meta = {**existing_meta, b"mw_request_hash": cache.request_hash.encode("utf-8")}
@@ -2361,6 +2776,8 @@ class TAHMOExtractor(BaseStationExtractor):
                                 gc.collect()
                                 return code, None, saved_p
                         return code, df, saved_p
+                    except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
+                        raise
                     except Exception as e:
                         logger.error("Failed to extract station %s: %s", code, e)
                         self.failed_stations[code] = str(e)
@@ -2376,17 +2793,22 @@ class TAHMOExtractor(BaseStationExtractor):
                     if effective_workers and effective_workers > 1 and len(pending_codes) > 1:
                         with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as executor:
                             futures = {executor.submit(_fetch_single_station, c): c for c in pending_codes}
-                            for fut in concurrent.futures.as_completed(futures):
-                                code, df, p = fut.result()
-                                fetched_count += 1
-                                if save_zarr and df is not None:
-                                    dataframes[code] = df
-                                if p is not None:
-                                    results[code] = p
-                                elif df is not None and not save_parquet:
-                                    results[code] = df
-                                pbar.set_postfix(cached=cached_count, fetched=fetched_count)
-                                pbar.update(1)
+                            try:
+                                for fut in concurrent.futures.as_completed(futures):
+                                    code, df, p = fut.result()
+                                    fetched_count += 1
+                                    if save_zarr and df is not None:
+                                        dataframes[code] = df
+                                    if p is not None:
+                                        results[code] = p
+                                    elif df is not None and not save_parquet:
+                                        results[code] = df
+                                    pbar.set_postfix(cached=cached_count, fetched=fetched_count)
+                                    pbar.update(1)
+                            except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
+                                for pending_fut in futures:
+                                    pending_fut.cancel()
+                                raise
                     else:
                         for code in pending_codes:
                             code, df, p = _fetch_single_station(code)
@@ -2403,7 +2825,12 @@ class TAHMOExtractor(BaseStationExtractor):
             if save_zarr and dataframes:
                 name = zarr_name or f"tahmo_stations_{s_str}_{e_str}_{req_hash}.zarr"
                 zarr_path = self.output_dir / name
-                written_zarr = self._write_zarr_ordinal_slots(zarr_path, dataframes=dataframes)
+                written_zarr = self._write_zarr_ordinal_slots(
+                    zarr_path,
+                    dataframes=dataframes,
+                    integrate_radiation=integrate_radiation,
+                    dataset_tier=self.dataset,
+                )
                 if written_zarr is not None:
                     results["_zarr"] = written_zarr
                     logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
@@ -2414,3 +2841,6 @@ class TAHMOExtractor(BaseStationExtractor):
             self.close()
 
         return results
+
+
+TAHMO_SPEC = TAHMOExtractor.source_spec

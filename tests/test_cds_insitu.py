@@ -15,7 +15,6 @@ import pytest
 import xarray as xr
 
 import masharikiweather.extract.apis.cds_insitu as cds_mod
-from masharikiweather.dataset import MasharikiWeatherDataset
 from masharikiweather.extract.apis.base import BaseStationExtractor, SpatialBoundingBox
 from masharikiweather.extract.apis.cds_insitu import (
     CDSInSituExtractor,
@@ -125,7 +124,7 @@ def test_cds_insitu_clips_temporal_and_spatial_bounds(tmp_path: Path, monkeypatc
 
 
 def test_cds_insitu_to_dataset_excludes_metadata_from_params(tmp_path: Path, monkeypatch: Any) -> None:
-    """Verify metadata and QC columns are separated via MetadataCatalogWriter and excluded from MasharikiWeatherDataset params."""
+    """Verify metadata and QC columns are separated via MetadataCatalogWriter and excluded from observation Parquet."""
     obs_dir = tmp_path / "obs" / "cds_insitu"
     ext = CDSInSituExtractor(
         output_dir=obs_dir,
@@ -172,17 +171,21 @@ def test_cds_insitu_to_dataset_excludes_metadata_from_params(tmp_path: Path, mon
     assert inst_df["elevation"].iloc[0] == pytest.approx(1624.0)
     assert pd.isna(inst_df["country"].iloc[0])
 
-    ds = MasharikiWeatherDataset(root_dir=tmp_path, years=[2023], source_obs=["cds_insitu"])
-    param_names = set(ds.observations.columns.get_level_values(1))
+    param_df = pd.read_parquet(obs_dir / "metadata" / "parameters.parquet")
+    param_names = set(param_df["parameter"])
     for forbidden in ("station_name", "latitude", "longitude", "elevation", "country", "network", "quality_flag"):
         assert forbidden not in param_names
     assert {"2m_temperature", "total_precipitation"}.issubset(param_names)
-    non_empty_params = set(ds.observations.dropna(axis=1, how="all").columns.get_level_values(1))
-    assert non_empty_params == {"2m_temperature", "total_precipitation"}
-    assert ds.stations_table.loc["63740", "latitude"] == pytest.approx(-1.32)
-    assert ds.stations_table.loc["63740", "longitude"] == pytest.approx(36.92)
-    assert ds.stations_table.loc["63740", "elevation"] == pytest.approx(1624.0)
-    assert pd.isna(ds.stations_table.loc["63740", "country"])
+    assert param_df.loc[param_df["parameter"] == "2m_temperature", "units"].iloc[0] == "degC"
+    assert param_df.loc[param_df["parameter"] == "total_precipitation", "units"].iloc[0] == "mm"
+
+    stations = ext.get_stations()
+    assert list(stations["station_id"]) == ["63740"]
+    assert stations.loc[0, "station_name"] == "Nairobi JKIA"
+    assert stations.loc[0, "latitude"] == pytest.approx(-1.32)
+    assert stations.loc[0, "longitude"] == pytest.approx(36.92)
+    assert stations.loc[0, "elevation"] == pytest.approx(1624.0)
+    assert pd.isna(stations.loc[0, "country"])
 
 
 def test_string_quality_flag_and_snow_water_equivalent(tmp_path: Path) -> None:
@@ -441,3 +444,235 @@ def test_cds_insitu_force_overwrite_and_get_stations(tmp_path: Path, monkeypatch
     kenya_only = SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.8, lon_max=41.9)
     stations_ke = ext.get_stations(bbox=kenya_only)
     assert list(stations_ke["station_id"]) == ["ST_KE"]
+
+
+def test_cds_insitu_mixed_iso8601_and_naive_timestamps() -> None:
+    """Verify mixed ISO8601 (+03:00) and naive timestamps parse cleanly to tz-naive UTC on pandas 3.0."""
+    raw_df = pd.DataFrame(
+        {
+            "primary_station_id": ["ST1", "ST1"],
+            "date_time": [
+                "2023-06-01T03:00:00+03:00",
+                "2023-06-01 06:00:00",
+            ],
+            "observed_variable": ["air_temperature", "air_temperature"],
+            "observation_value": [293.15, 298.15],
+            "units": ["K", "K"],
+        }
+    )
+
+    parsed = parse_cds_insitu_dataframe(raw_df, harmonize=True)
+    assert len(parsed) == 2
+    assert parsed["time"].dt.tz is None
+    assert list(parsed["time"]) == [
+        pd.Timestamp("2023-06-01 00:00:00"),
+        pd.Timestamp("2023-06-01 06:00:00"),
+    ]
+    assert list(parsed["2m_temperature"]) == pytest.approx([20.0, 25.0])
+
+
+def test_cds_insitu_duplicate_index_long_unit_conversion() -> None:
+    """Verify long-format unit conversion succeeds without IndexError on duplicate DataFrame indices."""
+    raw_df = pd.DataFrame(
+        {
+            "primary_station_id": ["ST1", "ST1", "ST2"],
+            "date_time": [
+                "2023-06-01 00:00:00",
+                "2023-06-01 00:00:00",
+                "2023-06-01 00:00:00",
+            ],
+            "observed_variable": [
+                "air_temperature",
+                "accumulated_precipitation",
+                "air_temperature",
+            ],
+            "observation_value": [295.15, 0.008, 25.0],
+            "units": ["K", "m", "degC"],
+        },
+        index=[0, 0, 1],
+    )
+
+    parsed = parse_cds_insitu_dataframe(raw_df, harmonize=True)
+    row_st1 = parsed[parsed["station_id"] == "ST1"].iloc[0]
+    row_st2 = parsed[parsed["station_id"] == "ST2"].iloc[0]
+
+    assert row_st1["2m_temperature"] == pytest.approx(22.0)
+    assert row_st1["total_precipitation"] == pytest.approx(8.0)
+    assert row_st2["2m_temperature"] == pytest.approx(25.0)
+
+
+def test_cds_insitu_wide_series_attrs_units_prevents_double_conversion() -> None:
+    """Verify wide-format Series.attrs['units'] is preserved to avoid double conversion."""
+    raw_temp = pd.DataFrame(
+        {
+            "primary_station_id": ["ST1", "ST2"],
+            "date_time": ["2023-07-01 00:00:00", "2023-07-01 00:00:00"],
+            "air_temperature": [21.5, 24.0],
+        }
+    )
+    raw_temp.attrs["units"] = "degC"
+    assert raw_temp["air_temperature"].attrs.get("units") == "degC"
+
+    parsed_temp = parse_cds_insitu_dataframe(raw_temp, harmonize=True)
+    assert parsed_temp.loc[parsed_temp["station_id"] == "ST1", "2m_temperature"].iloc[0] == pytest.approx(21.5)
+    assert parsed_temp.loc[parsed_temp["station_id"] == "ST2", "2m_temperature"].iloc[0] == pytest.approx(24.0)
+
+    raw_multi = pd.DataFrame(
+        {
+            "primary_station_id": ["ST1", "ST2"],
+            "date_time": ["2023-07-01 00:00:00", "2023-07-01 00:00:00"],
+            "air_temperature": [21.5, 24.0],
+            "accumulated_precipitation": [12.5, 0.0],
+        }
+    )
+    raw_multi.attrs["units"] = {"air_temperature": "degC", "accumulated_precipitation": "mm"}
+
+    parsed_multi = parse_cds_insitu_dataframe(raw_multi, harmonize=True)
+    row_st1 = parsed_multi[parsed_multi["station_id"] == "ST1"].iloc[0]
+    row_st2 = parsed_multi[parsed_multi["station_id"] == "ST2"].iloc[0]
+    assert row_st1["2m_temperature"] == pytest.approx(21.5)
+    assert row_st1["total_precipitation"] == pytest.approx(12.5)
+    assert row_st2["2m_temperature"] == pytest.approx(24.0)
+    assert row_st2["total_precipitation"] == pytest.approx(0.0)
+
+    # Explicit unit_map must still override attrs['units']
+    overridden, _ = cds_mod._parse_cds_insitu_with_metadata(
+        raw_temp,
+        harmonize=True,
+        unit_map={"air_temperature": "K"},
+    )
+    assert overridden.loc[overridden["station_id"] == "ST1", "2m_temperature"].iloc[0] == pytest.approx(21.5 - 273.15)
+
+
+def test_cds_insitu_long_netcdf_observation_value_attrs_units(tmp_path: Path) -> None:
+    """Verify long-format NetCDF observation_value.attrs['units'] is respected when units column is absent."""
+    ds_raw = _make_long_cds_dataset(
+        {
+            "primary_station_id": [b"ST1", b"ST2"],
+            "latitude": [-1.28, -0.50],
+            "longitude": [36.82, 37.10],
+            "date_time": [b"2023-08-01 00:00:00", b"2023-08-01 00:00:00"],
+            "observed_variable": [b"air_temperature", b"air_temperature"],
+            "observation_value": [23.5, 19.0],
+        }
+    )
+    ds_raw["observation_value"].attrs["units"] = "degC"
+
+    nc_path = tmp_path / "long_degc.nc"
+    ds_raw.to_netcdf(nc_path)
+
+    obs_df, meta_df = cds_mod._parse_cds_insitu_dataset(nc_path, harmonize=True)
+    row_st1 = obs_df[obs_df["station_id"] == "ST1"].iloc[0]
+    row_st2 = obs_df[obs_df["station_id"] == "ST2"].iloc[0]
+
+    assert row_st1["2m_temperature"] == pytest.approx(23.5)
+    assert row_st2["2m_temperature"] == pytest.approx(19.0)
+    assert set(meta_df["station_id"]) == {"ST1", "ST2"}
+
+
+def test_cds_insitu_uppercase_metadata_columns_excluded_in_wide_format() -> None:
+    """Verify uppercase metadata columns (LATITUDE, STATION_NAME, COUNTRY) are excluded from wide observations."""
+    raw_df = pd.DataFrame(
+        {
+            "station_id": ["ST1"],
+            "time": ["2023-09-01 00:00:00"],
+            "LATITUDE": [-1.28],
+            "LONGITUDE": [36.82],
+            "STATION_NAME": ["Nairobi"],
+            "COUNTRY": ["KE"],
+            "air_temperature": [295.15],
+        }
+    )
+
+    parsed = parse_cds_insitu_dataframe(raw_df, harmonize=True)
+    assert list(parsed.columns) == ["time", "station_id", "2m_temperature"]
+    for forbidden in ("LATITUDE", "LONGITUDE", "STATION_NAME", "COUNTRY"):
+        assert forbidden not in parsed.columns
+    assert parsed["2m_temperature"].iloc[0] == pytest.approx(22.0)
+
+
+def test_cds_insitu_empty_zip_archive_raises_runtime_error(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify an empty ZIP archive returned by CDS raises RuntimeError."""
+    ext = CDSInSituExtractor(output_dir=tmp_path, variables=["air_temperature"], max_retries=0)
+
+    class _EmptyZipClient:
+        def retrieve(self, dataset: str, req: Dict[str, Any], target: str) -> None:
+            with zipfile.ZipFile(target, "w"):
+                pass
+
+    monkeypatch.setattr(ext, "_get_client", lambda **kw: _EmptyZipClient())
+    with pytest.raises(RuntimeError, match="empty archive"):
+        ext.extract(start_date="2023-04-01", end_date="2023-04-01")
+
+
+def test_cds_insitu_empty_after_temporal_clipping_excludes_out_of_window_stations(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify stations whose rows are all clipped out temporally are excluded from installation.parquet."""
+    obs_dir = tmp_path / "obs" / "cds_insitu"
+    ext = CDSInSituExtractor(output_dir=obs_dir, root_dir=tmp_path, variables=["air_temperature"])
+
+    ds_raw = _make_long_cds_dataset(
+        {
+            "primary_station_id": [b"ST_OUT_OF_WINDOW"],
+            "station_name": [b"Out Of Window Station"],
+            "latitude": [-1.28],
+            "longitude": [36.82],
+            "height_of_station_above_sea_level": [1650.0],
+            "date_time": [b"2023-03-01 00:00:00"],
+            "observed_variable": [b"air_temperature"],
+            "observation_value": [294.15],
+            "units": [b"K"],
+        }
+    )
+
+    class _FakeClient:
+        def retrieve(self, dataset: str, req: Dict[str, Any], target: str) -> None:
+            ds_raw.to_netcdf(target)
+
+    monkeypatch.setattr(ext, "_get_client", lambda **kw: _FakeClient())
+    paths = ext.extract(start_date="2023-03-10", end_date="2023-03-12")
+    assert len(paths) == 1
+
+    obs_df = pd.read_parquet(paths[0])
+    assert obs_df.empty
+    assert list(obs_df.columns) == ["time", "station_id", "2m_temperature"]
+
+    inst_df = pd.read_parquet(obs_dir / "metadata" / "installation.parquet")
+    assert inst_df.empty
+    assert ext.get_stations().empty
+
+
+def test_cds_insitu_years_intersected_with_single_sided_date_bound(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Verify years combined with a single-sided start_date or end_date intersects the temporal bounds."""
+    ext = CDSInSituExtractor(output_dir=tmp_path, variables=["air_temperature"])
+
+    ds_raw = _make_long_cds_dataset(
+        {
+            "primary_station_id": [b"ST1", b"ST1"],
+            "latitude": [-1.28, -1.28],
+            "longitude": [36.82, 36.82],
+            "date_time": [b"2023-02-01 00:00:00", b"2023-08-01 00:00:00"],
+            "observed_variable": [b"air_temperature", b"air_temperature"],
+            "observation_value": [293.15, 298.15],
+            "units": [b"K", b"K"],
+        }
+    )
+
+    class _FakeClient:
+        def retrieve(self, dataset: str, req: Dict[str, Any], target: str) -> None:
+            ds_raw.to_netcdf(target)
+
+    monkeypatch.setattr(ext, "_get_client", lambda **kw: _FakeClient())
+
+    df_from_start = ext.extract(years=[2023], start_date="2023-06-01", save_parquet=False)
+    assert len(df_from_start) == 1
+    assert df_from_start["time"].iloc[0] == pd.Timestamp("2023-08-01 00:00:00")
+
+    df_to_end = ext.extract(years=[2023], end_date="2023-03-01", save_parquet=False)
+    assert len(df_to_end) == 1
+    assert df_to_end["time"].iloc[0] == pd.Timestamp("2023-02-01 00:00:00")

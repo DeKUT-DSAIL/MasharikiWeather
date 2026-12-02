@@ -26,7 +26,6 @@ from masharikiweather.extract.apis.base import (
 )
 from masharikiweather.extract.apis.cds_insitu import (
     CDSInSituExtractor,
-    _parse_cds_insitu_dataset,
     canonicalize_cds_insitu_variable,
     cds_insitu_canonical_to_raw,
     parse_cds_insitu_dataframe,
@@ -1283,10 +1282,12 @@ class TestTAHMOExtractor:
         wg_entry = next(p for p in DEFAULT_TAHMO_PARAMETERS if p["short_code"] == "wg")
         assert wg_entry["resampling_method"] == "max"
 
-        sum_codes = {"pr", "cp", "rn", "pd", "pt", "le", "sd"}
+        sum_codes = {"pr", "cp", "pd", "pt", "le", "sd"}
         for p in DEFAULT_TAHMO_PARAMETERS:
             if p["short_code"] in sum_codes:
                 assert p["resampling_method"] == "sum", f"{p['short_code']} must have sum resampling"
+        rn_entry = next(p for p in DEFAULT_TAHMO_PARAMETERS if p["short_code"] == "rn")
+        assert rn_entry["resampling_method"] == "mean"
 
     def test_tahmo_33_variable_bidirectional_harmonization(self) -> None:
         """
@@ -2552,7 +2553,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
 
     # 3. Extend end date to Jan 15 AND add TA00002 -> TA00001 only fetches Jan 11 - Jan 15, TA00002 fetches full Jan 1 - Jan 15
     calls.clear()
-    ext.extract(
+    res3 = ext.extract(
         start_date="2023-01-01",
         end_date="2023-01-15",
         stations=["TA00001", "TA00002"],
@@ -2564,7 +2565,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
     assert ("TA00001", "2023-01-11", "2023-01-15") in calls
     assert ("TA00002", "2023-01-01", "2023-01-15") in calls
 
-    df_final = pd.read_parquet(tmp_path / "2023.parquet")
+    df_final = pd.read_parquet(res3["2023"])
     assert set(df_final["station_id"].unique()) == {"TA00001", "TA00002"}
     assert len(df_final[df_final["station_id"] == "TA00001"]) == 15
     assert len(df_final[df_final["station_id"] == "TA00002"]) == 15
@@ -2660,8 +2661,8 @@ def test_cds_insitu_separates_daily_and_sub_daily_filenames(tmp_path: Path, monk
     monkeypatch.setattr(ext_daily, "_get_client", lambda **kw: _FakeClient())
     monkeypatch.setattr(ext_sub, "_get_client", lambda **kw: _FakeClient())
 
-    p_daily = ext_daily._extract_year(2023)
-    p_sub = ext_sub._extract_year(2023)
+    p_daily = ext_daily.extract(years=[2023])[0]
+    p_sub = ext_sub.extract(years=[2023])[0]
 
     assert p_daily.name.startswith("insitu_surface_daily_2023_") and p_daily.suffix == ".parquet"
     assert p_sub.name.startswith("insitu_surface_sub_daily_2023_") and p_sub.suffix == ".parquet"

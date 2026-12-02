@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import calendar
 import logging
-import os
 import shutil
 import uuid
 from datetime import date, datetime
@@ -147,6 +146,10 @@ _METADATA_AND_IDENTIFIER_COLS: Set[str] = {
     "data_policy_licence",
 }
 
+_METADATA_AND_IDENTIFIER_COLS_LOWER: Set[str] = {
+    c.lower() for c in _METADATA_AND_IDENTIFIER_COLS
+}
+
 _QC_EXACT_COLS: Set[str] = {
     "quality_flag",
     "report_quality",
@@ -239,11 +242,26 @@ def _clean_optional_text(val: Any) -> Optional[str]:
     return text
 
 
+def _to_utc_naive_series(series: pd.Series) -> pd.Series:
+    """
+    Parse mixed ISO8601 timezone-aware and naive timestamp values to tz-naive UTC.
+
+    Mathematical docstring:
+    Input shape: ``(N_rows,)`` timestamp-like Series.
+    Output shape: ``(N_rows,)`` tz-naive UTC datetime Series (invalid values coerced to ``NaT``).
+    """
+    try:
+        parsed = pd.to_datetime(series, utc=True, errors="coerce", format="mixed")
+    except TypeError:
+        parsed = pd.to_datetime(series, utc=True, errors="coerce")
+    return parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+
+
 def _is_qc_or_metadata_col(col_name: str) -> bool:
     """Return True if column is station metadata, identifier, index artifact, or QC flag."""
-    if col_name in _METADATA_AND_IDENTIFIER_COLS:
-        return True
     low = col_name.lower()
+    if low in _METADATA_AND_IDENTIFIER_COLS_LOWER:
+        return True
     if low in _QC_EXACT_COLS:
         return True
     if low in CANONICAL_UNITS or low in CDS_INSITU_RAW_TO_CANONICAL:
@@ -290,8 +308,7 @@ def _harmonize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
                 out[new_c] = out[new_c].where(out[new_c].notna(), out[old_c])
 
     if "time" in out.columns:
-        parsed_time = pd.to_datetime(out["time"], utc=True, errors="coerce")
-        out["time"] = parsed_time.dt.tz_convert("UTC").dt.tz_localize(None)
+        out["time"] = _to_utc_naive_series(out["time"])
         out = out.dropna(subset=["time"])
 
     for num_col in ("latitude", "longitude", "elevation"):
@@ -440,9 +457,23 @@ def _deduplicate_observations_wide(df: pd.DataFrame, var_cols: Sequence[str]) ->
     return deduped[idx_cols + sorted(var_cols)].sort_values(idx_cols).reset_index(drop=True)
 
 
-def _convert_long_units(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert long-format ``observation_value`` rows to canonical units via ``units.py``."""
-    out = df.copy()
+def _convert_long_units(
+    df: pd.DataFrame,
+    unit_map: Optional[Mapping[str, str]] = None,
+) -> pd.DataFrame:
+    """
+    Convert long-format ``observation_value`` rows to canonical units via ``units.py``.
+
+    Unit fallback precedence per row:
+    ``row_unit -> unit_map.get(var_str) / unit_map.get(spec.canonical_name) /
+    unit_map.get("observation_value") -> _DEFAULT_CDS_RAW_UNITS``.
+
+    Mathematical docstring:
+    Input shape: ``(N_long_obs, C_cols)`` with ``observed_variable`` and ``observation_value``.
+    Output shape: ``(N_long_obs, C_cols)`` with ``observation_value`` converted to canonical units.
+    """
+    orig_index = df.index
+    out = df.reset_index(drop=True).copy()
     has_units_col = "units" in out.columns
     if has_units_col:
         unit_series = out["units"].map(_clean_optional_text)
@@ -456,11 +487,22 @@ def _convert_long_units(df: pd.DataFrame) -> pd.DataFrame:
             continue
 
         var_mask = out["observed_variable"] == var_name
-        row_units = unit_series.loc[var_mask]
-        default_unit = _DEFAULT_CDS_RAW_UNITS.get(spec.canonical_name) or _DEFAULT_CDS_RAW_UNITS.get(var_str)
-        effective_units = row_units.where(row_units.notna(), default_unit)
+        mapped_unit: Optional[str] = None
+        if unit_map:
+            for key in (var_str, spec.canonical_name, "observation_value"):
+                cand = _clean_optional_text(unit_map.get(key))
+                if cand:
+                    mapped_unit = cand
+                    break
 
-        for src_unit in effective_units.dropna().unique():
+        default_unit = (
+            mapped_unit
+            or _DEFAULT_CDS_RAW_UNITS.get(spec.canonical_name)
+            or _DEFAULT_CDS_RAW_UNITS.get(var_str)
+        )
+        effective_units = unit_series.where(unit_series.notna(), default_unit)
+
+        for src_unit in effective_units[var_mask].dropna().unique():
             src_str = str(src_unit)
             sub_mask = var_mask & (effective_units == src_str)
             if not sub_mask.any():
@@ -472,6 +514,7 @@ def _convert_long_units(df: pd.DataFrame) -> pd.DataFrame:
             )
             out.loc[sub_mask, "observation_value"] = converted.to_numpy(dtype=np.float64)
 
+    out.index = orig_index
     return out
 
 
@@ -528,6 +571,17 @@ def _pivot_long_observations(df: pd.DataFrame) -> pd.DataFrame:
     return ordered
 
 
+def _extract_series_attr_unit(raw_df: pd.DataFrame, col: str) -> Optional[str]:
+    """Extract a column unit string from ``raw_df[col].attrs['units']`` (scalar or per-column mapping)."""
+    if col not in raw_df.columns:
+        return None
+    raw_attr = raw_df[col].attrs.get("units")
+    if isinstance(raw_attr, Mapping):
+        canon = canonicalize_cds_insitu_variable(str(col))
+        return _clean_optional_text(raw_attr.get(col) or raw_attr.get(canon))
+    return _clean_optional_text(raw_attr)
+
+
 def _parse_cds_insitu_with_metadata(
     raw_df: pd.DataFrame,
     *,
@@ -571,6 +625,29 @@ def _parse_cds_insitu_with_metadata(
 
     # Branch 1: Long format (observed_variable + observation_value)
     if "observed_variable" in df.columns and "observation_value" in df.columns:
+        long_unit_map: Dict[str, str] = {}
+        if "observation_value" in raw_df.columns:
+            obs_raw_attr = raw_df["observation_value"].attrs.get("units")
+            if isinstance(obs_raw_attr, Mapping):
+                for k, v in obs_raw_attr.items():
+                    cleaned_v = _clean_optional_text(v)
+                    if cleaned_v:
+                        long_unit_map[str(k)] = cleaned_v
+            else:
+                obs_attr_u = _clean_optional_text(obs_raw_attr)
+                if obs_attr_u:
+                    long_unit_map["observation_value"] = obs_attr_u
+        if unit_map:
+            for k, v in unit_map.items():
+                cleaned_v = _clean_optional_text(v)
+                if cleaned_v:
+                    long_unit_map[str(k)] = cleaned_v
+        for k, v in list(long_unit_map.items()):
+            if k != "observation_value":
+                canon_k = canonicalize_cds_insitu_variable(k)
+                if canon_k not in long_unit_map:
+                    long_unit_map[canon_k] = v
+
         df["observed_variable"] = df["observed_variable"].map(_clean_optional_text)
         df["observation_value"] = pd.to_numeric(df["observation_value"], errors="coerce").astype("float64")
 
@@ -583,13 +660,25 @@ def _parse_cds_insitu_with_metadata(
             df["observed_variable"] = df["observed_variable"].map(
                 lambda v: canonicalize_cds_insitu_variable(v) if v is not None else None
             )
-            df = _convert_long_units(df)
+            df = _convert_long_units(df, unit_map=long_unit_map or None)
 
         obs_df = _pivot_long_observations(df)
         return obs_df, meta_df
 
     # Branch 2: Wide format
     raw_var_cols = [c for c in df.columns if not _is_qc_or_metadata_col(str(c))]
+
+    effective_unit_map: Dict[str, str] = {}
+    for col in raw_var_cols:
+        attr_u = _extract_series_attr_unit(raw_df, str(col))
+        if attr_u:
+            effective_unit_map[str(col)] = attr_u
+    if unit_map:
+        for k, v in unit_map.items():
+            cleaned_v = _clean_optional_text(v)
+            if cleaned_v:
+                effective_unit_map[str(k)] = cleaned_v
+
     for col in raw_var_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
 
@@ -608,12 +697,6 @@ def _parse_cds_insitu_with_metadata(
 
     idx_cols = [c for c in ("time", "station_id") if c in df.columns]
     obs_df = df[idx_cols + raw_var_cols].copy()
-
-    effective_unit_map: Dict[str, str] = {}
-    if unit_map:
-        for k, v in unit_map.items():
-            if v:
-                effective_unit_map[str(k)] = str(v)
 
     if harmonize:
         rename_vars: Dict[str, str] = {}
@@ -839,7 +922,7 @@ class CDSInSituExtractor(BaseStationExtractor):
             e_dt = dec31
         elif end_date is not None:
             s_dt = jan1
-            _, e_dt = parse_date_bounds(jan1, end_date, inclusive_date_only=True)
+            _, e_dt = parse_date_bounds(end_date, end_date, inclusive_date_only=True)
         else:
             return jan1, dec31
 
@@ -928,10 +1011,10 @@ class CDSInSituExtractor(BaseStationExtractor):
         """Clip ``df['time']`` inclusively to ``[start_ts, end_ts]``."""
         if df.empty or "time" not in df.columns:
             return df
-        times = pd.to_datetime(df["time"], utc=True, errors="coerce").dt.tz_convert("UTC").dt.tz_localize(None)
+        times = _to_utc_naive_series(df["time"])
         mask = times.notna() & (times >= start_ts) & (times <= end_ts)
         clipped = df.loc[mask].copy()
-        clipped["time"] = times.loc[mask]
+        clipped["time"] = times.loc[mask].to_numpy()
         return clipped.reset_index(drop=True)
 
     @staticmethod
@@ -1089,6 +1172,10 @@ class CDSInSituExtractor(BaseStationExtractor):
                 )
 
             unpacked_files = unpack_if_zip(staged_download, dest_dir=staging_dir)
+            if not unpacked_files:
+                raise RuntimeError(
+                    f"CDS In-Situ download for year {year} produced an empty archive."
+                )
 
             if output_format == "netcdf":
                 nc_files = [
@@ -1096,8 +1183,10 @@ class CDSInSituExtractor(BaseStationExtractor):
                 ]
                 selected_nc = nc_files[0] if nc_files else unpacked_files[0]
                 if len(nc_files) > 1:
-                    datasets = [xr.open_dataset(p) for p in nc_files]
+                    datasets: List[xr.Dataset] = []
                     try:
+                        for p in nc_files:
+                            datasets.append(xr.open_dataset(p))
                         merged = xr.concat(datasets, dim="obs")
                         atomic_write_file(lambda tmp_p: merged.to_netcdf(tmp_p), target_nc)
                     finally:
@@ -1121,8 +1210,11 @@ class CDSInSituExtractor(BaseStationExtractor):
             )
             obs_df = self._clip_temporal_bounds(obs_df, y_start, y_end)
 
-            if not meta_df.empty and not obs_df.empty and "station_id" in obs_df.columns:
-                active_ids = set(obs_df["station_id"].dropna().astype(str))
+            if not meta_df.empty:
+                if not obs_df.empty and "station_id" in obs_df.columns:
+                    active_ids = set(obs_df["station_id"].dropna().astype(str))
+                else:
+                    active_ids = set()
                 meta_df = meta_df[meta_df["station_id"].isin(active_ids)].reset_index(drop=True)
 
             obs_df = self._ensure_nonempty_schema(obs_df, vars_to_fetch, harmonize=harmonize)
@@ -1172,12 +1264,27 @@ class CDSInSituExtractor(BaseStationExtractor):
             s_dt, e_dt = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
             if years is not None:
                 year_list = [years] if isinstance(years, int) else list(years)
+                if not year_list:
+                    raise ValueError("'years' must not be empty.")
             else:
                 year_list = list(range(s_dt.year, e_dt.year + 1))
         elif years is not None:
             year_list = [years] if isinstance(years, int) else list(years)
-            s_dt = pd.Timestamp(min(year_list), 1, 1, 0, 0, 0)
-            e_dt = pd.Timestamp(max(year_list), 12, 31, 23, 59, 59, 999999)
+            if not year_list:
+                raise ValueError("'years' must not be empty.")
+            years_start = pd.Timestamp(min(year_list), 1, 1, 0, 0, 0)
+            years_end = pd.Timestamp(max(year_list), 12, 31, 23, 59, 59, 999999)
+            if start_date is not None:
+                bound_start = parse_utc_naive(start_date)
+                s_dt = max(bound_start, years_start)
+                e_dt = years_end
+            elif end_date is not None:
+                _, bound_end = parse_date_bounds(end_date, end_date, inclusive_date_only=True)
+                s_dt = years_start
+                e_dt = min(bound_end, years_end)
+            else:
+                s_dt = years_start
+                e_dt = years_end
         elif start_date is not None:
             s_dt, e_dt = parse_date_bounds(start_date, start_date, inclusive_date_only=True)
             year_list = [s_dt.year]
