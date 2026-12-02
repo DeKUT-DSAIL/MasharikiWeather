@@ -739,13 +739,20 @@ def test_definitions_merge_and_blocking_checks(
         rolling_captured["window"] = tahmo_window
         return int(len(tahmo_window))
 
-    downstream_defs = dg.Definitions(assets=[downstream_rolling_qc])
+    merged_qc_job = dg.define_asset_job(
+        name="merged_rolling_qc_job",
+        selection=dg.AssetSelection.assets(
+            ASSET_KEY_TAHMO,
+            dg.AssetKey(["downstream", "rolling_qc"]),
+        ),
+    )
+    downstream_defs = dg.Definitions(assets=[downstream_rolling_qc], jobs=[merged_qc_job])
     merged = dg.Definitions.merge(mw_defs, downstream_defs)
     merged_keys = set(merged.resolve_all_asset_keys())
     assert ASSET_KEY_TAHMO in merged_keys
     assert dg.AssetKey(["downstream", "rolling_qc"]) in merged_keys
 
-    # Extract built asset & its 4 blocking checks for direct materialization verification
+    # Extract built asset & its 4 blocking checks for direct metadata verification
     tahmo_asset = next(a for a in mw_defs.assets if a.key == ASSET_KEY_TAHMO)
     assert tahmo_asset.backfill_policy.max_partitions_per_run == 7
     blocking_checks = [
@@ -782,44 +789,27 @@ def test_definitions_merge_and_blocking_checks(
         classmethod(lambda cls, name: _ConfigurableTAHMO),
     )
 
-    resources = {
-        "storage": MasharikiStorageResource.from_config(storage_cfg),
-        "parquet_io": ParquetStationIOManager(root_dir=str(tmp_path)),
-    }
+    merged_job = merged.resolve_job_def("merged_rolling_qc_job")
 
-    # 1. Materialize 3 valid days + verify all 4 blocking checks pass
-    for day in ("2024-01-08", "2024-01-09", "2024-01-10"):
-        res_ok = dg.materialize(
-            [tahmo_asset, *blocking_checks],
-            partition_key=day,
-            resources=resources,
-        )
+    # 1. Execute merged Definitions job across 3 valid days -> upstream + 4 blocking checks + freshness + downstream run cleanly
+    for expected_rows, day in ((2, "2024-01-08"), (4, "2024-01-09"), (6, "2024-01-10")):
+        res_ok = merged_job.execute_in_process(partition_key=day)
         assert res_ok.success
         evals = res_ok.get_asset_check_evaluations()
-        assert len(evals) == 4
+        assert len(evals) == 5
+        assert len([ev for ev in evals if ev.blocking]) == 4
         assert all(ev.passed for ev in evals)
+        win_df = rolling_captured["window"]
+        assert isinstance(win_df.columns, pd.MultiIndex)
+        assert list(win_df.columns.names) == ["station_id", "parameter"]
+        assert win_df.index.tz is None
+        assert len(win_df) == expected_rows
 
-    # 2. Materialize downstream rolling QC over TimeWindowPartitionMapping(-7..0)
-    res_down = dg.materialize(
-        [tahmo_asset, *blocking_checks, downstream_rolling_qc],
-        partition_key="2024-01-10",
-        resources=resources,
-    )
-    assert res_down.success
-    win_df = rolling_captured["window"]
-    assert isinstance(win_df.columns, pd.MultiIndex)
-    assert list(win_df.columns.names) == ["station_id", "parameter"]
-    assert win_df.index.tz is None
-    # 3 materialized days x 2 hourly rows = 6 rows across rolling lookback
-    assert len(win_df) == 6
-
-    # 3. Inject sentinel leak (-9999.9) on day 2024-01-11 -> blocking check MUST halt downstream!
+    # 2. Inject sentinel leak (-9999.9) on day 2024-01-11 -> blocking check MUST halt downstream!
     mode["bad"] = True
     rolling_captured.clear()
-    res_blocked = dg.materialize(
-        [tahmo_asset, *blocking_checks, downstream_rolling_qc],
+    res_blocked = merged_job.execute_in_process(
         partition_key="2024-01-11",
-        resources=resources,
         raise_on_error=False,
     )
     assert not res_blocked.success
@@ -830,7 +820,7 @@ def test_definitions_merge_and_blocking_checks(
     assert dg.AssetKey(["downstream", "rolling_qc"]) not in mat_keys
     assert "window" not in rolling_captured
 
-    # 4. Verify trailing-window late-telemetry sensor emits RunRequests over lookback days
+    # 3. Verify trailing-window late-telemetry sensor emits RunRequests over lookback days
     sensor = build_trailing_refresh_sensor(
         tahmo_asset,
         SourceRegistry.get("tahmo"),
@@ -843,6 +833,199 @@ def test_definitions_merge_and_blocking_checks(
     assert isinstance(sensor_result, dg.SensorResult)
     req_partitions = [r.partition_key for r in sensor_result.run_requests]
     assert req_partitions == ["2024-01-12", "2024-01-13", "2024-01-14"]
+
+
+def test_definitions_merge_gridded_rolling_window_and_oob_timestamp_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify MW-60 gridded and temporal-boundary E2E composition:
+    1. ZarrGriddedIOManager.load_input handles TimeWindowPartitionMapping(start_offset=-7, end_offset=0)
+       returning lazily chunked multi-partition Datasets sorted ascending in tz-naive UTC time.
+    2. Out-of-window timestamps on both gridded Zarr and station Parquet partitions fail
+       blocking check_temporal_boundary_integrity and HALT downstream asset materialization.
+    """
+    from masharikiweather.extract.apis.resilience import atomic_write_zarr
+
+    daily_parts = dg.DailyPartitionsDefinition(start_date="2024-01-01")
+    storage_cfg = MasharikiStorageConfig(root_dir=str(tmp_path))
+
+    mw_defs = build_mashariki_definitions(
+        sources=["era5", "tahmo"],
+        partitions_def=daily_parts,
+        storage=storage_cfg,
+        enable_checks=True,
+    )
+
+    gridded_captured: Dict[str, Any] = {"runs": 0}
+    station_captured: Dict[str, Any] = {"runs": 0}
+
+    @dg.asset(
+        key=dg.AssetKey(["downstream", "era5_rolling_fusion"]),
+        partitions_def=daily_parts,
+        ins={
+            "era5_window": dg.AssetIn(
+                key=ASSET_KEY_ERA5,
+                partition_mapping=dg.TimeWindowPartitionMapping(
+                    start_offset=-7,
+                    end_offset=0,
+                    allow_nonexistent_upstream_partitions=True,
+                ),
+            )
+        },
+    )
+    def downstream_era5_rolling_fusion(era5_window: xr.Dataset) -> int:
+        gridded_captured["runs"] += 1
+        gridded_captured["times"] = [pd.Timestamp(t) for t in era5_window["time"].values]
+        gridded_captured["chunks"] = era5_window["2m_temperature"].chunks
+        gridded_captured["values"] = era5_window["2m_temperature"].values.copy()
+        era5_window.close()
+        return len(gridded_captured["times"])
+
+    @dg.asset(
+        key=dg.AssetKey(["downstream", "tahmo_oob_consumer"]),
+        partitions_def=daily_parts,
+        ins={"tahmo_obs": dg.AssetIn(key=ASSET_KEY_TAHMO)},
+    )
+    def downstream_tahmo_oob_consumer(tahmo_obs: pd.DataFrame) -> int:
+        station_captured["runs"] += 1
+        return int(len(tahmo_obs))
+
+    gridded_job = dg.define_asset_job(
+        name="merged_gridded_rolling_job",
+        selection=dg.AssetSelection.assets(
+            ASSET_KEY_ERA5,
+            dg.AssetKey(["downstream", "era5_rolling_fusion"]),
+        ),
+    )
+    station_job = dg.define_asset_job(
+        name="merged_station_oob_job",
+        selection=dg.AssetSelection.assets(
+            ASSET_KEY_TAHMO,
+            dg.AssetKey(["downstream", "tahmo_oob_consumer"]),
+        ),
+    )
+
+    downstream_defs = dg.Definitions(
+        assets=[downstream_era5_rolling_fusion, downstream_tahmo_oob_consumer],
+        jobs=[gridded_job, station_job],
+    )
+    merged = dg.Definitions.merge(mw_defs, downstream_defs)
+
+    mode = {"oob": False}
+
+    class _ConfigurableERA5:
+        def __init__(self, output_dir: Any = None, **kwargs: Any) -> None:
+            self.output_dir = Path(output_dir) if output_dir else tmp_path
+
+        def extract(self, start_date: pd.Timestamp, end_date: pd.Timestamp, **kwargs: Any) -> Any:
+            if mode["oob"]:
+                # Stage a Zarr store containing an out-of-window timestamp at exact exclusive end
+                bad_times = pd.DatetimeIndex([start_date, end_date + pd.Timedelta(microseconds=1)])
+                bad_ds = enforce_wgs84_crs(
+                    xr.Dataset(
+                        data_vars={
+                            "2m_temperature": (
+                                ["time", "lat", "lon"],
+                                np.full((2, 2, 2), 24.0, dtype=np.float32),
+                                {"units": "degC"},
+                            )
+                        },
+                        coords={
+                            "time": bad_times,
+                            "lat": np.array([-1.0, 0.0], dtype=np.float32),
+                            "lon": np.array([36.0, 37.0], dtype=np.float32),
+                        },
+                    ),
+                    standardize_names=False,
+                )
+                staged_zarr = tmp_path / "staged_oob_era5.zarr"
+                atomic_write_zarr(bad_ds, staged_zarr, zarr_format=3, consolidated=False)
+                return str(staged_zarr)
+
+            times = pd.DatetimeIndex([start_date, start_date + pd.Timedelta(hours=6)])
+            return enforce_wgs84_crs(
+                xr.Dataset(
+                    data_vars={
+                        "2m_temperature": (
+                            ["time", "lat", "lon"],
+                            np.full((2, 2, 2), 20.0 + float(start_date.day), dtype=np.float32),
+                            {"units": "degC"},
+                        )
+                    },
+                    coords={
+                        "time": times,
+                        "lat": np.array([-1.0, 0.0], dtype=np.float32),
+                        "lon": np.array([36.0, 37.0], dtype=np.float32),
+                    },
+                ),
+                standardize_names=False,
+            )
+
+    class _OobTAHMO:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def get_stations(self, bbox: Any = None) -> pd.DataFrame:
+            return pd.DataFrame(
+                [{"station_id": "TA001", "station_name": "Nyeri", "latitude": -0.4, "longitude": 36.9, "elevation": 1760.0}]
+            )
+
+        def extract(self, start_date: pd.Timestamp, end_date: pd.Timestamp, **kwargs: Any) -> Path:
+            # Stage a Parquet file with an out-of-window timestamp at exact exclusive end
+            staged_pq = tmp_path / "staged_oob_tahmo.parquet"
+            pd.DataFrame(
+                {
+                    "time": [start_date, end_date + pd.Timedelta(microseconds=1)],
+                    "station_id": ["TA001", "TA001"],
+                    "2m_temperature": [21.0, 22.0],
+                }
+            ).to_parquet(staged_pq, index=False)
+            return staged_pq
+
+    extractor_map = {"era5": _ConfigurableERA5, "tahmo": _OobTAHMO}
+    monkeypatch.setattr(
+        SourceRegistry,
+        "resolve_extractor_class",
+        classmethod(lambda cls, name: extractor_map[SourceRegistry.get(name).name]),
+    )
+
+    resolved_grid_job = merged.resolve_job_def("merged_gridded_rolling_job")
+    for expected_len, day in ((2, "2024-01-08"), (4, "2024-01-09"), (6, "2024-01-10")):
+        res = resolved_grid_job.execute_in_process(partition_key=day)
+        assert res.success
+        assert all(ev.passed for ev in res.get_asset_check_evaluations())
+        assert len(gridded_captured["times"]) == expected_len
+        assert gridded_captured["times"] == sorted(gridded_captured["times"])
+        assert gridded_captured["chunks"] is not None
+
+    # Out-of-window timestamp on ERA5 Zarr must fail blocking temporal check and HALT downstream
+    mode["oob"] = True
+    runs_before = gridded_captured["runs"]
+    res_grid_blocked = resolved_grid_job.execute_in_process(
+        partition_key="2024-01-11",
+        raise_on_error=False,
+    )
+    assert not res_grid_blocked.success
+    grid_evals = {ev.check_name: ev.passed for ev in res_grid_blocked.get_asset_check_evaluations()}
+    assert grid_evals["check_temporal_boundary_integrity"] is False
+    grid_mat_keys = [ev.asset_key for ev in res_grid_blocked.get_asset_materialization_events()]
+    assert dg.AssetKey(["downstream", "era5_rolling_fusion"]) not in grid_mat_keys
+    assert gridded_captured["runs"] == runs_before
+
+    # Out-of-window timestamp on TAHMO Parquet must fail blocking temporal check and HALT downstream
+    resolved_station_job = merged.resolve_job_def("merged_station_oob_job")
+    res_st_blocked = resolved_station_job.execute_in_process(
+        partition_key="2024-01-11",
+        raise_on_error=False,
+    )
+    assert not res_st_blocked.success
+    st_evals = {ev.check_name: ev.passed for ev in res_st_blocked.get_asset_check_evaluations()}
+    assert st_evals["check_temporal_boundary_integrity"] is False
+    st_mat_keys = [ev.asset_key for ev in res_st_blocked.get_asset_materialization_events()]
+    assert dg.AssetKey(["downstream", "tahmo_oob_consumer"]) not in st_mat_keys
+    assert station_captured["runs"] == 0
 
 
 def test_standalone_check_validators_catch_all_defect_classes() -> None:

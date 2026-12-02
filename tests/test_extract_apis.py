@@ -4,11 +4,13 @@ Unit tests for MasharikiWeather unified data extraction modules.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -69,6 +71,7 @@ from masharikiweather.extract.apis.reanalysis import (
     ReanalysisExtractor,
     WMO_WEATHER_CODES,
 )
+from masharikiweather.extract.apis.registry import SourceRegistry
 from masharikiweather.extract.apis.satellite import SatelliteExtractor
 from masharikiweather.extract.apis.tahmo import (
     DEFAULT_TAHMO_PARAMETERS,
@@ -1687,13 +1690,15 @@ class TestAncillaryExtractors:
         extractor = GHCNExtractor(output_dir=tmp_path, resolution="daily", region="kenya")
         assert extractor.region == "kenya"
 
-    def test_reanalysis_extractor_initialization(self, tmp_path: Path):
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
+    def test_reanalysis_extractor_initialization(self, tmp_path: Path) -> None:
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
         assert extractor.source == "open_meteo"
         assert len(WMO_WEATHER_CODES) > 0
 
-    def test_satellite_extractor_initialization(self, tmp_path: Path):
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
+    def test_satellite_extractor_initialization(self, tmp_path: Path) -> None:
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
         assert extractor.source == "nasa_power"
 
     def test_decode_weather_code_non_emoji(self) -> None:
@@ -1711,7 +1716,7 @@ class TestAncillaryExtractors:
         assert res_nan["description"] == "Unknown"
         assert res_nan["icon"] == "unknown"
 
-    def test_imerg_result_open_zarr_alias(self, tmp_path: Path):
+    def test_imerg_result_open_zarr_alias(self, tmp_path: Path) -> None:
         """Verify open_zarr is a resilient alias for open on IMERGResult."""
         res = IMERGResult(
             start_date=datetime(2024, 1, 1),
@@ -1724,17 +1729,20 @@ class TestAncillaryExtractors:
         assert hasattr(res, "open_zarr")
         assert res.open_zarr == res.open
 
-    def test_reanalysis_extractor_extract_mock(self, tmp_path: Path):
-        """Test ReanalysisExtractor.extract with mock OpenMeteo returning DataFrame."""
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
+    def test_reanalysis_extractor_extract_mock(self, tmp_path: Path) -> None:
+        """Test ReanalysisExtractor.extract delegates to SourceRegistry.create_extractor offline."""
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
         mock_df = pd.DataFrame(
             {"temperature_2m": [24.0, 25.0]},
             index=pd.date_range("2023-01-01", periods=2, freq="h"),
         )
-        with patch("masharikiweather.extract.apis.reanalysis.OpenMeteo") as mock_om_cls:
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_om_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -1742,22 +1750,28 @@ class TestAncillaryExtractors:
                 locations=[{"name": "nairobi", "lat": -1.28, "lon": 36.82}],
                 save_parquet=True,
             )
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "open_meteo"
+            mock_inst.extract.assert_called_once()
             assert isinstance(res, Path)
             assert res.exists()
             loaded = pd.read_parquet(res)
             assert "temperature_2m" in loaded.columns
 
-    def test_satellite_extractor_extract_mock(self, tmp_path: Path):
-        """Test SatelliteExtractor.extract with mock NASAPower returning DataFrame."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
+    def test_satellite_extractor_extract_mock(self, tmp_path: Path) -> None:
+        """Test SatelliteExtractor.extract delegates to SourceRegistry.create_extractor offline."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
         mock_df = pd.DataFrame(
             {"ALLSKY_SFC_SW_DWN": [200.0, 350.0]},
             index=pd.date_range("2023-01-01", periods=2, freq="h"),
         )
-        with patch("masharikiweather.extract.apis.satellite.NASAPower") as mock_np_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_np_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -1765,6 +1779,9 @@ class TestAncillaryExtractors:
                 locations=[{"name": "nairobi", "lat": -1.28, "lon": 36.82}],
                 save_parquet=True,
             )
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "nasa_power"
+            mock_inst.extract.assert_called_once()
             assert isinstance(res, Path)
             assert res.exists()
             loaded = pd.read_parquet(res)
@@ -1868,20 +1885,26 @@ class TestDecomposedReanalysisModules:
     """Test suite for decomposed reanalysis modules: cams, merra2, open_meteo, and extractor."""
 
     def test_cams_metadata_and_search(self) -> None:
-        """Verify CAMS parameter searching, listing, and AQI classification."""
+        """Verify CAMS canonical parameter catalog, registry metadata, and AQI classification."""
         from masharikiweather.extract.apis.reanalysis.cams import (
+            CAMS_AQ_LEXICON,
+            CAMS_PARAMETERS,
             classify_aqi,
+            get_cams_metadata,
             list_cams_parameters,
-            search_cams_parameters,
         )
 
-        df_search = search_cams_parameters("pm2_5")
-        assert not df_search.empty
-        assert "pm2_5" in df_search["Variable"].values
+        assert "pm2_5" in CAMS_PARAMETERS
+        assert CAMS_AQ_LEXICON["pm25"] == "pm2_5"
+        assert SourceRegistry.get("cams").name == "cams"
 
         df_cat = list_cams_parameters(category="Particulate Matter")
         assert not df_cat.empty
+        assert "pm2_5" in df_cat["Variable"].values
         assert all("Particulate Matter" in c for c in df_cat["Category"])
+
+        meta = get_cams_metadata()
+        assert "Copernicus Atmosphere Monitoring Service" in meta["program"]
 
         # Validate AQI classification
         aqi_good = classify_aqi(8.0)
@@ -1891,9 +1914,8 @@ class TestDecomposedReanalysisModules:
         aqi_mod = classify_aqi(65.0)
         assert aqi_mod["label"] == "Moderate"
 
-    def test_cams_mock_fetch_point(self, tmp_path: Path):
+    def test_cams_mock_fetch_point(self, tmp_path: Path) -> None:
         """Verify CAMS fetch_point parses Open-Meteo Air Quality payload offline."""
-        import json
         from masharikiweather.extract.apis.reanalysis.cams import CAMS
 
         mock_payload = {
@@ -1903,9 +1925,9 @@ class TestDecomposedReanalysisModules:
                 "pm10": [25.0, 30.0],
             }
         }
-        with patch("masharikiweather.extract.apis.reanalysis.cams._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.reanalysis.cams.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = CAMS(cache_dir=tmp_path)
+            client = CAMS(cache_dir=tmp_path, rate_limit_delay=0.0)
             records = client.fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -1913,46 +1935,105 @@ class TestDecomposedReanalysisModules:
                 end_date="2023-01-02",
                 variables=["pm2_5", "pm10"],
             )
+            mock_req.assert_called_once()
             assert len(records) == 4
             assert all(r["lat"] == -1.28 for r in records)
             assert all(r["lon"] == 36.82 for r in records)
             assert {r["variable"] for r in records} == {"pm2_5", "pm10"}
 
     def test_merra2_metadata_and_search(self) -> None:
-        """Verify MERRA-2 parameter discovery and collection catalog."""
+        """Verify MERRA-2 canonical parameter catalog, lexicon, and collection table."""
         from masharikiweather.extract.apis.reanalysis.merra2 import (
+            MERRA2_LEXICON,
+            MERRA2_PARAMETERS,
+            get_merra2_metadata,
             list_merra2_collections,
             list_merra2_parameters,
-            search_merra2_parameters,
         )
 
-        res_search = search_merra2_parameters("aod")
-        assert len(res_search) > 0
-        assert any("aod" in v["name"].lower() for v in res_search)
+        assert "aod_total" in MERRA2_PARAMETERS
+        assert MERRA2_LEXICON["aod"] == "aod_total"
+        assert SourceRegistry.get("merra2").name == "merra2"
+
+        meta_aod = get_merra2_metadata("aod")
+        assert meta_aod["name"] == "aod_total"
+        assert meta_aod["collection"] == "M2T1NXAER"
 
         df_params = list_merra2_parameters()
         assert not df_params.empty
+        assert "aod_total" in df_params["Variable"].values
 
         df_colls = list_merra2_collections()
         assert not df_colls.empty
         assert "Collection ID" in df_colls.columns
 
-    def test_merra2_mock_fetch_point(self, tmp_path: Path):
-        """Verify MERRA-2 fetch_point queries via NASA POWER / fallback offline."""
-        import json
+    def test_merra2_mock_fetch_point(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify MERRA-2 _fetch_point enforces synthetic fallback guard and parses mocked HTTP."""
         from masharikiweather.extract.apis.reanalysis.merra2 import MERRA2
+
+        for env_var in (
+            "EARTHDATA_USERNAME",
+            "EARTHDATA_PASSWORD",
+            "EARTHDATA_TOKEN",
+            "MW_ALLOW_SYNTHETIC_FALLBACK",
+        ):
+            monkeypatch.delenv(env_var, raising=False)
 
         mock_power = {
             "properties": {
                 "parameter": {
-                    "AOD_550": {"2023010100": 0.15, "2023010101": 0.18},
                     "ALLSKY_SFC_SW_DWN": {"2023010100": 100.0, "2023010101": 250.0},
                 }
             }
         }
-        with patch("masharikiweather.extract.apis.reanalysis.merra2._safe_request") as mock_req:
-            mock_req.return_value = json.dumps(mock_power).encode("utf-8")
-            client = MERRA2(cache_dir=tmp_path)
+        mock_aq = {
+            "hourly": {
+                "time": ["2023-01-01T00:00", "2023-01-01T01:00"],
+                "aerosol_optical_depth": [0.15, 0.18],
+                "dust": [10.0, 12.0],
+            }
+        }
+
+        def _fake_http(url: str, **kwargs: Any) -> bytes:
+            if "power.larc.nasa.gov" in url:
+                return json.dumps(mock_power).encode("utf-8")
+            if "air-quality-api.open-meteo.com" in url:
+                return json.dumps(mock_aq).encode("utf-8")
+            raise AssertionError(f"Unexpected URL requested in offline test: {url}")
+
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.merra2.http_get_bytes",
+            side_effect=_fake_http,
+        ):
+            client = MERRA2(cache_dir=tmp_path, rate_limit_delay=0.0)
+
+            # 1. Without MW_ALLOW_SYNTHETIC_FALLBACK, aerosol proxy raises RuntimeError
+            with pytest.raises(RuntimeError, match="MW_ALLOW_SYNTHETIC_FALLBACK"):
+                client._fetch_point(
+                    lat=-1.28,
+                    lon=36.82,
+                    start_date="2023-01-01",
+                    end_date="2023-01-02",
+                    requested_vars=["aod_total", "swgdn"],
+                )
+
+            # 2. Tier-1 NASA POWER variable works without synthetic fallback
+            tier1_records = client._fetch_point(
+                lat=-1.28,
+                lon=36.82,
+                start_date="2023-01-01",
+                end_date="2023-01-02",
+                requested_vars=["swgdn"],
+            )
+            assert len(tier1_records) == 2
+            assert {r["variable"] for r in tier1_records} == {"swgdn"}
+
+            # 3. With MW_ALLOW_SYNTHETIC_FALLBACK=1, aerosol proxy derivation succeeds offline
+            monkeypatch.setenv("MW_ALLOW_SYNTHETIC_FALLBACK", "1")
             records = client._fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -1960,31 +2041,33 @@ class TestDecomposedReanalysisModules:
                 end_date="2023-01-02",
                 requested_vars=["aod_total", "swgdn"],
             )
-            assert len(records) > 0
+            assert len(records) == 4
+            assert {r["variable"] for r in records} == {"aod_total", "swgdn"}
             assert all("time" in r for r in records)
 
     def test_open_meteo_metadata_and_search(self) -> None:
-        """Verify Open-Meteo parameter searching and WMO weather code decoding."""
+        """Verify Open-Meteo canonical parameter catalog and WMO weather code decoding."""
         from masharikiweather.extract.apis.reanalysis.open_meteo import (
+            OPENMETEO_LEXICON,
+            OPENMETEO_PARAMETERS,
             decode_weather_code,
             list_open_meteo_parameters,
-            search_open_meteo_parameters,
         )
 
-        df_search = search_open_meteo_parameters("temperature")
-        assert not df_search.empty
-        assert any("temperature" in v.lower() for v in df_search["Variable"])
+        assert "temperature_2m" in OPENMETEO_PARAMETERS
+        assert OPENMETEO_LEXICON["t2m"] == "temperature_2m"
+        assert SourceRegistry.get("open_meteo").name == "open_meteo"
 
         df_all = list_open_meteo_parameters()
         assert len(df_all) >= 20
+        assert any("temperature" in v.lower() for v in df_all["Variable"])
 
         # WMO decoding
         dec_0 = decode_weather_code(0)
         assert dec_0["description"] == "Clear sky"
 
-    def test_open_meteo_mock_fetch_point(self, tmp_path: Path):
+    def test_open_meteo_mock_fetch_point(self, tmp_path: Path) -> None:
         """Verify Open-Meteo fetch_point parses standard weather payload offline."""
-        import json
         from masharikiweather.extract.apis.reanalysis.open_meteo import OpenMeteo
 
         mock_payload = {
@@ -1994,9 +2077,9 @@ class TestDecomposedReanalysisModules:
                 "precipitation": [0.0, 1.2],
             }
         }
-        with patch("masharikiweather.extract.apis.reanalysis.open_meteo._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.reanalysis.open_meteo.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = OpenMeteo(cache_dir=tmp_path)
+            client = OpenMeteo(cache_dir=tmp_path, rate_limit_delay=0.0)
             records = client.fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -2004,18 +2087,22 @@ class TestDecomposedReanalysisModules:
                 end_date="2023-01-02",
                 variables=["temperature_2m", "precipitation"],
             )
+            mock_req.assert_called_once()
             assert len(records) == 4
             assert {r["variable"] for r in records} == {"temperature_2m", "precipitation"}
 
-    def test_reanalysis_extractor_variables_all_cams(self, tmp_path: Path):
-        """Verify ReanalysisExtractor passes variables='all' cleanly to CAMS."""
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="cams")
+    def test_reanalysis_extractor_variables_all_cams(self, tmp_path: Path) -> None:
+        """Verify ReanalysisExtractor forwards variables='all' via SourceRegistry to CAMS."""
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="cams")
         mock_df = pd.DataFrame({"pm2_5": [12.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.reanalysis.CAMS") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2025,18 +2112,23 @@ class TestDecomposedReanalysisModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == "all"
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "cams"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == ["all"]
 
-    def test_reanalysis_extractor_custom_variables_merra2(self, tmp_path: Path):
-        """Verify ReanalysisExtractor passes arbitrary user-defined variables to MERRA-2."""
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="merra2")
+    def test_reanalysis_extractor_custom_variables_merra2(self, tmp_path: Path) -> None:
+        """Verify ReanalysisExtractor forwards custom variables via SourceRegistry to MERRA-2."""
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="merra2")
         mock_df = pd.DataFrame({"aod_total": [0.1]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.reanalysis.MERRA2") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2046,18 +2138,23 @@ class TestDecomposedReanalysisModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == ["aod_total", "dust_surface"]
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "merra2"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == ["aod_total", "dust_surface"]
 
-    def test_reanalysis_extractor_variables_all_open_meteo(self, tmp_path: Path):
-        """Verify ReanalysisExtractor passes variables='all' to OpenMeteo."""
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
+    def test_reanalysis_extractor_variables_all_open_meteo(self, tmp_path: Path) -> None:
+        """Verify ReanalysisExtractor forwards variables='all' via SourceRegistry to OpenMeteo."""
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
         mock_df = pd.DataFrame({"temperature_2m": [22.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.reanalysis.OpenMeteo") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2067,18 +2164,23 @@ class TestDecomposedReanalysisModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == "all"
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "open_meteo"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == ["all"]
 
-    def test_reanalysis_extractor_bbox_grid_sampling(self, tmp_path: Path):
+    def test_reanalysis_extractor_bbox_grid_sampling(self, tmp_path: Path) -> None:
         """Verify ReanalysisExtractor automatically samples a grid when bbox is specified."""
-        extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
+        with pytest.warns(DeprecationWarning, match="ReanalysisExtractor is deprecated"):
+            extractor = ReanalysisExtractor(output_dir=tmp_path, source="open_meteo")
         mock_df = pd.DataFrame({"temperature_2m": [20.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.reanalysis.OpenMeteo") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.reanalysis.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             box = SpatialBoundingBox(lat_min=-1.0, lat_max=1.0, lon_min=36.0, lon_max=38.0)
             res = extractor.extract(
@@ -2088,8 +2190,9 @@ class TestDecomposedReanalysisModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            locs = mock_inst.call_args[1]["locations"]
+            mock_create.assert_called_once()
+            mock_inst.extract.assert_called_once()
+            locs = mock_inst.extract.call_args[1]["locations"]
             # 3 x 3 grid sampling produces exactly 9 location points
             assert len(locs) == 9
 
@@ -2102,23 +2205,26 @@ class TestDecomposedSatelliteModules:
     """Test suite for decomposed satellite modules: nasa_power, pvgis, sarah3, landsaf, tropomi, and extractor."""
 
     def test_nasa_power_metadata_and_search(self) -> None:
-        """Verify NASA POWER parameter searching and catalog listing."""
+        """Verify NASA POWER canonical parameter catalog and registry specification."""
         from masharikiweather.extract.apis.satellite.nasa_power import (
+            NASA_POWER_CATALOG,
+            NASA_POWER_LEXICON,
+            NASA_POWER_PARAMETERS,
             list_parameters,
-            search_parameters,
         )
 
-        df_search = search_parameters("solar")
-        assert not df_search.empty
-        assert any("irradiance" in d.lower() for d in df_search["description"])
+        assert NASA_POWER_PARAMETERS is NASA_POWER_CATALOG
+        assert "ALLSKY_SFC_SW_DWN" in NASA_POWER_CATALOG
+        assert "irradiance" in NASA_POWER_CATALOG["ALLSKY_SFC_SW_DWN"]["description"].lower()
+        assert NASA_POWER_LEXICON["ghi"] == "ALLSKY_SFC_SW_DWN"
+        assert SourceRegistry.get("nasa_power").name == "nasa_power"
 
         params = list_parameters()
         assert len(params) >= 10
         assert "allsky_sfc_sw_dwn" in params
 
-    def test_nasa_power_mock_fetch_point(self, tmp_path: Path):
+    def test_nasa_power_mock_fetch_point(self, tmp_path: Path) -> None:
         """Verify NASAPower fetch_point parses hourly NASA POWER payload offline."""
-        import json
         from masharikiweather.extract.apis.satellite.nasa_power import NASAPower
 
         mock_payload = {
@@ -2129,9 +2235,9 @@ class TestDecomposedSatelliteModules:
                 }
             }
         }
-        with patch("masharikiweather.extract.apis.satellite.nasa_power._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.satellite.nasa_power.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = NASAPower(cache_dir=tmp_path)
+            client = NASAPower(cache_dir=tmp_path, rate_limit_delay=0.0)
             records = client.fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -2139,26 +2245,30 @@ class TestDecomposedSatelliteModules:
                 end_date="2023-01-02",
                 variables=["ALLSKY_SFC_SW_DWN", "T2M"],
             )
+            mock_req.assert_called_once()
             assert len(records) == 4
             assert all(r["lat"] == -1.28 for r in records)
 
     def test_pvgis_metadata_and_search(self) -> None:
-        """Verify PVGIS radiation parameters and database catalog."""
+        """Verify PVGIS canonical radiation catalog and database registry."""
         from masharikiweather.extract.apis.satellite.pvgis import (
+            PVGIS_CATALOG,
+            PVGIS_DATABASES,
+            PVGIS_RADIATION_VARS,
             list_databases,
-            search_parameters,
         )
 
-        df_search = search_parameters("radiation")
-        assert not df_search.empty
+        assert PVGIS_RADIATION_VARS is PVGIS_CATALOG
+        assert "G(i)" in PVGIS_CATALOG
+        assert "PVGIS-SARAH3" in PVGIS_DATABASES
+        assert SourceRegistry.get("pvgis").name == "pvgis"
 
         dbs = list_databases()
         assert len(dbs) > 0
         assert any("PVGIS" in d for d in dbs)
 
-    def test_pvgis_mock_fetch_point(self, tmp_path: Path):
+    def test_pvgis_mock_fetch_point(self, tmp_path: Path) -> None:
         """Verify PVGIS fetch_point parses hourly radiation output offline."""
-        import json
         from masharikiweather.extract.apis.satellite.pvgis import PVGIS
 
         mock_payload = {
@@ -2169,39 +2279,41 @@ class TestDecomposedSatelliteModules:
                 ]
             }
         }
-        with patch("masharikiweather.extract.apis.satellite.pvgis._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.satellite.pvgis.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = PVGIS(cache_dir=tmp_path)
+            client = PVGIS(cache_dir=tmp_path, rate_limit_delay=0.0)
             records = client.fetch_point(
                 lat=-1.28,
                 lon=36.82,
                 start_year=2020,
                 end_year=2020,
             )
+            mock_req.assert_called_once()
             assert len(records) > 0
             assert all("time" in r for r in records)
 
     def test_sarah3_metadata_and_search(self) -> None:
-        """Verify CM SAF SARAH-3 parameters and metadata."""
+        """Verify CM SAF SARAH-3 canonical parameter catalog and metadata."""
         from masharikiweather.extract.apis.satellite.sarah3 import (
+            SARAH3_LEXICON,
+            SARAH3_PARAMETERS,
             get_sarah3_metadata,
             list_sarah3_parameters,
-            search_sarah3_parameters,
         )
 
-        df_search = search_sarah3_parameters("dni")
-        assert not df_search.empty
-        assert "direct_normal_irradiance" in df_search["Variable"].values
+        assert "direct_normal_irradiance" in SARAH3_PARAMETERS
+        assert SARAH3_LEXICON["dni"] == "direct_normal_irradiance"
+        assert SourceRegistry.get("sarah3").name == "sarah3"
 
         df_all = list_sarah3_parameters()
         assert len(df_all) >= 4
+        assert "direct_normal_irradiance" in df_all["Variable"].values
 
         meta = get_sarah3_metadata()
         assert "SARAH-3" in meta["dataset_name"]
 
-    def test_sarah3_mock_fetch_point(self, tmp_path: Path):
+    def test_sarah3_mock_fetch_point(self, tmp_path: Path) -> None:
         """Verify SARAH-3 fetch_point parses solar radiation payload offline."""
-        import json
         from masharikiweather.extract.apis.satellite.sarah3 import SARAH3
 
         mock_payload = {
@@ -2211,9 +2323,9 @@ class TestDecomposedSatelliteModules:
                 "direct_normal_irradiance": [0.0, 890.0],
             }
         }
-        with patch("masharikiweather.extract.apis.satellite.sarah3._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.satellite.sarah3.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = SARAH3(cache_dir=tmp_path)
+            client = SARAH3(cache_dir=tmp_path, rate_limit_delay=0.0)
             records = client.fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -2221,20 +2333,25 @@ class TestDecomposedSatelliteModules:
                 end_date="2023-01-02",
                 variables=["sis", "dni"],
             )
+            mock_req.assert_called_once()
             assert len(records) == 4
             assert {r["variable"] for r in records} == {"sis", "dni"}
 
     def test_landsaf_metadata_and_search(self) -> None:
-        """Verify LSA SAF LANDSAF parameter discovery and products."""
+        """Verify LSA SAF LANDSAF canonical parameter catalog and products."""
         from masharikiweather.extract.apis.satellite.landsaf import (
+            LANDSAF_LEXICON,
+            LANDSAF_PARAMETERS,
+            LANDSAF_PRODUCTS,
             get_landsaf_metadata,
             list_landsaf_parameters,
             list_landsaf_products,
-            search_landsaf_parameters,
         )
 
-        res_search = search_landsaf_parameters("dssf")
-        assert len(res_search) > 0
+        assert "dssf_tot" in LANDSAF_PARAMETERS
+        assert LANDSAF_LEXICON["dssf"] == "dssf_tot"
+        assert "MDSSFTD" in LANDSAF_PRODUCTS
+        assert SourceRegistry.get("landsaf").name == "landsaf"
 
         df_params = list_landsaf_parameters()
         assert not df_params.empty
@@ -2245,21 +2362,40 @@ class TestDecomposedSatelliteModules:
         meta = get_landsaf_metadata("DSSF")
         assert "shortwave flux" in meta.get("description", "").lower()
 
-    def test_landsaf_mock_fetch_point(self, tmp_path: Path):
-        """Verify LANDSAF fetch_point parses surface radiation data offline."""
-        import json
+    def test_landsaf_mock_fetch_point(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify LANDSAF _fetch_point enforces synthetic fallback guard and runs offline when enabled."""
         from masharikiweather.extract.apis.satellite.landsaf import LANDSAF
 
+        monkeypatch.delenv("MW_ALLOW_SYNTHETIC_FALLBACK", raising=False)
+        client = LANDSAF(cache_dir=tmp_path, rate_limit_delay=0.0)
+
+        # 1. Synthetic fallback disabled -> raises RuntimeError without network
+        with pytest.raises(RuntimeError, match="MW_ALLOW_SYNTHETIC_FALLBACK"):
+            client._fetch_point(
+                lat=-1.28,
+                lon=36.82,
+                start_date="2023-01-01",
+                end_date="2023-01-02",
+                requested_vars=["dssf_tot", "dssf_dir"],
+            )
+
+        # 2. Synthetic fallback explicitly allowed -> uses mocked http_get_bytes offline
+        monkeypatch.setenv("MW_ALLOW_SYNTHETIC_FALLBACK", "1")
         mock_payload = {
             "hourly": {
                 "time": ["2023-01-01T00:00", "2023-01-01T12:00"],
                 "shortwave_radiation": [0.0, 650.0],
                 "direct_radiation": [0.0, 480.0],
+                "temperature_2m": [18.0, 25.0],
+                "cloud_cover": [20.0, 30.0],
             }
         }
-        with patch("masharikiweather.extract.apis.satellite.landsaf._safe_request") as mock_req:
+        with patch("masharikiweather.extract.apis.satellite.landsaf.http_get_bytes") as mock_req:
             mock_req.return_value = json.dumps(mock_payload).encode("utf-8")
-            client = LANDSAF(cache_dir=tmp_path)
             records = client._fetch_point(
                 lat=-1.28,
                 lon=36.82,
@@ -2267,26 +2403,36 @@ class TestDecomposedSatelliteModules:
                 end_date="2023-01-02",
                 requested_vars=["dssf_tot", "dssf_dir"],
             )
+            mock_req.assert_called_once()
             assert len(records) > 0
             assert all("variable" in r for r in records)
+            assert {r["variable"] for r in records} == {"dssf_tot", "dssf_dir"}
 
-    def test_tropomi_metadata_and_overpass(self) -> None:
-        """Verify Sentinel-5P TROPOMI parameter catalog and solar overpass hour calculation."""
+    def test_tropomi_metadata_and_overpass(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Verify Sentinel-5P TROPOMI catalog, overpass calculation, and synthetic fallback guard."""
         from masharikiweather.extract.apis.satellite.tropomi import (
             TROPOMI,
+            TROPOMI_LEXICON,
+            TROPOMI_PARAMETERS,
+            TROPOMI_PRODUCTS,
             list_tropomi_parameters,
-            search_tropomi_parameters,
         )
 
-        res_search = search_tropomi_parameters("no2")
-        assert len(res_search) > 0
-        assert any("nitrogen_dioxide" == v["name"] for v in res_search)
+        assert TROPOMI_PRODUCTS is TROPOMI_PARAMETERS
+        assert "nitrogen_dioxide" in TROPOMI_PARAMETERS
+        assert TROPOMI_LEXICON["no2"] == "nitrogen_dioxide"
+        assert SourceRegistry.get("tropomi").name == "tropomi"
 
         df_all = list_tropomi_parameters()
         assert len(df_all) >= 4
+        assert "nitrogen_dioxide" in df_all["Variable"].values
 
         # Validate solar noon overpass calculation: Kenya (lon ~ 37 deg) overpass ~ 11 UTC
-        tropomi_inst = TROPOMI()
+        tropomi_inst = TROPOMI(cache_dir=tmp_path, rate_limit_delay=0.0)
         kenya_overpass = tropomi_inst._calculate_overpass_hour(36.82)
         assert kenya_overpass == 11
 
@@ -2294,15 +2440,55 @@ class TestDecomposedSatelliteModules:
         london_overpass = tropomi_inst._calculate_overpass_hour(0.0)
         assert london_overpass == 14
 
-    def test_satellite_extractor_variables_all_nasa_power(self, tmp_path: Path):
-        """Verify SatelliteExtractor passes variables='all' cleanly to NASAPower."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
+        # Synthetic fallback disabled -> raises RuntimeError
+        monkeypatch.delenv("MW_ALLOW_SYNTHETIC_FALLBACK", raising=False)
+        with pytest.raises(RuntimeError, match="MW_ALLOW_SYNTHETIC_FALLBACK"):
+            tropomi_inst._fetch_overpass_point(
+                lat=-1.28,
+                lon=36.82,
+                start_date="2023-01-01",
+                end_date="2023-01-02",
+                requested_vars=["nitrogen_dioxide"],
+            )
+
+        # Synthetic fallback explicitly allowed -> parses mocked http_get_bytes offline
+        monkeypatch.setenv("MW_ALLOW_SYNTHETIC_FALLBACK", "1")
+        mock_aq = {
+            "hourly": {
+                "time": ["2023-01-01T11:00", "2023-01-02T11:00"],
+                "nitrogen_dioxide": [0.8, 1.1],
+                "carbon_monoxide": [120.0, 130.0],
+                "sulphur_dioxide": [0.4, 0.5],
+                "ozone": [40.0, 42.0],
+                "aerosol_optical_depth": [0.15, 0.16],
+                "dust": [5.0, 6.0],
+            }
+        }
+        with patch("masharikiweather.extract.apis.satellite.tropomi.http_get_bytes") as mock_req:
+            mock_req.return_value = json.dumps(mock_aq).encode("utf-8")
+            recs = tropomi_inst._fetch_overpass_point(
+                lat=-1.28,
+                lon=36.82,
+                start_date="2023-01-01",
+                end_date="2023-01-02",
+                requested_vars=["nitrogen_dioxide"],
+            )
+            mock_req.assert_called_once()
+            assert len(recs) == 2
+            assert {r["variable"] for r in recs} == {"nitrogen_dioxide"}
+
+    def test_satellite_extractor_variables_all_nasa_power(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor forwards variables='all' via SourceRegistry to NASAPower."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
         mock_df = pd.DataFrame({"ALLSKY_SFC_SW_DWN": [500.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.NASAPower") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2312,18 +2498,23 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == "all"
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "nasa_power"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == "all"
 
-    def test_satellite_extractor_custom_variables_nasa_power(self, tmp_path: Path):
-        """Verify SatelliteExtractor passes arbitrary variables to NASAPower."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
+    def test_satellite_extractor_custom_variables_nasa_power(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor forwards custom variables via SourceRegistry to NASAPower."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
         mock_df = pd.DataFrame({"ALLSKY_SFC_SW_DWN": [500.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.NASAPower") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             custom_vars = ["ALLSKY_SFC_SW_DWN", "CLRSKY_SFC_SW_DWN"]
             res = extractor.extract(
@@ -2334,18 +2525,23 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == custom_vars
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "nasa_power"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == custom_vars
 
-    def test_satellite_extractor_variables_all_sarah3(self, tmp_path: Path):
-        """Verify SatelliteExtractor passes variables='all' to SARAH3."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="sarah3")
+    def test_satellite_extractor_variables_all_sarah3(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor forwards variables='all' via SourceRegistry to SARAH3."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="sarah3")
         mock_df = pd.DataFrame({"sis": [600.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.SARAH3") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2355,18 +2551,23 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == "all"
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "sarah3"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == "all"
 
-    def test_satellite_extractor_custom_variables_landsaf(self, tmp_path: Path):
-        """Verify SatelliteExtractor passes arbitrary variables to LANDSAF."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="landsaf")
+    def test_satellite_extractor_custom_variables_landsaf(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor forwards custom variables via SourceRegistry to LANDSAF."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="landsaf")
         mock_df = pd.DataFrame({"dssf_tot": [400.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.LANDSAF") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2376,18 +2577,23 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == ["dssf_tot", "dssf_dir"]
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "landsaf"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == ["dssf_tot", "dssf_dir"]
 
-    def test_satellite_extractor_variables_all_tropomi(self, tmp_path: Path):
-        """Verify SatelliteExtractor passes variables='all' to TROPOMI."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="tropomi")
+    def test_satellite_extractor_variables_all_tropomi(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor forwards variables='all' via SourceRegistry to TROPOMI."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="tropomi")
         mock_df = pd.DataFrame({"nitrogen_dioxide": [0.0001]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.TROPOMI") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2023-01-01",
@@ -2397,18 +2603,23 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["variables"] == "all"
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "tropomi"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["variables"] == "all"
 
-    def test_satellite_extractor_pvgis_delegation(self, tmp_path: Path):
-        """Verify SatelliteExtractor extracts PVGIS simulation data."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="pvgis")
+    def test_satellite_extractor_pvgis_delegation(self, tmp_path: Path) -> None:
+        """Verify SatelliteExtractor extracts PVGIS simulation data via SourceRegistry."""
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="pvgis")
         mock_df = pd.DataFrame({"G(h)": [500.0]}, index=pd.date_range("2020-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.PVGIS") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             res = extractor.extract(
                 start_date="2020-01-01",
@@ -2417,19 +2628,24 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            assert mock_inst.call_args[1]["start_year"] == 2020
-            assert mock_inst.call_args[1]["end_year"] == 2020
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "pvgis"
+            mock_inst.extract.assert_called_once()
+            assert mock_inst.extract.call_args[1]["start_year"] == 2020
+            assert mock_inst.extract.call_args[1]["end_year"] == 2020
 
-    def test_satellite_extractor_bbox_sampling(self, tmp_path: Path):
+    def test_satellite_extractor_bbox_sampling(self, tmp_path: Path) -> None:
         """Verify SatelliteExtractor samples bounding box points when bbox is passed."""
-        extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
+        with pytest.warns(DeprecationWarning, match="SatelliteExtractor is deprecated"):
+            extractor = SatelliteExtractor(output_dir=tmp_path, source="nasa_power")
         mock_df = pd.DataFrame({"ALLSKY_SFC_SW_DWN": [200.0]}, index=pd.date_range("2023-01-01", periods=1, freq="h"))
 
-        with patch("masharikiweather.extract.apis.satellite.NASAPower") as mock_cls:
+        with patch(
+            "masharikiweather.extract.apis.satellite.extractor.SourceRegistry.create_extractor"
+        ) as mock_create:
             mock_inst = MagicMock()
-            mock_cls.return_value = mock_inst
-            mock_inst.return_value = mock_df
+            mock_inst.extract.return_value = mock_df
+            mock_create.return_value = mock_inst
 
             box = SpatialBoundingBox(lat_min=-2.0, lat_max=0.0, lon_min=35.0, lon_max=37.0)
             res = extractor.extract(
@@ -2439,8 +2655,10 @@ class TestDecomposedSatelliteModules:
                 save_parquet=False,
             )
             assert isinstance(res, pd.DataFrame)
-            mock_inst.assert_called_once()
-            locs = mock_inst.call_args[1]["locations"]
+            mock_create.assert_called_once()
+            assert mock_create.call_args[0][0] == "nasa_power"
+            mock_inst.extract.assert_called_once()
+            locs = mock_inst.extract.call_args[1]["locations"]
             assert len(locs) == 9
 
 

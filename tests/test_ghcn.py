@@ -672,7 +672,7 @@ def test_ghcn_to_wide_multiindex_and_hashed_atomic_parquet(tmp_path: Path, monke
     assert p1.exists() and p2.exists()
 
 
-def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
+def test_ghcn_extractor_writes_canonical_semi_wide_parquet_and_catalogs(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     """Verify GHCNExtractor writes canonical Phase 2 semi-wide Parquet and metadata catalogs with per-station IDs (MW-12)."""
@@ -1298,4 +1298,128 @@ def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
     assert "ghcn" not in station_ids_legacy
     assert ds_legacy.observations.loc[pd.Timestamp("2023-05-02"), ("KE000063612", "2m_temperature")] == pytest.approx(32.0)
     ds_legacy.close()
+
+
+def test_ghcn_real_csv_and_parquet_bytes_fetch_to_wide_and_coverage(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """
+    Verify real-format binary CSV, Parquet, and pipe-separated PSV payloads through
+    GHCNDaily._fetch_ncei_station, GHCNHourly._fetch_station_year, _fetch, to_wide,
+    and get_coverage_summary (`MW-56`).
+    """
+    # 1. GHCNDaily: real CSV bytes via NCEI fallback + real Parquet cache -> _fetch -> to_wide -> get_coverage_summary
+    daily_cache = tmp_path / "daily_real_fmt"
+    daily_cache.mkdir(parents=True, exist_ok=True)
+    daily_meta = _make_daily_metadata([
+        {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"},
+    ])
+    monkeypatch.setattr(GHCNDaily, "get_station_metadata", classmethod(lambda cls, cache_dir="": daily_meta))
+    monkeypatch.setattr(
+        GHCNDaily,
+        "get_station_inventory",
+        classmethod(lambda cls, cache_dir="": pd.DataFrame(columns=["ID", "data_start_year", "data_end_year"])),
+    )
+
+    resp_404 = requests.Response()
+    resp_404.status_code = 404
+    err_404 = requests.HTTPError("404 Not Found", response=resp_404)
+
+    real_ncei_csv = (
+        "STATION,DATE,TMAX,TMIN,PRCP\n"
+        "KE000063740,2024-03-01,285,155,45\n"
+        "KE000063740,2024-03-02,295,165,0\n"
+    ).encode("utf-8")
+
+    def _mock_daily_http(url: str, **kwargs: Any) -> bytes:
+        if url.endswith("KE000063740.csv"):
+            return real_ncei_csv
+        raise err_404
+
+    monkeypatch.setattr(ghcnd_mod, "http_get_bytes", _mock_daily_http)
+
+    daily = GHCNDaily(stations=["KE000063740"], cache_dir=str(daily_cache))
+    long_daily = daily._run_async(
+        daily._fetch(
+            variables=["t2m_max", "tp"],
+            start_date="2024-03-01",
+            end_date="2024-03-02",
+            format="long",
+        )
+    )
+    assert not long_daily.empty
+    assert (daily_cache / "ncei_KE000063740.parquet").is_file()
+
+    wide_daily = to_wide(long_daily)
+    assert isinstance(wide_daily.columns, pd.MultiIndex)
+    assert wide_daily.columns.names == ["station_id", "parameter"]
+    assert wide_daily.loc[pd.Timestamp("2024-03-01"), ("KE000063740", "t2m_max")] == pytest.approx(28.5)
+    assert wide_daily.loc[pd.Timestamp("2024-03-01"), ("KE000063740", "tp")] == pytest.approx(4.5)
+
+    # Seed real per-element cached Parquet and verify get_coverage_summary reads it cleanly
+    pd.DataFrame(
+        {
+            "ID": ["KE000063740", "KE000063740"],
+            "DATE": ["20240301", "20240302"],
+            "DATA_VALUE": [45, 0],
+            "Q_FLAG": ["", ""],
+        }
+    ).to_parquet(daily_cache / "d_KE000063740_PRCP.parquet", index=False)
+    cov_df = daily.get_coverage_summary(variables=["tp"], start_date="2024-03-01", end_date="2024-03-02")
+    assert len(cov_df) == 1
+    assert int(cov_df["total_records"].iloc[0]) == 2
+    assert int(cov_df["records_in_window"].iloc[0]) == 2
+
+    # 2. GHCNHourly: real binary Parquet bytes AND pipe-separated PSV bytes through _fetch_station_year
+    hourly_cache = tmp_path / "hourly_real_fmt"
+    hourly_cache.mkdir(parents=True, exist_ok=True)
+    hourly_meta = _make_hourly_metadata([
+        {"ID": "KEI0000HKJK", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA", "ICAO": "HKJK"},
+        {"ID": "KEI0000HKNW", "LAT": -1.33, "LON": 36.82, "ELEV": 1680.0, "NAME": "WILSON", "ICAO": "HKNW"},
+    ])
+    monkeypatch.setattr(GHCNHourly, "get_station_metadata", classmethod(lambda cls, cache_dir="": hourly_meta))
+
+    pq_tbl = pa.table(
+        {
+            "STATION": ["KEI0000HKJK"],
+            "DATE": ["2024-03-01T12:00:00Z"],
+            "LATITUDE": [-1.32],
+            "LONGITUDE": [36.92],
+            "ELEVATION": [1624.0],
+            "temperature": [24.2],
+            "temperature_Quality_Code": ["5"],
+        }
+    )
+    pq_buf = io.BytesIO()
+    pq.write_table(pq_tbl, pq_buf)
+    real_hourly_pq_bytes = pq_buf.getvalue()
+
+    real_hourly_psv_bytes = (
+        "STATION|DATE|LATITUDE|LONGITUDE|ELEVATION|temperature|temperature_Quality_Code\n"
+        "KEI0000HKNW|2024-03-01T12:00:00Z|-1.33|36.82|1680.0|23.1|5\n"
+    ).encode("utf-8")
+
+    def _mock_hourly_http(url: str, **kwargs: Any) -> bytes:
+        if "KEI0000HKJK" in url and url.endswith(".parquet"):
+            return real_hourly_pq_bytes
+        if "KEI0000HKNW" in url and url.endswith(".psv"):
+            return real_hourly_psv_bytes
+        raise err_404
+
+    monkeypatch.setattr(ghcnd_mod, "http_get_bytes", _mock_hourly_http)
+
+    hourly = GHCNHourly(stations=["KEI0000HKJK", "KEI0000HKNW"], cache_dir=str(hourly_cache))
+    long_hourly = hourly._run_async(
+        hourly._fetch(
+            variables=["t2m"],
+            start_date="2024-03-01T00:00:00",
+            end_date="2024-03-01T23:59:59",
+            format="long",
+            access_method="auto",
+        )
+    )
+    wide_hourly = to_wide(long_hourly)
+    assert wide_hourly.loc[pd.Timestamp("2024-03-01 12:00:00"), ("KEI0000HKJK", "t2m")] == pytest.approx(24.2)
+    assert wide_hourly.loc[pd.Timestamp("2024-03-01 12:00:00"), ("KEI0000HKNW", "t2m")] == pytest.approx(23.1)
 

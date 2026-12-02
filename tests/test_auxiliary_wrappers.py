@@ -177,12 +177,16 @@ def _make_nasa_power_mock(
         params_raw = qs.get("parameters", ["ALLSKY_SFC_SW_DWN"])[0]
         codes = [c.strip() for c in params_raw.split(",") if c.strip()]
         start_day = qs.get("start", ["20240101"])[0][:8]
+        is_daily = "/temporal/daily/" in url
         param_block: Dict[str, Dict[str, float]] = {}
         for idx, code in enumerate(codes):
-            param_block[code] = {
-                f"{start_day}00": 15.0 + idx,
-                f"{start_day}01": 16.5 + idx,
-            }
+            if is_daily:
+                param_block[code] = {start_day: 15.0 + idx}
+            else:
+                param_block[code] = {
+                    f"{start_day}00": 15.0 + idx,
+                    f"{start_day}01": 16.5 + idx,
+                }
         return _encode_json({"properties": {"parameter": param_block}})
 
     return _mock_get
@@ -1218,3 +1222,145 @@ def test_no_duplicated_safe_request_in_common_modules() -> None:
         assert common_mod.normalize_locations is normalize_locations
         assert common_mod.parse_date_bounds is parse_date_bounds
         assert common_mod.parse_utc_naive is parse_utc_naive
+
+
+def _collect_nasa_power_query_params(urls: Sequence[str]) -> List[List[str]]:
+    """Extract per-request NASA POWER parameter code lists from recorded query URLs."""
+    batches: List[List[str]] = []
+    for url in urls:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        raw = qs.get("parameters", [""])[0]
+        batches.append([code.strip() for code in raw.split(",") if code.strip()])
+    return batches
+
+
+def test_nasa_power_hourly_all_excludes_daily_only_parameters(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify NASAPower excludes DAILY_ONLY_PARAMETERS (T2M_MAX, T2M_MIN, T2M_RANGE)
+    when expanding variables='all' for hourly resolution/frequency, while retaining
+    them for daily resolution/frequency, and verify get_latest_available_dates matches.
+    """
+    expected_daily_only = frozenset({"T2M_MAX", "T2M_MIN", "T2M_RANGE"})
+    assert nasa_power_mod.DAILY_ONLY_PARAMETERS == expected_daily_only
+    full_catalog = set(nasa_power_mod.NASA_POWER_CATALOG.keys())
+    expected_hourly_all = full_catalog - expected_daily_only
+
+    recorded_urls: List[str] = []
+    monkeypatch.setattr(nasa_power_mod, "http_get_bytes", _make_nasa_power_mock(recorded_urls))
+
+    # 1. resolution='hourly' with variables='all' omits daily-only parameters
+    hourly_client = NASAPower(cache_dir=tmp_path / "np_hourly_res", rate_limit_delay=0.0)
+    df_hourly = hourly_client.extract(
+        lat=-1.286,
+        lon=36.817,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        variables="all",
+        resolution="hourly",
+        format="wide",
+    )
+    assert isinstance(df_hourly, pd.DataFrame)
+    _assert_tz_naive_dataframe(df_hourly, "wide")
+    assert recorded_urls
+    assert all("/temporal/hourly/point" in u for u in recorded_urls)
+    hourly_batches = _collect_nasa_power_query_params(recorded_urls)
+    assert all(len(b) <= nasa_power_mod.MAX_PARAMS_PER_QUERY["hourly"] for b in hourly_batches)
+    hourly_sent = {code for batch in hourly_batches for code in batch}
+    assert expected_daily_only.isdisjoint(hourly_sent)
+    assert hourly_sent == expected_hourly_all
+
+    # 2. frequency='hourly' alias with variables='all' omits daily-only parameters
+    recorded_urls.clear()
+    freq_hourly_client = NASAPower(cache_dir=tmp_path / "np_hourly_freq", rate_limit_delay=0.0)
+    df_freq_hourly = freq_hourly_client.extract(
+        lat=-1.286,
+        lon=36.817,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        variables="all",
+        frequency="hourly",
+        format="wide",
+    )
+    assert isinstance(df_freq_hourly, pd.DataFrame)
+    _assert_tz_naive_dataframe(df_freq_hourly, "wide")
+    assert recorded_urls
+    assert all("/temporal/hourly/point" in u for u in recorded_urls)
+    freq_hourly_sent = {
+        code for batch in _collect_nasa_power_query_params(recorded_urls) for code in batch
+    }
+    assert expected_daily_only.isdisjoint(freq_hourly_sent)
+    assert freq_hourly_sent == expected_hourly_all
+
+    # 3. resolution='daily' with variables='all' includes T2M_MAX, T2M_MIN, T2M_RANGE
+    recorded_urls.clear()
+    daily_client = NASAPower(cache_dir=tmp_path / "np_daily_res", rate_limit_delay=0.0)
+    df_daily = daily_client.extract(
+        lat=-1.286,
+        lon=36.817,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        variables="all",
+        resolution="daily",
+        format="wide",
+    )
+    assert isinstance(df_daily, pd.DataFrame)
+    _assert_tz_naive_dataframe(df_daily, "wide")
+    assert recorded_urls
+    assert all("/temporal/daily/point" in u for u in recorded_urls)
+    daily_batches = _collect_nasa_power_query_params(recorded_urls)
+    assert all(len(b) <= nasa_power_mod.MAX_PARAMS_PER_QUERY["daily"] for b in daily_batches)
+    daily_sent = {code for batch in daily_batches for code in batch}
+    assert expected_daily_only.issubset(daily_sent)
+    assert daily_sent == full_catalog
+
+    # 4. frequency='daily' alias routes to daily endpoint and includes daily-only parameters
+    recorded_urls.clear()
+    freq_daily_client = NASAPower(cache_dir=tmp_path / "np_daily_freq", rate_limit_delay=0.0)
+    df_freq_daily = freq_daily_client.extract(
+        lat=-1.286,
+        lon=36.817,
+        start_date="2024-01-01",
+        end_date="2024-01-01",
+        variables="all",
+        frequency="daily",
+        format="wide",
+    )
+    assert isinstance(df_freq_daily, pd.DataFrame)
+    _assert_tz_naive_dataframe(df_freq_daily, "wide")
+    assert recorded_urls
+    assert all("/temporal/daily/point" in u for u in recorded_urls)
+    freq_daily_sent = {
+        code for batch in _collect_nasa_power_query_params(recorded_urls) for code in batch
+    }
+    assert expected_daily_only.issubset(freq_daily_sent)
+    assert freq_daily_sent == full_catalog
+
+    # 5. get_latest_available_dates respects DAILY_ONLY_PARAMETERS for hourly vs daily
+    recorded_urls.clear()
+    probe_hourly = nasa_power_mod.get_latest_available_dates(
+        variables="all",
+        resolution="hourly",
+    )
+    assert not probe_hourly.empty
+    assert all("/temporal/hourly/point" in u for u in recorded_urls)
+    probe_hourly_sent = {
+        code for batch in _collect_nasa_power_query_params(recorded_urls) for code in batch
+    }
+    assert expected_daily_only.isdisjoint(probe_hourly_sent)
+    assert probe_hourly_sent == expected_hourly_all
+
+    recorded_urls.clear()
+    probe_daily = nasa_power_mod.get_latest_available_dates(
+        variables="all",
+        resolution="daily",
+    )
+    assert not probe_daily.empty
+    assert all("/temporal/daily/point" in u for u in recorded_urls)
+    probe_daily_sent = {
+        code for batch in _collect_nasa_power_query_params(recorded_urls) for code in batch
+    }
+    assert expected_daily_only.issubset(probe_daily_sent)
+    assert probe_daily_sent == full_catalog

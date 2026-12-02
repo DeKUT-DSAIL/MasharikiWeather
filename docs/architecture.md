@@ -7,6 +7,7 @@ MasharikiWeather is designed as a modular framework separating data ingestion an
 > 2. **Step 2: Data Extraction Pipelines** ([extraction.md](extraction.md))
 > 3. **Step 3: Dataset Ingestion & Data Interface** ([dataset_user_guide.md](dataset_user_guide.md))
 > 4. **Step 4: System Architecture & Physical Standards** (This reference)
+> 5. **Step 5: Adding a New Extractor and Dagster Composition** ([extensibility_and_dagster.md](extensibility_and_dagster.md))
 
 The architecture is tailored to the observational, meteorological, and topographic characteristics of the African continent.
 
@@ -23,13 +24,14 @@ The architecture is tailored to the observational, meteorological, and topograph
                                                 v
                                 Extraction Layer (masharikiweather/extract/apis/)
        +-----------------------------------------------------------------------------------------+
+       | - Declarative SourceRegistry & @register_source plugin discovery (13 built-in sources)  |
        | - Automated BYOK credential discovery (.env, ~/.cdsapirc, ~/.netrc, environment vars)    |
        | - ERA5 Ingestion Priority Cascade (Google Cloud ARCO -> CDS NetCDF4 -> CDS ARCO obstore)|
        | - Bidirectional CADL ARCO / CDS GRIB variable name resolution (t2m / 2t -> 2m_temp)     |
-       | - Source parameter validation and UserWarning capability checking                       |
-       | - Server-respecting concurrency (TAHMO pool cap: 4 workers, connection pooling)          |
-       | - Adaptive temporal chunking (5 days down to 1 day on request limits)                   |
-       | - Storage serializers: Parquet (stations) and WGS 84 Zarr (gridded fields)               |
+       | - Canonical unit harmonization (degC, mm, Pa) and SpatialBoundingBox [lat_min..lon_max] |
+       | - Server-respecting concurrency (TAHMO default 4, cap 16; GHCN cap 24; connection pool) |
+       | - Adaptive temporal chunking (5 days down to 1 day on request limits, netcdf4 default)  |
+       | - Optional Dagster orchestration ([orchestration]) with blocking @asset_check gates     |
        +-----------------------------------------------------------------------------------------+
                                                 |
                                                 v
@@ -72,9 +74,11 @@ The architecture is tailored to the observational, meteorological, and topograph
 
 The extraction layer provides modular extractors for ground weather stations, satellites, and numerical reanalysis models:
 * **Automated Credential Discovery:** Implements a Bring Your Own Key (BYOK) model. Credentials are automatically resolved from function arguments, shell environment variables (`CDSAPI_KEY`, `TAHMO_API_KEY`, `EARTHDATA_USERNAME`, `HF_TOKEN`), standard configuration files (`~/.cdsapirc`, `~/.netrc`), or local `.env` files without hardcoded secrets.
-* **Concurrency Controls:** Ingestion rates are throttled to respect provider server limits. TAHMO ground station extraction uses configurable thread concurrency capped at a maximum of 4 workers with connection pooling (`HTTPAdapter(pool_connections=8, pool_maxsize=8)`), inter-request pacing, and exponential backoff on HTTP 429 status codes.
-* **Adaptive Temporal Chunking:** For legacy Copernicus CDS API requests, queries start at 5-day intervals. If CDS returns a request-size-exceeded error, the chunk window automatically decreases (4 days, 3 days, down to 1 day) to prevent download failures.
-* **Standardized Formats:** Observations are written to Parquet partitioned by calendar year, and gridded fields are written to consolidated Zarr stores in WGS 84 (EPSG:4326).
+* **Concurrency Controls:** Ingestion rates are throttled to respect provider server limits. TAHMO ground station extraction defaults to 4 workers (capped at 16 for TAHMO and 24 for GHCN) with connection pooling (`HTTPAdapter(pool_connections=8, pool_maxsize=8)`), inter-request pacing, and exponential backoff on HTTP 429 status codes.
+* **Adaptive Temporal Chunking:** For legacy Copernicus CDS API requests (`data_format="netcdf4"` default), queries start at 5-day intervals. If CDS returns a request-size-exceeded error, the chunk window automatically decreases (4 days, 3 days, down to 1 day) to prevent download failures.
+* **Canonical Physical Units & Spatial Bounds:** Harmonized datasets standardize temperatures to `degC`, accumulated precipitation to `mm`, and atmospheric pressure to `Pa`. Spatial queries use `SpatialBoundingBox(lat_min, lat_max, lon_min, lon_max)` or the canonical sequence order `[lat_min, lon_min, lat_max, lon_max]` in WGS 84 (EPSG:4326).
+* **Unified Validity Masks:** Both `get_source_observations(..., return_mask=True)` and `get_gridded_for_stations(...)` return boolean `mask_df` frames where `True=valid` and `False=missing`.
+* **Declarative Plugin Registry & Operational Dagster Composition:** Every data source is described by a frozen `SourceSpec` in `SourceRegistry`. Third-party extractors and operational Dagster pipelines (`pip install "masharikiweather[orchestration]"`) are detailed in [Step 5: Adding a New Extractor and Dagster Composition](extensibility_and_dagster.md).
 
 ---
 

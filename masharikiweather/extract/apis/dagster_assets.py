@@ -394,12 +394,12 @@ def _normalize_gridded_output(
     Output tensor shape: ``(time: T, [level: L], lat: Y, lon: X)`` with
     :math:`t \\in [t_{\\text{start}}, t_{\\text{end}})` and EPSG:4326 grid mapping.
     """
-    if hasattr(result, "open") and callable(result.open):
-        ds = result.open()
+    if isinstance(result, (str, Path)):
+        return Path(result)
     elif isinstance(result, xr.Dataset):
         ds = result.copy(deep=False)
-    elif isinstance(result, (str, Path)):
-        return Path(result)
+    elif not isinstance(result, (str, Path)) and hasattr(result, "open") and callable(result.open):
+        ds = result.open()
     elif isinstance(result, list):
         paths = [Path(p) for p in result if isinstance(p, (str, Path)) and Path(p).exists()]
         if len(paths) == 1:

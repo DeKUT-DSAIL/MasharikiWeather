@@ -24,12 +24,17 @@ Developed at the **Centre for Data Science and Artificial Intelligence (DSAIL)**
 
 ## Documentation
 
-Full API references, data models, architecture, and user guides are available in [docs/](docs/).
+Full API references, data models, architecture, extensibility, Dagster composition, and user guides are available in [docs/](docs/):
+- [Step 1: Environment Setup & Credentials](docs/credentials.md)
+- [Step 2: Data Extraction Pipelines](docs/extraction.md)
+- [Step 3: Dataset Ingestion & Data Interface](docs/dataset_user_guide.md)
+- [Step 4: System Architecture & Physical Standards](docs/architecture.md)
+- [Step 5: Adding a New Extractor and Dagster Composition](docs/extensibility_and_dagster.md)
 
 To build and view documentation locally:
 ```bash
-pip install -e .[docs]
-sphinx-build -b html docs docs/_build/html
+pip install -e ".[docs]"
+sphinx-build -W -b html docs docs/_build/html
 python -m http.server 8080 --directory docs/_build/html
 ```
 
@@ -44,10 +49,19 @@ python -m venv .venv
 source .venv/bin/activate
 ```
 
-Install the package:
+Install the core package (Python 3.11+):
 
 ```bash
 pip install masharikiweather
+```
+
+Optional feature groups keep bare `import masharikiweather` isolated from heavy dependencies:
+
+```bash
+pip install "masharikiweather[extract]"        # CDS API, NASA Earthdata, NetCDF4/HDF5
+pip install "masharikiweather[arco]"           # Google Cloud ARCO & ECMWF CADL ARCO streaming
+pip install "masharikiweather[orchestration]"  # Dagster software-defined assets, checks & sensors
+pip install "masharikiweather[ml]"             # PyTorch & PyTorch Geometric graph loaders
 ```
 
 ### Authentication (Bring Your Own Key)
@@ -62,21 +76,31 @@ If reading from online Hugging Face stores, you can authenticate via the CLI (`h
 
 ### Data Extraction
 
-Before initializing `MasharikiWeatherDataset`, pull station observations and gridded fields to local storage (`./mashariki-data`). You do not need to know station codes in advance; extractors discover stations automatically within a bounding box (`EAST_AFRICA_BBOX`, `KENYA_BBOX`, or `AFRICA_BBOX`).
+Before initializing `MasharikiWeatherDataset`, extract station observations and gridded fields to local storage (`./mashariki-data`). You do not need to know station codes in advance; extractors discover stations automatically within a `SpatialBoundingBox` (canonical sequence order `[lat_min, lon_min, lat_max, lon_max]` or presets such as `EAST_AFRICA_BBOX`, `KENYA_BBOX`, and `AFRICA_BBOX`). Legacy CDS ERA5 downloads default to `data_format="netcdf4"`, and harmonized datasets standardize units to `degC`, `mm`, and `Pa`.
 
 ```python
-from masharikiweather import pull_weather_data
-from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX
+from masharikiweather import extract_gridded, extract_stations
+from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX, SpatialBoundingBox
 from masharikiweather.extract.apis.tahmo import TAHMOExtractor
 
-# Option A: Unified multi-source pull (stations + gridded reanalysis)
-pull_weather_data(
+# Option A: Canonical top-level station and gridded extraction
+extract_stations(
+    source="tahmo",
     start_date="2023-01-01",
     end_date="2023-06-30",
     bbox=EAST_AFRICA_BBOX,
-    station_source=["tahmo", "ghcn"],
-    gridded_source=["era5"],
-    output_dir="./mashariki-data",
+    output_dir="./mashariki-data/obs/tahmo",
+)
+
+extract_gridded(
+    source="era5",
+    start_date="2023-01-01",
+    end_date="2023-01-07",
+    bbox=SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42.0),
+    variables=["2m_temperature", "total_precipitation", "surface_pressure"],
+    data_format="netcdf4",
+    output_dir="./mashariki-data/gridded/era5",
+    save_zarr=True,
 )
 
 # Option B: Direct TAHMO extraction with concurrent workers
@@ -97,8 +121,7 @@ Extraction populates `./mashariki-data/obs/{source}/{year}.parquet`, `./masharik
 ### Quickstart
 
 ```python
-from masharikiweather import MasharikiWeatherDataset, pull_weather_data
-import matplotlib.pyplot as plt
+from masharikiweather import MasharikiWeatherDataset
 
 # 1. Initialize dataset with local storage and physical temporal frequency
 dataset = MasharikiWeatherDataset(
@@ -106,20 +129,21 @@ dataset = MasharikiWeatherDataset(
     source_obs=["tahmo", "ghcn"],
     years=[2023, 2024],
     freq="h",
-    aggregation_methods={"precipitation": "sum", "temperature": "mean"},
+    aggregation_methods={"total_precipitation": "sum", "2m_temperature": "mean"},
 )
 
-# 2. Retrieve separated observation strands with consistent DatetimeIndex and MultiIndex
-df_tahmo, mask_tahmo = dataset.get_tahmo_observations(
+# 2. Retrieve separated observation strands with boolean mask_df (True=valid, False=missing)
+df_tahmo, mask_tahmo = dataset.get_source_observations(
+    source="tahmo",
     stations=["TA00001", "TA00016"],
-    parameters=["temperature", "precipitation"],
+    parameters=["2m_temperature", "total_precipitation"],
     first_date="2023-01-01",
     last_date="2023-01-07",
     return_mask=True,
 )
 
 df_ghcn = dataset.get_ghcn_observations(
-    parameters=["temperature"],
+    parameters=["2m_temperature"],
     first_date="2023-01-01",
     last_date="2023-01-07",
 )
@@ -127,8 +151,8 @@ df_ghcn = dataset.get_ghcn_observations(
 # 3. Synchronize strands for cross-analysis
 aligned = dataset.align_observations({"tahmo": df_tahmo, "ghcn": df_ghcn})
 
-# 4. Extract Gridded Satellite/Reanalysis context at station locations
-gridded = dataset.get_gridded_for_stations(
+# 4. Extract gridded reanalysis context at station locations (mask_df: True=valid, False=missing)
+gridded, gridded_mask = dataset.get_gridded_for_stations(
     groups=["era5"],
     stations=["TA00001", "TA00016"],
     variables=["total_precipitation"],
@@ -195,8 +219,8 @@ MasharikiWeather addresses these challenges through:
 The core package logic is modularized inside `masharikiweather/`:
 
 ### Core Data & Preprocessing (`masharikiweather/`)
-- **`dataset.py`**: User-facing dataset interface. Implements `MasharikiWeatherDataset`, separated observation accessors (`get_tahmo_observations`, `get_cds_insitu_observations`, `get_ghcn_observations`), cross-strand alignment (`align_observations`), metadata catalogs (`installation.parquet`, `parameters.parquet`), and high-level extraction entrypoints (`pull_station_data`, `pull_gridded_data`, `pull_weather_data`).
-- **`extract/apis/`**: Multi-source API extraction layer (TAHMO, GHCN, CDS In-Situ, ERA5, IMERG, CAMS, MERRA-2, Open-Meteo, NASA POWER, PVGIS, SARAH-3, LandSAF, TROPOMI), Dagster assets, custom IO managers (`ParquetStationIOManager`, `ZarrGriddedIOManager`), and Bring-Your-Own-Key resolution (`CredentialsManager`).
+- **`dataset.py`**: User-facing dataset interface. Implements `MasharikiWeatherDataset`, generic and network-specific observation accessors (`get_source_observations`, `get_tahmo_observations`, `get_cds_insitu_observations`, `get_ghcn_observations`), cross-strand alignment (`align_observations`), unified boolean validity masks (`mask_df`, `True=valid`, `False=missing`), metadata catalogs (`installation.parquet`, `parameters.parquet`), and canonical extraction entrypoints (`extract_stations`, `extract_gridded`, `pull_weather_data`).
+- **`extract/apis/`**: Declarative plugin registry (`SourceRegistry`, `SourceSpec`, `@register_source`), canonical unit harmonization (`degC`, `mm`, `Pa`), multi-source API extraction layer (`TAHMOExtractor`, `GHCNExtractor`, `CDSInSituExtractor`, `ERA5Extractor`, `IMERGExtractor`, `CAMS`, `MERRA2`, `OpenMeteo`, `NASAPower`, `PVGIS`, `SARAH3`, `LANDSAF`, `TROPOMI`), optional Dagster control plane (`build_mashariki_definitions`, `ASSET_KEY_*`, blocking `@asset_check` gates, `ParquetStationIOManager`, `ZarrGriddedIOManager`), and Bring-Your-Own-Key resolution (`CredentialsManager`). See [docs/extensibility_and_dagster.md](docs/extensibility_and_dagster.md) for plugin registration and Dagster composition.
 - **`rechunker.py`**: Dask and Zarr chunking optimizations.
 
 ---
@@ -260,6 +284,6 @@ The core package logic is modularized inside `masharikiweather/`:
 We welcome contributions from the DSAIL team and the broader scientific community. Please review our [Contribution Guidelines](CONTRIBUTING.md) before submitting pull requests.
 
 ## Credits & Affiliation
-Developed at the **Centre for Data Science and Artificial Intelligence (DSAIL)**, Dedan Kimathi University of Technology, inspired by **[PeakWeather](https://arxiv.org/abs/2506.13652)** and **[WeatherBench2](https://sites.research.google/gr/weatherbench/)**.
+Developed at the **Centre for Data Science and Artificial Intelligence (DSAIL)**, Dedan Kimathi University of Technology, inspired by **[PeakWeather](https://arxiv.org/abs/2506.13652)** and **[WeatherBench2](https://sites.research.google/gr/weatherbench/)**, and integrating data services from TAHMO, ECMWF ERA5, Copernicus Atmosphere Monitoring Service (CAMS), Open-Meteo, NASA Earthdata (IMERG, MERRA-2, POWER), NOAA NCEI (GHCN), EUMETSAT CM SAF (SARAH-3) and LandSAF, EU PVGIS, and ESA Sentinel-5P TROPOMI.
 
 MasharikiWeather is a contribution toward open, harmonized climate AI infrastructure for Africa.

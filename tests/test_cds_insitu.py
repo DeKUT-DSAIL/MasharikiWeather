@@ -123,7 +123,7 @@ def test_cds_insitu_clips_temporal_and_spatial_bounds(tmp_path: Path, monkeypatc
     assert df_disk["time"].iloc[0] == pd.Timestamp("2023-03-11 23:00:00")
 
 
-def test_cds_insitu_to_dataset_excludes_metadata_from_params(tmp_path: Path, monkeypatch: Any) -> None:
+def test_cds_insitu_extractor_separates_metadata_from_obs_parquet(tmp_path: Path, monkeypatch: Any) -> None:
     """Verify metadata and QC columns are separated via MetadataCatalogWriter and excluded from observation Parquet."""
     obs_dir = tmp_path / "obs" / "cds_insitu"
     ext = CDSInSituExtractor(
@@ -738,4 +738,93 @@ def test_cds_insitu_to_dataset_excludes_metadata_from_params(
     assert ds.stations_table.loc["CDS_001", "longitude"] == pytest.approx(36.75)
     assert ds.stations_table.loc["CDS_001", "elevation"] == pytest.approx(1798.0)
     ds.close()
+
+
+def test_cds_insitu_real_zip_netcdf_end_to_end_into_dataset(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """
+    Verify full real-format E2E round-trip: ZIP-wrapped NetCDF4 -> CDSInSituExtractor ->
+    canonical Parquet + metadata catalogs -> MasharikiWeatherDataset (`MW-56`).
+    """
+    from masharikiweather.dataset import MasharikiWeatherDataset
+
+    obs_dir = tmp_path / "obs" / "cds_insitu"
+    ext = CDSInSituExtractor(
+        output_dir=obs_dir,
+        root_dir=tmp_path,
+        variables=["air_temperature", "accumulated_precipitation"],
+    )
+
+    ds_raw = _make_long_cds_dataset(
+        {
+            "primary_station_id": [b"63740", b"63740", b"63740", b"63740"],
+            "station_name": [b"Nairobi JKIA"] * 4,
+            "latitude": [-1.32] * 4,
+            "longitude": [36.92] * 4,
+            "height_of_station_above_sea_level": [1624.0] * 4,
+            "date_time": [
+                b"2023-06-10 00:00:00",
+                b"2023-06-10 00:00:00",
+                b"2023-06-10 06:00:00",
+                b"2023-06-10 06:00:00",
+            ],
+            "observed_variable": [
+                b"air_temperature",
+                b"accumulated_precipitation",
+                b"air_temperature",
+                b"accumulated_precipitation",
+            ],
+            "observation_value": [294.15, 0.004, 299.15, 0.011],
+            "units": [b"K", b"m", b"K", b"m"],
+            "quality_flag": [b"0", b"0", b"0", b"0"],
+        }
+    )
+
+    class _RealZipNetCDFClient:
+        def retrieve(self, dataset: str, req: Dict[str, Any], target: str) -> None:
+            nc_tmp = tmp_path / "staged_cds_real.nc"
+            ds_raw.to_netcdf(nc_tmp)
+            with zipfile.ZipFile(target, "w") as zf:
+                zf.write(nc_tmp, arcname="insitu_2023_06.nc")
+            nc_tmp.unlink()
+
+    monkeypatch.setattr(ext, "_get_client", lambda **kw: _RealZipNetCDFClient())
+    written = ext.extract(start_date="2023-06-10", end_date="2023-06-10")
+    assert len(written) == 1
+    assert written[0].is_file()
+
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+    with MasharikiWeatherDataset(
+        root_dir=tmp_path,
+        source_obs=["cds_insitu"],
+        years=[2023],
+        use_hf=False,
+    ) as ds:
+        assert "63740" in ds.stations_table.index
+        assert ds.stations_table.loc["63740", "latitude"] == pytest.approx(-1.32)
+        assert ds.stations_table.loc["63740", "longitude"] == pytest.approx(36.92)
+        assert ds.stations_table.loc["63740", "elevation"] == pytest.approx(1624.0)
+        assert ds.observations.loc[pd.Timestamp("2023-06-10 00:00:00"), ("63740", "2m_temperature")] == pytest.approx(21.0)
+        assert ds.observations.loc[pd.Timestamp("2023-06-10 06:00:00"), ("63740", "2m_temperature")] == pytest.approx(26.0)
+        assert ds.observations.loc[pd.Timestamp("2023-06-10 06:00:00"), ("63740", "total_precipitation")] == pytest.approx(11.0)
+        observed_params = set(ds.observations.columns.get_level_values(1).unique())
+        assert {"2m_temperature", "total_precipitation"}.issubset(observed_params)
+        forbidden_meta = {
+            "station_name",
+            "latitude",
+            "longitude",
+            "elevation",
+            "quality_flag",
+            "country",
+            "network",
+        }
+        assert observed_params.isdisjoint(forbidden_meta)
+        non_null_params = {
+            param
+            for (_, param) in ds.observations.columns
+            if ds.observations[("63740", param)].notna().any()
+        }
+        assert non_null_params == {"2m_temperature", "total_precipitation"}
 

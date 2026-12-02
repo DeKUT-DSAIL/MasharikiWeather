@@ -6,6 +6,7 @@ manifest-backed caching, and pre-flight dry-run estimation.
 from __future__ import annotations
 
 import builtins
+import inspect
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 from unittest.mock import patch
 
 import numpy as np
@@ -830,7 +831,7 @@ class TestMaxWorkersClampAndKwargForwarding:
                 use_legacy: Any = None,
                 use_cds_arco: Any = None,
                 use_google_arco: Any = None,
-                data_format: str = "netcdf4",
+                data_format: Any = None,
                 prefer_arco: Any = None,
                 force_cds: Any = None,
                 cds_key: Any = None,
@@ -844,6 +845,7 @@ class TestMaxWorkersClampAndKwargForwarding:
                 keep_cache: bool = False,
             ) -> None:
                 recorded["era5_init_called"] = True
+                recorded["era5_init_data_format"] = data_format
                 self.output_dir = Path(output_dir)
 
             def extract(
@@ -857,7 +859,7 @@ class TestMaxWorkersClampAndKwargForwarding:
                 use_legacy: Any = None,
                 use_cds_arco: Any = None,
                 use_google_arco: Any = None,
-                data_format: str = "netcdf4",
+                data_format: Any = None,
                 force_cds: Any = None,
                 prefer_arco: Any = None,
                 chunk_days: int = 5,
@@ -872,6 +874,7 @@ class TestMaxWorkersClampAndKwargForwarding:
                 keep_cache: bool = False,
             ) -> Path:
                 recorded["era5_extract_called"] = True
+                recorded["era5_extract_data_format"] = data_format
                 p = self.output_dir / "era5.zarr"
                 p.mkdir(parents=True, exist_ok=True)
                 return p
@@ -879,6 +882,12 @@ class TestMaxWorkersClampAndKwargForwarding:
         import masharikiweather.extract.apis.tahmo as tahmo_mod
         import masharikiweather.extract.apis.ghcnd as ghcnd_mod
         import masharikiweather.extract.apis.era5 as era5_mod
+
+        real_era5_cls = era5_mod.ERA5Extractor
+        assert inspect.signature(real_era5_cls.__init__).parameters["data_format"].default == "netcdf4"
+        assert inspect.signature(real_era5_cls.extract).parameters["data_format"].default is None
+        assert real_era5_cls(output_dir=tmp_path / "era5_default_sig").data_format == "netcdf4"
+        assert inspect.signature(extract_gridded).parameters["data_format"].default == "netcdf4"
 
         monkeypatch.setattr(tahmo_mod, "TAHMOExtractor", _StubTAHMOExtractor)
         monkeypatch.setattr(ghcnd_mod, "GHCNExtractor", _StubGHCNExtractor)
@@ -902,6 +911,8 @@ class TestMaxWorkersClampAndKwargForwarding:
         assert recorded["ghcn_extract_called"] is True
         assert recorded["era5_init_called"] is True
         assert recorded["era5_extract_called"] is True
+        assert recorded["era5_init_data_format"] == "netcdf4"
+        assert recorded["era5_extract_data_format"] == "netcdf4"
         assert res["stations"]["tahmo"] is not None
         assert res["stations"]["ghcn"] is not None
         assert res["gridded"]["era5"] is not None
@@ -1024,8 +1035,12 @@ def test_pull_weather_data_extracts_only_requested_sources(
         called.append(f"gridded:{kwargs['source']}")
         return tmp_path / "out.zarr"
 
-    monkeypatch.setattr("masharikiweather.dataset.pull_station_data", _fake_station)
-    monkeypatch.setattr("masharikiweather.dataset.pull_gridded_data", _fake_gridded)
+    def _no_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Live network access is forbidden in unit tests")
+
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+    monkeypatch.setattr("masharikiweather.dataset.extract_stations", _fake_station)
+    monkeypatch.setattr("masharikiweather.dataset.extract_gridded", _fake_gridded)
 
     with pytest.raises(ValueError, match="station_source"):
         pull_weather_data("2023-01-01", "2023-01-02", output_dir=tmp_path)

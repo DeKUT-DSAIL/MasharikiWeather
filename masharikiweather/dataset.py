@@ -1694,12 +1694,21 @@ class MasharikiWeatherDataset:
         return ds
 
     def _validate_groups(self, groups: List[str]) -> None:
-        """Validate that the requested groups are known and give helpful error if not."""
+        """Validate that the requested groups are known built-in or SourceRegistry-registered sources."""
+        registered_gridded = [
+            name
+            for name in SourceRegistry.list_sources()
+            if SourceRegistry.get(name).modality in ("gridded", "static", "point")
+        ]
+        valid_groups = list(dict.fromkeys([*self.VALID_GRIDDED_GROUPS, *registered_gridded]))
         for group in groups:
-            if group not in self.VALID_GRIDDED_GROUPS:
-                matches = difflib.get_close_matches(group, self.VALID_GRIDDED_GROUPS, n=1, cutoff=0.6)
-                suggestion = f" Did you mean '{matches[0]}' instead of '{group}'?" if matches else ""
-                raise ValueError(f"Invalid group '{group}'.{suggestion} Valid groups are: {self.VALID_GRIDDED_GROUPS}.")
+            if group in self.VALID_GRIDDED_GROUPS:
+                continue
+            if SourceRegistry.has(group) and SourceRegistry.get(group).modality in ("gridded", "static", "point"):
+                continue
+            matches = difflib.get_close_matches(group, valid_groups, n=1, cutoff=0.6)
+            suggestion = f" Did you mean '{matches[0]}' instead of '{group}'?" if matches else ""
+            raise ValueError(f"Invalid group '{group}'.{suggestion} Valid groups are: {valid_groups}.")
 
     def _validate_years(self, years: List[int]) -> List[int]:
         """
@@ -3142,33 +3151,70 @@ class MasharikiWeatherDataset:
 
     def _load_registries(self) -> None:
         # Merge coordinates and parameter meta across all networks from Hugging Face
-        st_dfs = []
-        pr_dfs = []
-        
+        st_dfs: List[pd.DataFrame] = []
+        pr_dfs: List[pd.DataFrame] = []
+
         for src, ds in self._obs_zarr.items():
-            df_s = pd.DataFrame({
-                "latitude": ds.lat.values if 'lat' in ds.coords else np.nan,
-                "longitude": ds.lon.values if 'lon' in ds.coords else np.nan,
-                "network": src  
-            }, index=ds.station.values)
+            df_s = pd.DataFrame(
+                {
+                    "latitude": ds.lat.values if "lat" in ds.coords else np.nan,
+                    "longitude": ds.lon.values if "lon" in ds.coords else np.nan,
+                    "network": src,
+                },
+                index=ds.station.values,
+            )
             df_s.index.name = "station_id"
             st_dfs.append(df_s)
-            
-            df_p = pd.DataFrame({
-                "unit": [ds[p].attrs.get('units', 'unknown') for p in ds.data_vars]
-            }, index=list(ds.data_vars))
+
+            df_p = pd.DataFrame(
+                {
+                    "unit": [ds[p].attrs.get("units", "unknown") for p in ds.data_vars],
+                },
+                index=list(ds.data_vars),
+            )
             pr_dfs.append(df_p)
 
-        self.stations_table = pd.concat(st_dfs)
-        self.stations_table = self.stations_table[~self.stations_table.index.duplicated(keep='first')]
+        if st_dfs:
+            self.stations_table = pd.concat(st_dfs)
+            self.stations_table = self.stations_table[
+                ~self.stations_table.index.duplicated(keep="first")
+            ]
+        else:
+            self.stations_table = pd.DataFrame(
+                columns=["latitude", "longitude", "elevation", "name", "network", "country", "start_date"]
+            ).set_index(pd.Index([], name="station_id"))
 
-        self.parameters_table = pd.concat(pr_dfs)
-        self.parameters_table = self.parameters_table[~self.parameters_table.index.duplicated(keep='first')]
+        if pr_dfs:
+            self.parameters_table = pd.concat(pr_dfs)
+            self.parameters_table = self.parameters_table[
+                ~self.parameters_table.index.duplicated(keep="first")
+            ]
+        else:
+            self.parameters_table = pd.DataFrame(
+                columns=["unit"]
+            ).set_index(pd.Index([], name="parameter"))
+
+        if not st_dfs and not pr_dfs:
+            if not hasattr(self, "observations"):
+                self.observations = ObservationDataFrame(
+                    index=pd.DatetimeIndex([], name="time"),
+                    columns=pd.MultiIndex.from_arrays([[], []], names=["station_id", "parameter"]),
+                )
+            if not hasattr(self, "mask"):
+                self.mask = ObservationDataFrame(
+                    index=pd.DatetimeIndex([], name="time"),
+                    columns=pd.MultiIndex.from_arrays([[], []], names=["station_id", "parameter"]),
+                )
+            return
 
         # Save to local cache atomically (`MW-41`)
         os.makedirs(self.root_dir, exist_ok=True)
-        atomic_write_parquet(self.stations_table, Path(self.root_dir) / "stations_registry.parquet", index=True)
-        atomic_write_parquet(self.parameters_table, Path(self.root_dir) / "parameters_registry.parquet", index=True)
+        atomic_write_parquet(
+            self.stations_table, Path(self.root_dir) / "stations_registry.parquet", index=True
+        )
+        atomic_write_parquet(
+            self.parameters_table, Path(self.root_dir) / "parameters_registry.parquet", index=True
+        )
 
         self._filter_requested_parameters()
 
@@ -4467,7 +4513,7 @@ class MasharikiWeatherDataset:
         Applies a dynamic empirical lapse rate to correct temperature using Xarray native broadcasting.
         """
         elev_diff = station_elev - grid_elev
-        return temp_k - (lapse_rate_k_per_m * elev_diff)
+        return (temp_k - (lapse_rate_k_per_m * elev_diff)).assign_attrs(temp_k.attrs)
 
     def _apply_barometric_correction_xr(
         self,
@@ -4504,7 +4550,7 @@ class MasharikiWeatherDataset:
         isothermal_correction = np.exp((-g * elev_diff) / (R * temp_k_abs))
 
         corr_factor = xr.where(lapse_rate_k_per_m != 0, standard_correction, isothermal_correction)
-        return pressure_pa * corr_factor
+        return (pressure_pa * corr_factor).assign_attrs(pressure_pa.attrs)
 
     def _get_optimal_extraction_method(
         self,
@@ -4795,7 +4841,7 @@ class MasharikiWeatherDataset:
                         sampled_continuous[temp_var], grid_elev, station_elev, eelr
                     )
                     sampled_continuous[temp_var] = xr.where(
-                        elev_valid, corrected_temp, sampled_continuous[temp_var]
+                        elev_valid, corrected_temp, sampled_continuous[temp_var], keep_attrs=True
                     )
 
             # Apply Hydrostatic Corrections only where station & grid elevations are finite
@@ -4805,7 +4851,7 @@ class MasharikiWeatherDataset:
                         sampled_continuous[pres_var], grid_temp_for_hydrostatic, grid_elev, station_elev, eelr
                     )
                     sampled_continuous[pres_var] = xr.where(
-                        elev_valid, corrected_pres, sampled_continuous[pres_var]
+                        elev_valid, corrected_pres, sampled_continuous[pres_var], keep_attrs=True
                     )
 
         # Mask out-of-bounds stations explicitly (`MW-28`)

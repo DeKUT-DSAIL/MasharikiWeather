@@ -712,6 +712,148 @@ class TestTopographyRemediationContracts:
             zipped_ds.close()
         assert gridded_closed == 1
 
+    def test_load_topography_use_hf_zarr_streaming_and_netcdf_atomic_fallback(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """
+        Verify MW-56 offline unit contract for load_topography(use_hf=True):
+        1. Mocked HF Zarr streaming opens lazily with chunks={} and applies cyclical aspect encoding.
+        2. When HF Zarr is unavailable, falls back to HF NetCDF via atomic sibling .tmp download.
+        """
+        # 1. Mocked HF Zarr streaming via MasharikiWeatherDataset(..., use_hf=True)
+        zarr_src = tmp_path / "mock_hf_zarr_store"
+        xr.Dataset(
+            data_vars={
+                "dem": (["lat", "lon"], np.full((3, 3), 1825.0, dtype=np.float32)),
+                "Aspect": (["lat", "lon"], np.full((3, 3), 90.0, dtype=np.float32)),
+            },
+            coords={"lat": [-1.0, 0.0, 1.0], "lon": [35.0, 36.0, 37.0]},
+        ).to_zarr(zarr_src, consolidated=False, zarr_format=3)
+
+        mock_hf_zarr_fs = MagicMock()
+        mock_hf_zarr_fs.exists.side_effect = lambda p: p.endswith("data/topography/africa_topography.zarr")
+        mock_hf_zarr_fs.get_mapper.return_value = str(zarr_src)
+
+        zarr_root = tmp_path / "hf_zarr_root"
+        (zarr_root / "metadata").mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {"latitude": [-0.4], "longitude": [36.9], "network": ["tahmo"]},
+            index=pd.Index(["TA00001"], name="station_id"),
+        ).to_parquet(zarr_root / "metadata" / "installation.parquet")
+
+        with patch("masharikiweather.dataset.fsspec.filesystem", return_value=mock_hf_zarr_fs):
+            with MasharikiWeatherDataset(
+                root=zarr_root,
+                years=[2023],
+                source_obs=["tahmo"],
+                use_hf=True,
+            ) as ds_zarr:
+                topo_zarr = ds_zarr.load_topography()
+                assert topo_zarr is not None
+                assert topo_zarr["dem"].chunks is not None
+                np.testing.assert_allclose(topo_zarr["dem"].values, 1825.0)
+                assert "Aspect_sin" in topo_zarr.data_vars
+                assert "Aspect_cos" in topo_zarr.data_vars
+                np.testing.assert_allclose(topo_zarr["Aspect_sin"].values, 1.0, atol=1e-5)
+                np.testing.assert_allclose(topo_zarr["Aspect_cos"].values, 0.0, atol=1e-5)
+
+        # 2. HF Zarr absent -> atomic fallback to HF NetCDF staged in root/topography/
+        nc_src = tmp_path / "mock_hf_topo.nc"
+        xr.Dataset(
+            data_vars={
+                "dem": (["lat", "lon"], np.full((3, 3), 1940.0, dtype=np.float32)),
+                "Slope": (["lat", "lon"], np.full((3, 3), 4.5, dtype=np.float32)),
+            },
+            coords={"lat": [-1.0, 0.0, 1.0], "lon": [35.0, 36.0, 37.0]},
+        ).to_netcdf(nc_src)
+
+        nc_root = tmp_path / "hf_nc_root"
+        (nc_root / "metadata").mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {"latitude": [-0.4], "longitude": [36.9], "network": ["tahmo"]},
+            index=pd.Index(["TA00001"], name="station_id"),
+        ).to_parquet(nc_root / "metadata" / "installation.parquet")
+        topo_dir = nc_root / "topography"
+        staged_targets: List[Path] = []
+
+        mock_hf_nc_fs = MagicMock()
+        mock_hf_nc_fs.exists.side_effect = lambda p: p.endswith("data/topography/africa_topography.nc")
+
+        def _fake_hf_get(uri: str, dest: str) -> None:
+            dest_p = Path(dest)
+            staged_targets.append(dest_p)
+            assert dest_p.parent == topo_dir
+            assert ".tmp" in dest_p.name
+            dest_p.write_bytes(nc_src.read_bytes())
+
+        mock_hf_nc_fs.get.side_effect = _fake_hf_get
+
+        with patch("masharikiweather.dataset.fsspec.filesystem", return_value=mock_hf_nc_fs):
+            with MasharikiWeatherDataset(
+                root=nc_root,
+                years=[2023],
+                source_obs=["tahmo"],
+                use_hf=True,
+            ) as ds_nc:
+                topo_nc = ds_nc.load_topography()
+                assert topo_nc is not None
+                assert len(staged_targets) == 1
+                assert (topo_dir / "africa_topography.nc").is_file()
+                assert not list(topo_dir.glob("*.tmp*"))
+                np.testing.assert_allclose(topo_nc["dem"].values, 1940.0)
+                np.testing.assert_allclose(topo_nc["Slope"].values, 4.5)
+
+    def test_open_zipped_zarr_uses_windows_safe_as_uri(self, tmp_path: Path) -> None:
+        """
+        Verify MW-55: _open_zipped_zarr builds cross-platform RFC 8089 URIs using
+        Path.resolve().as_uri() (safe for spaces and Windows drive letters).
+        """
+        import zipfile
+        from pathlib import PureWindowsPath
+        import fsspec
+
+        zip_dir = tmp_path / "gridded" / "era5"
+        raw_zarr = zip_dir / "2023.zarr"
+        raw_zarr.parent.mkdir(parents=True, exist_ok=True)
+        xr.Dataset(
+            data_vars={"2m_temperature": (["time", "lat", "lon"], np.full((2, 2, 2), 21.0, dtype=np.float32))},
+            coords={
+                "time": pd.date_range("2023-01-01", periods=2, freq="1h"),
+                "lat": [-1.0, 0.0],
+                "lon": [36.0, 37.0],
+            },
+        ).to_zarr(raw_zarr, consolidated=False, zarr_format=3)
+
+        zip_path = zip_dir / "2023.zarr.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for item in raw_zarr.rglob("*"):
+                if item.is_file():
+                    zf.write(item, arcname=str(item.relative_to(raw_zarr)))
+
+        seen_uris: List[str] = []
+        orig_get_mapper = fsspec.get_mapper
+
+        def _spy_get_mapper(url: str, *args: Any, **kwargs: Any) -> Any:
+            seen_uris.append(url)
+            return orig_get_mapper(url, *args, **kwargs)
+
+        ds_obj = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs=[], use_hf=False)
+        with patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=_spy_get_mapper):
+            opened = ds_obj._open_zipped_zarr(str(zip_path), lazy=True)
+            assert opened is not None
+            opened.close()
+
+        expected_uri = f"zip://::{zip_path.resolve().as_uri()}"
+        assert seen_uris == [expected_uri]
+        assert seen_uris[0].startswith("zip://::file:///")
+        assert "\\" not in seen_uris[0]
+
+        # Confirm PureWindowsPath.as_uri() produces RFC 8089 Windows-safe zip URI format
+        win_path = PureWindowsPath("C:/DSAIL/data/2023.zarr.zip")
+        win_uri = f"zip://::{win_path.as_uri()}"
+        assert win_uri == "zip://::file:///C:/DSAIL/data/2023.zarr.zip"
+
 
 class TestRemoteHuggingFaceTopographyStreaming:
     """Verification of remote Hugging Face streaming for africa_topography.zarr."""

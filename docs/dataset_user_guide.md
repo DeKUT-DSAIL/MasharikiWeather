@@ -7,6 +7,7 @@ The core user interface of MasharikiWeather is the `MasharikiWeatherDataset` cla
 > 2. **Step 2: Data Extraction Pipelines** ([extraction.md](extraction.md))
 > 3. **Step 3: Dataset Ingestion & Data Interface** (This guide)
 > 4. **Step 4: System Architecture & Physical Standards** ([architecture.md](architecture.md))
+> 5. **Step 5: Adding a New Extractor and Dagster Composition** ([extensibility_and_dagster.md](extensibility_and_dagster.md))
 >
 > **Prerequisites:** This guide assumes that you have already configured credentials (Step 1) and extracted weather station observations and/or gridded reanalyses into your local root directory (`root="./mashariki_data"`) via Step 2 (or enabled Hugging Face streaming via `use_hf=True`).
 
@@ -105,43 +106,43 @@ To ensure high data quality and avoid invalid `NaN` bounds in metadata:
 
 ## 3. Complete 33-Variable TAHMO Parameter Catalog
 
-MasharikiWeather supports the complete 33-parameter catalog for the TAHMO network. All variables are mapped to CF-compliant standard names with physical units and default aggregation methods:
+MasharikiWeather supports the complete 33-parameter catalog for the TAHMO network (plus integrated `surface_solar_radiation_downwards` in `J m**-2`). All variables are mapped to CF-compliant standard names with canonical physical units (`degC` for temperature, `mm` for accumulated precipitation, `Pa` for pressure) and default aggregation methods:
 
 | Parameter Name | Canonical Name | Code | CF Standard Name | Units | Physical Type | Aggregation |
 |---|---|---|---|---|---|---|
-| Atmospheric Pressure | `surface_pressure` | `ap` | `surface_air_pressure` | `hPa` | PHYSICAL | `mean` |
+| Atmospheric Pressure | `surface_pressure` | `ap` | `surface_air_pressure` | `Pa` | PHYSICAL | `mean` |
 | Convective Precipitation | `convective_precipitation` | `cp` | `convective_precipitation_amount` | `mm` | PRECIPITATION | `sum` |
-| Water Depth | `water_depth` | `dw` | `depth_to_water_table` | `mm` | HYDROLOGICAL | `mean` |
-| Electrical Conductivity | `electrical_conductivity` | `ec` | `electrical_conductivity` | `mS cm-1` | ELECTRICAL | `mean` |
-| Pore Water EC | `pore_water_electrical_conductivity` | `ew` | `electrical_conductivity_of_water` | `mS cm-1` | ELECTRICAL | `mean` |
-| Humidity Sensor Temp | `humidity_sensor_temperature` | `ht` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
+| Water Depth | `water_depth` | `dw` | `depth` | `m` | HYDROLOGICAL | `mean` |
+| Soil Electrical Conductivity | `soil_electrical_conductivity` | `ec` | `soil_electrical_conductivity` | `mS cm**-1` | ELECTRICAL | `mean` |
+| Water Electrical Conductivity | `water_electrical_conductivity` | `ew` | `sea_water_electrical_conductivity` | `mS cm**-1` | ELECTRICAL | `mean` |
+| Humidity Sensor Temp | `relative_humidity_sensor_temperature` | `ht` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
 | Logger Battery Voltage | `logger_battery_voltage` | `lb` | `battery_voltage` | `V` | DIAGNOSTIC | `mean` |
-| Lightning Distance | `lightning_distance` | `ld` | `lightning_strike_distance` | `km` | PHYSICAL | `mean` |
-| Lightning Strike Count | `lightning_strike_count` | `le` | `number_of_lightning_flashes` | `counts` | DIAGNOSTIC | `sum` |
-| Logger Pressure | `logger_pressure` | `lp` | `air_pressure` | `hPa` | DIAGNOSTIC | `mean` |
-| Logger Temperature | `logger_temperature` | `lt` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
-| Matric Potential | `matric_potential` | `mp` | `soil_matric_potential` | `kPa` | HYDROLOGICAL | `mean` |
-| Precipitation Drop Count | `precipitation_drop_count` | `pd` | `number_of_hydrometeors` | `counts` | PRECIPITATION | `sum` |
+| Lightning Distance | `lightning_average_distance` | `ld` | `lightning_distance` | `km` | PHYSICAL | `mean` |
+| Lightning Strike Count | `lightning_strike_count` | `le` | `number_of_lightning_discharges` | `count` | DIAGNOSTIC | `sum` |
+| Logger Pressure | `logger_internal_pressure` | `lp` | `air_pressure` | `Pa` | DIAGNOSTIC | `mean` |
+| Logger Temperature | `logger_internal_temperature` | `lt` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
+| Soil Matric Potential | `soil_matric_potential` | `mp` | `soil_water_potential` | `kPa` | HYDROLOGICAL | `mean` |
+| Precipitation Drop Count | `precipitation_drop_count` | `pd` | `number_of_precipitation_drops` | `count` | PRECIPITATION | `sum` |
 | Total Precipitation | `total_precipitation` | `pr` | `precipitation_amount` | `mm` | PRECIPITATION | `sum` |
-| Tipping Bucket Tips | `precipitation_tip_count` | `pt` | `number_of_tipping_bucket_tips` | `counts` | PRECIPITATION | `sum` |
+| Tipping Bucket Tips | `tipping_bucket_tip_count` | `pt` | `number_of_rain_gauge_tips` | `count` | PRECIPITATION | `sum` |
 | Pore Water Permittivity | `permittivity_pore_water` | `pw` | `relative_permittivity` | `1` | ELECTRICAL | `mean` |
 | Relative Humidity | `relative_humidity` | `rh` | `relative_humidity` | `%` | PHYSICAL | `mean` |
-| Rain Rate | `rain_rate` | `rn` | `rainfall_rate` | `mm h-1` | PRECIPITATION | `sum` |
+| Precipitation Rate | `precipitation_rate` | `rn` | `rainfall_rate` | `mm h-1` | PRECIPITATION | `mean` |
 | Sunshine Duration | `sunshine_duration` | `sd` | `duration_of_sunshine` | `s` | RADIATION | `sum` |
-| Soil Moisture | `soil_moisture` | `sm` | `volume_fraction_of_water_in_soil` | `m3 m-3` | HYDROLOGICAL | `mean` |
-| Solar Radiation Downwards | `surface_solar_radiation_downwards` | `sr` | `surface_downwelling_shortwave_flux_in_air` | `W m-2` | RADIATION | `mean` |
-| Canopy Temperature | `canopy_temperature` | `tc` | `canopy_temperature` | `degC` | PHYSICAL | `mean` |
+| Soil Moisture | `soil_moisture` | `sm` | `volume_fraction_of_water_in_soil` | `m**3 m**-3` | HYDROLOGICAL | `mean` |
+| Downwelling Shortwave Flux | `surface_downwelling_shortwave_flux` | `sr` | `surface_downwelling_shortwave_flux_in_air` | `W m**-2` | RADIATION | `mean` |
+| Canopy Temperature | `canopy_temperature` | `tc` | `surface_temperature` | `degC` | PHYSICAL | `mean` |
 | 2m Dewpoint Temperature | `2m_dewpoint_temperature` | `td` | `dew_point_temperature` | `degC` | PHYSICAL | `mean` |
 | 2m Temperature | `2m_temperature` | `te` | `air_temperature` | `degC` | PHYSICAL | `mean` |
-| Hydrometeor Temp | `precipitation_temperature` | `tp` | `temperature` | `degC` | PHYSICAL | `mean` |
+| Temperature Probe | `temperature_probe` | `tp` | `temperature` | `degC` | PHYSICAL | `mean` |
 | Ultraviolet Index | `uv_index` | `uv` | `ultraviolet_index` | `1` | RADIATION | `mean` |
-| Vapor Pressure | `vapor_pressure` | `vp` | `water_vapor_pressure` | `hPa` | PHYSICAL | `mean` |
-| Wind Direction | `wind_from_direction` | `wd` | `wind_from_direction` | `degrees` | PHYSICAL | `mean` |
-| Wind Gust Speed | `wind_speed_of_gust` | `wg` | `wind_speed_of_gust` | `m s-1` | PHYSICAL | `max` |
+| Vapor Pressure | `vapor_pressure` | `vp` | `water_vapor_partial_pressure_in_air` | `Pa` | PHYSICAL | `mean` |
+| Wind Direction | `wind_direction` | `wd` | `wind_from_direction` | `degrees` | PHYSICAL | `mean` |
+| Wind Gust Speed | `wind_speed_of_gust` | `wg` | `wind_speed_of_gust` | `m s**-1` | PHYSICAL | `max` |
 | Water Level | `water_level` | `wl` | `water_surface_height_above_reference_datum` | `m` | HYDROLOGICAL | `mean` |
-| Water Discharge | `water_discharge` | `wq` | `water_volume_transport_in_river_channel` | `m3 s-1` | HYDROLOGICAL | `mean` |
-| Wind Speed | `wind_speed` | `ws` | `wind_speed` | `m s-1` | PHYSICAL | `mean` |
-| Water Velocity | `water_velocity` | `wv` | `water_velocity` | `m s-1` | HYDROLOGICAL | `mean` |
+| River Water Discharge | `water_volume_transport_in_river` | `wq` | `water_volume_transport_in_river_channel` | `m**3 s**-1` | HYDROLOGICAL | `mean` |
+| Wind Speed | `wind_speed` | `ws` | `wind_speed` | `m s**-1` | PHYSICAL | `mean` |
+| Water Velocity | `water_velocity` | `wv` | `water_velocity` | `m s**-1` | HYDROLOGICAL | `mean` |
 
 ---
 
@@ -181,10 +182,13 @@ print("Available Topography Variables:", dataset.available_topography)
 topo_ds = dataset.topography
 print("Gridded Topography Dataset:", topo_ds)
 
-# Retrieve a cropped bounding box slice
+# Retrieve a cropped bounding box slice using canonical SpatialBoundingBox or [lat_min, lon_min, lat_max, lon_max]
+from masharikiweather.extract.apis.base import SpatialBoundingBox
+
+ea_bbox = SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42.0)
 east_africa_topo = dataset.get_topography_data(
     variables=["dem", "Slope", "TPI_2000M", "TPI_10000M"],
-    bbox=[33.0, -5.0, 42.0, 5.0],  # [min_lon, min_lat, max_lon, max_lat]
+    bbox=ea_bbox,  # Equivalent sequence: [-5.0, 33.0, 5.0, 42.0]
 )
 print("Cropped Topography Slice:", east_africa_topo)
 ```
@@ -208,9 +212,24 @@ print(stations_df[["dem", "Slope", "aspect_sin", "aspect_cos", "TPI_2000M", "TPI
 
 ## 5. Station Observations
 
-Observation methods return pandas DataFrames indexed by `time` with columns formatted as a two-level MultiIndex `(station_id, parameter)`.
+Observation methods return pandas DataFrames indexed by `time` with columns formatted as a two-level MultiIndex `(station_id, parameter)`. When `return_mask=True` is passed, the companion `mask_df` uses unified boolean validity semantics: **`True=valid`, `False=missing`**.
 
-### 5.1 TAHMO Network
+### 5.1 Generic Source Accessor (`get_source_observations`)
+
+`get_source_observations(source=..., ...)` works identically for any built-in network (`"tahmo"`, `"ghcn"`, `"cds_insitu"`) as well as any third-party station plugin registered in `SourceRegistry`:
+
+```python
+obs_df, mask_df = dataset.get_source_observations(
+    source="tahmo",
+    stations=["TA00001", "TA00016"],
+    parameters=["2m_temperature", "total_precipitation"],
+    first_date="2023-01-01 00:00",
+    last_date="2023-01-07 23:00",
+    return_mask=True,  # mask_df: True=valid, False=missing
+)
+```
+
+### 5.2 TAHMO Network
 
 ```python
 # Retrieve temperature and precipitation for specific TAHMO stations
@@ -235,7 +254,7 @@ time
 2023-01-01 01:00:00              20.8                 0.2                 19.7                 0.0
 ```
 
-### 5.2 Copernicus In-Situ Network
+### 5.3 Copernicus In-Situ Network
 
 ```python
 df_cds = dataset.get_cds_insitu_observations(
@@ -247,7 +266,7 @@ df_cds = dataset.get_cds_insitu_observations(
 print(df_cds.head())
 ```
 
-### 5.3 NOAA GHCNd Network
+### 5.4 NOAA GHCNd Network
 
 ```python
 df_ghcn = dataset.get_ghcn_observations(
@@ -259,7 +278,7 @@ df_ghcn = dataset.get_ghcn_observations(
 print(df_ghcn.head())
 ```
 
-### 5.4 Combined Observations & Multi-Source Alignment
+### 5.5 Combined Observations & Multi-Source Alignment
 
 `get_observations()` extracts data across all active networks:
 
@@ -283,14 +302,14 @@ aligned_df = MasharikiWeatherDataset.align_observations(strands, how="outer")
 print("Aligned MultiIndex Columns:", aligned_df.columns.names)
 ```
 
-### 5.5 Collocated Sensor Preservation
+### 5.6 Collocated Sensor Preservation
 
 When multiple sensors measure the same physical parameter at a single station (e.g. redundant relative humidity probes `rh_S001402` and `rh_S001403`):
 * Each sensor stream is preserved in an independent column named `<variable>_<sensor_id>`.
 * Quality-flagged values (flag $\neq 1$) are masked to `NaN`.
 * Requesting canonical `relative_humidity` extracts and aligns both channels without destructive averaging.
 
-### 5.6 NumPy Tensor Export
+### 5.7 NumPy Tensor Export
 
 Setting `as_numpy=True` exports observations as 3D NumPy arrays:
 
@@ -351,7 +370,7 @@ print("Loaded ERA5 Fields:", list(era5_ds.data_vars))
 
 ### 7.2 Station-Level Gridded Extraction
 
-`get_gridded_for_stations()` interpolates gridded reanalysis fields directly onto station coordinates:
+`get_gridded_for_stations()` interpolates gridded reanalysis fields directly onto station coordinates in canonical physical units (`degC`, `mm`, `Pa`) and returns a matched boolean validity mask `mask_df` where **`True=valid` and `False=missing`**:
 
 ```python
 gridded_station_df, mask_df = dataset.get_gridded_for_stations(
@@ -365,4 +384,5 @@ gridded_station_df, mask_df = dataset.get_gridded_for_stations(
 
 print("Station-Aligned ERA5 Features:")
 print(gridded_station_df["era5"].head())
+print("Valid Fraction:", mask_df["era5"].mean())
 ```

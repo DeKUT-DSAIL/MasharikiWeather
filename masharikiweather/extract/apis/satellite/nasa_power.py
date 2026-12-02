@@ -11,7 +11,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
@@ -224,6 +224,10 @@ for _code, _meta in NASA_POWER_CATALOG.items():
 
 DEFAULT_POWER_VARS: List[str] = ["ghi", "clrsky_ghi", "dni", "dhi", "kt", "cloud_amt", "t2m"]
 
+# Parameters defined only for daily, monthly, and climatology aggregations.
+# Requesting these codes against the NASA POWER hourly endpoint fails with HTTP 422.
+DAILY_ONLY_PARAMETERS: FrozenSet[str] = frozenset({"T2M_MAX", "T2M_MIN", "T2M_RANGE"})
+
 # Maximum parameters per single API query (NASA enforced limits)
 MAX_PARAMS_PER_QUERY: Dict[str, int] = {
     "hourly": 15,
@@ -248,6 +252,20 @@ _CLIMATOLOGY_MONTHS: Dict[str, int] = {
 }
 
 
+def _expand_all_parameters(res_key: str) -> List[str]:
+    """
+    Expand ``variables='all'`` into NASA POWER parameter codes valid for ``res_key``.
+
+    Mathematical docstring:
+    Input: temporal resolution key ``res_key`` in {'hourly', 'daily', 'monthly', 'climatology'}.
+    Output: List of V_valid NASA POWER parameter codes (V_valid = |catalog| - |DAILY_ONLY_PARAMETERS|
+            for 'hourly', and V_valid = |catalog| otherwise).
+    """
+    if res_key == "hourly":
+        return [code for code in NASA_POWER_CATALOG.keys() if code not in DAILY_ONLY_PARAMETERS]
+    return list(NASA_POWER_CATALOG.keys())
+
+
 def list_parameters() -> List[str]:
     """Return all supported friendly parameter aliases."""
     return sorted(list(NASA_POWER_LEXICON.keys()))
@@ -260,6 +278,7 @@ def get_latest_available_dates(
     resolution: str = "daily",
     community: str = "RE",
     lookback_days: Optional[int] = None,
+    frequency: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Probe the live NASA POWER API to discover the latest date populated with valid
@@ -270,13 +289,15 @@ def get_latest_available_dates(
     lat, lon : float
         Target latitude and longitude. Defaults to Nyeri (-0.398, 36.958).
     variables : str or sequence of str, optional
-        Variables to probe. Defaults to core weather and solar variables.
+        Variables to probe (or ``'all'``). Defaults to core weather and solar variables.
     resolution : str, default 'daily'
         'daily' or 'hourly'.
     community : str, default 'RE'
         'RE', 'AG', or 'SB'.
     lookback_days : int, optional
         Days to probe backwards from today's UTC timestamp.
+    frequency : str, optional
+        Alias for ``resolution``. Takes precedence over ``resolution`` when provided.
 
     Returns
     -------
@@ -284,16 +305,20 @@ def get_latest_available_dates(
         Table with shape (V, 6) and columns ['variable', 'code', 'latest_available_date',
         'latency_days', 'latest_value', 'units'].
     """
-    res_clean = resolution.lower().strip()
+    effective_res = frequency if (frequency is not None and str(frequency).strip()) else resolution
+    res_clean = str(effective_res).lower().strip()
     if lookback_days is None:
         lookback_days = 90 if res_clean == "hourly" else 21
 
     norm_vars = BasePointAPIWrapper._normalize_variables(variables)
-    vars_requested = norm_vars or (
-        ["temp", "tmax", "tmin", "rain", "wind", "rh", "ghi"]
-        if res_clean == "daily"
-        else ["temp", "wind", "rain", "rh", "pressure", "ghi", "dni", "dhi"]
-    )
+    if norm_vars and any(v.lower() == "all" for v in norm_vars):
+        vars_requested = _expand_all_parameters(res_clean)
+    else:
+        vars_requested = norm_vars or (
+            ["temp", "tmax", "tmin", "rain", "wind", "rh", "ghi"]
+            if res_clean == "daily"
+            else ["temp", "wind", "rain", "rh", "pressure", "ghi", "dni", "dhi"]
+        )
 
     nasa_params: List[str] = []
     param_to_alias: Dict[str, str] = {}
@@ -314,22 +339,29 @@ def get_latest_available_dates(
         if res_clean == "hourly"
         else "https://power.larc.nasa.gov/api/temporal/daily/point"
     )
-    query_params: Dict[str, Any] = {
-        "parameters": ",".join(nasa_params),
-        "community": community.upper(),
-        "longitude": f"{lon:.4f}",
-        "latitude": f"{lat:.4f}",
-        "start": start_str,
-        "end": end_str,
-        "format": "JSON",
-    }
-    if res_clean == "hourly":
-        query_params["time-standard"] = "UTC"
+    max_chunk = MAX_PARAMS_PER_QUERY.get(res_clean, 15)
+    param_chunks = [
+        nasa_params[i : i + max_chunk] for i in range(0, len(nasa_params), max_chunk)
+    ]
 
-    url = f"{base_endpoint}?{urllib.parse.urlencode(query_params)}"
-    raw_bytes = http_get_bytes(url)
-    data = json.loads(raw_bytes.decode("utf-8"))
-    param_dict = data.get("properties", {}).get("parameter", {})
+    param_dict: Dict[str, Dict[str, Any]] = {}
+    for chunk in param_chunks:
+        query_params: Dict[str, Any] = {
+            "parameters": ",".join(chunk),
+            "community": community.upper(),
+            "longitude": f"{lon:.4f}",
+            "latitude": f"{lat:.4f}",
+            "start": start_str,
+            "end": end_str,
+            "format": "JSON",
+        }
+        if res_clean == "hourly":
+            query_params["time-standard"] = "UTC"
+
+        url = f"{base_endpoint}?{urllib.parse.urlencode(query_params)}"
+        raw_bytes = http_get_bytes(url)
+        data = json.loads(raw_bytes.decode("utf-8"))
+        param_dict.update(data.get("properties", {}).get("parameter", {}))
 
     rows: List[Dict[str, Any]] = []
     for code, ts_dict in param_dict.items():
@@ -450,25 +482,29 @@ class NASAPower(BasePointAPIWrapper):
         resolution: str = "hourly",
         community: str = "RE",
         location_name: Optional[str] = None,
+        frequency: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Fetch time series for a single (lat, lon) point.
         Automatically chunks parameters into batches if the list exceeds NASA API limits.
+        When ``variables='all'`` is requested at ``hourly`` resolution, daily-only
+        parameters in ``DAILY_ONLY_PARAMETERS`` are excluded to prevent HTTP 422 errors.
 
         Mathematical docstring:
         Input: scalar (lat, lon), date range [start_date, end_date], V requested variables.
         Output: List of (T * V_valid) record dicts with tz-naive UTC 'time' timestamps.
         """
-        res_key = resolution.lower().strip()
+        effective_res = frequency if (frequency is not None and str(frequency).strip()) else resolution
+        res_key = str(effective_res).lower().strip()
         if res_key not in self.BASE_URLS:
             raise ValueError(
-                f"Unknown resolution '{resolution}'. Supported: {list(self.BASE_URLS.keys())}"
+                f"Unknown resolution '{effective_res}'. Supported: {list(self.BASE_URLS.keys())}"
             )
 
         loc_label = location_name or f"{lat:.3f}_{lon:.3f}"
         norm_vars = self._normalize_variables(variables)
         if norm_vars and any(v.lower() == "all" for v in norm_vars):
-            vars_requested = list(NASA_POWER_CATALOG.keys())
+            vars_requested = _expand_all_parameters(res_key)
         else:
             vars_requested = norm_vars if norm_vars else list(DEFAULT_POWER_VARS)
 
@@ -584,22 +620,29 @@ class NASAPower(BasePointAPIWrapper):
         format: str = "wide",
         output_dir: Optional[Union[str, Path]] = None,
         save_parquet: bool = False,
+        frequency: Optional[str] = None,
         **kwargs: Any,
     ) -> Union[pd.DataFrame, Path]:
         """
         Extract NASA POWER solar and meteorological time series across one or more locations.
 
+        ``frequency`` is accepted as an alias for ``resolution`` and takes precedence when
+        explicitly provided.
+
         Mathematical docstring:
         Input:
             locations / bbox: N target coordinates (defaults to bbox centroid or Kenya centroid).
             start_date, end_date: inclusive UTC-naive temporal interval [T_start, T_end].
-            variables: C requested variable names or aliases (single string or sequence).
+            variables: C requested variable names or aliases (single string, sequence, or 'all').
         Output shape:
             - Wide format: DataFrame of shape (T_timestamps, N * C) or (T_timestamps, C)
               with tz-naive UTC DatetimeIndex named 'time'.
             - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
             - If save_parquet=True: Path to atomically written Parquet file.
         """
+        effective_resolution = (
+            frequency if (frequency is not None and str(frequency).strip()) else resolution
+        )
         locs = resolve_point_locations(
             locations=locations,
             lat=lat,
@@ -624,7 +667,7 @@ class NASAPower(BasePointAPIWrapper):
                 start_date=s_date,
                 end_date=e_date,
                 variables=variables,
-                resolution=resolution,
+                resolution=effective_resolution,
                 community=community,
                 location_name=loc["name"],
             )
@@ -638,7 +681,7 @@ class NASAPower(BasePointAPIWrapper):
                         start_date=s_date,
                         end_date=e_date,
                         variables=variables,
-                        resolution=resolution,
+                        resolution=effective_resolution,
                         community=community,
                         location_name=loc["name"],
                     )
@@ -655,6 +698,7 @@ class NASAPower(BasePointAPIWrapper):
 
 
 __all__ = [
+    "DAILY_ONLY_PARAMETERS",
     "DEFAULT_POWER_VARS",
     "MAX_PARAMS_PER_QUERY",
     "NASA_POWER_CATALOG",
