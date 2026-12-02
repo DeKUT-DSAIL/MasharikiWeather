@@ -11,6 +11,7 @@ MasharikiWeather.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import json
@@ -70,6 +71,8 @@ SOURCE_MAX_WORKERS_CAPS: Dict[str, Optional[int]] = {
 }
 
 CACHE_MANIFEST_SCHEMA_VERSION: int = 2
+DEFAULT_HTTP_TIMEOUT: float = 30.0
+DEFAULT_EARTHACCESS_TIMEOUT: float = 120.0
 
 _WARNED_LEGACY_MANIFEST_LOCK = threading.Lock()
 _WARNED_LEGACY_MANIFEST_DIRS: Set[Path] = set()
@@ -162,9 +165,9 @@ SOURCE_PROGRESS_PROFILES: Dict[str, Dict[str, str]] = {
 }
 
 _SOURCE_ALIASES: Dict[str, str] = {
-    "ghcn": "ghcnd",
-    "ghcn_daily": "ghcnd",
-    "ghcn_hourly": "ghcnd",
+    "ghcnd": "ghcn",
+    "ghcn_daily": "ghcn",
+    "ghcn_hourly": "ghcn",
     "cds-insitu": "cds_insitu",
     "cds": "cds_insitu",
     "insitu": "cds_insitu",
@@ -551,7 +554,7 @@ def http_get_bytes(
     *,
     params: Optional[Dict[str, Any]] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout: float = 30.0,
+    timeout: float = DEFAULT_HTTP_TIMEOUT,
     session: Optional[Any] = None,
     max_retries: int = 3,
     rate_limiter: Optional[RateLimiter] = None,
@@ -621,6 +624,219 @@ def http_get_bytes(
     finally:
         if owned_session:
             active_session.close()
+
+
+_EARTHACCESS_TIMEOUT_LOCK = threading.Lock()
+_EARTHACCESS_TIMEOUT_TLS = threading.local()
+_EARTHACCESS_TIMEOUT_REFCOUNT: int = 0
+_EARTHACCESS_ORIG_SESSION_REQUEST: Optional[Callable[..., Any]] = None
+_EARTHACCESS_PATCHED_SESSIONS: Dict[int, List[Any]] = {}
+
+
+def _validate_positive_finite_timeout(timeout: float) -> float:
+    """Validate that ``timeout`` is a strictly positive finite float."""
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError(f"timeout must be a finite number > 0, got {timeout!r}")
+    return float(timeout)
+
+
+def _active_thread_timeout() -> Optional[float]:
+    """Return the innermost active timeout for the current thread, if any."""
+    stack: Optional[List[float]] = getattr(_EARTHACCESS_TIMEOUT_TLS, "stack", None)
+    if stack:
+        return stack[-1]
+    return None
+
+
+def configure_http_session_timeout(
+    session: Any,
+    *,
+    timeout: float = DEFAULT_HTTP_TIMEOUT,
+) -> Any:
+    """
+    Wrap ``session.request`` so calls without an explicit ``timeout`` keyword
+    always enforce ``timeout`` seconds (`MW-19`).
+
+    Parameters
+    ----------
+    session : Any
+        A ``requests.Session``-compatible object exposing a callable ``request``
+        method.
+    timeout : float, default DEFAULT_HTTP_TIMEOUT
+        Positive finite connect/read timeout in seconds.
+
+    Returns
+    -------
+    Any
+        The same ``session`` instance with default-timeout enforcement attached.
+
+    Raises
+    ------
+    ValueError
+        If ``timeout`` is non-finite or not strictly positive.
+    """
+    validated_timeout = _validate_positive_finite_timeout(timeout)
+    orig_request = getattr(session, "_mw_orig_request", None) or session.request
+    setattr(session, "_mw_orig_request", orig_request)
+
+    def _wrapped_request(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = validated_timeout
+        return orig_request(*args, **kwargs)
+
+    session.request = _wrapped_request
+    return session
+
+
+@contextlib.contextmanager
+def earthaccess_timeout_scope(
+    timeout: float = DEFAULT_EARTHACCESS_TIMEOUT,
+) -> Iterator[None]:
+    """
+    Thread-safe context manager enforcing an explicit HTTP timeout across
+    ``requests.Session`` and active ``earthaccess`` sessions (`MW-19`).
+
+    Uses a lock-protected global refcount with a per-thread timeout stack so
+    concurrent or nested scopes with different timeouts remain isolated and
+    restore all original request methods without leaking attributes onto
+    ``requests.Session`` instances.
+
+    Parameters
+    ----------
+    timeout : float, default DEFAULT_EARTHACCESS_TIMEOUT
+        Positive finite HTTP timeout in seconds.
+
+    Yields
+    ------
+    None
+        Active scope with default HTTP timeouts enforced for the current thread.
+
+    Raises
+    ------
+    ValueError
+        If ``timeout`` is non-finite or not strictly positive.
+    """
+    global _EARTHACCESS_TIMEOUT_REFCOUNT, _EARTHACCESS_ORIG_SESSION_REQUEST
+
+    validated_timeout = _validate_positive_finite_timeout(timeout)
+
+    import requests
+
+    stack: Optional[List[float]] = getattr(_EARTHACCESS_TIMEOUT_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _EARTHACCESS_TIMEOUT_TLS.stack = stack
+    stack.append(validated_timeout)
+
+    touched_session_ids: List[int] = []
+    refcount_acquired: bool = False
+    try:
+        with _EARTHACCESS_TIMEOUT_LOCK:
+            # 1. Inspect active earthaccess sessions BEFORE patching requests.Session.request
+            earthaccess_mod = sys.modules.get("earthaccess")
+            if earthaccess_mod is not None:
+                seen_in_scope: Set[int] = set()
+                for holder in (
+                    getattr(earthaccess_mod, "__auth__", None),
+                    getattr(earthaccess_mod, "__store__", None),
+                ):
+                    if holder is None:
+                        continue
+                    for attr_name in ("_session", "_requests_session", "session"):
+                        sess = getattr(holder, attr_name, None)
+                        if sess is None or not callable(getattr(sess, "request", None)):
+                            continue
+                        sid = id(sess)
+                        if sid in seen_in_scope:
+                            continue
+                        seen_in_scope.add(sid)
+
+                        sess_dict = getattr(sess, "__dict__", {})
+                        has_own_request = isinstance(sess_dict, dict) and "request" in sess_dict
+                        # Real requests.Session instances inheriting requests.Session.request
+                        # are handled cleanly by the class-level shim with zero __dict__ mutation.
+                        if (
+                            isinstance(sess, requests.Session)
+                            and not has_own_request
+                            and type(sess).request is requests.Session.request
+                        ):
+                            continue
+
+                        if sid in _EARTHACCESS_PATCHED_SESSIONS:
+                            _EARTHACCESS_PATCHED_SESSIONS[sid][3] += 1
+                        else:
+                            orig_bound = sess.request
+                            orig_dict_attr = sess_dict["request"] if has_own_request else None
+
+                            def _bound_req(
+                                *args: Any,
+                                _orig: Callable[..., Any] = orig_bound,
+                                **kwargs: Any,
+                            ) -> Any:
+                                active = _active_thread_timeout()
+                                if active is not None and kwargs.get("timeout") is None:
+                                    kwargs["timeout"] = active
+                                return _orig(*args, **kwargs)
+
+                            sess.request = _bound_req
+                            _EARTHACCESS_PATCHED_SESSIONS[sid] = [
+                                sess,
+                                orig_dict_attr,
+                                has_own_request,
+                                1,
+                            ]
+                        touched_session_ids.append(sid)
+
+            # 2. Refcounted class-level shim on requests.Session.request
+            if _EARTHACCESS_TIMEOUT_REFCOUNT == 0:
+                orig_session_request = requests.Session.request
+                _EARTHACCESS_ORIG_SESSION_REQUEST = orig_session_request
+
+                def _thread_aware_session_request(
+                    self_sess: Any,
+                    *args: Any,
+                    _orig_request: Callable[..., Any] = orig_session_request,
+                    **kwargs: Any,
+                ) -> Any:
+                    active = _active_thread_timeout()
+                    if active is not None and kwargs.get("timeout") is None:
+                        kwargs["timeout"] = active
+                    return _orig_request(self_sess, *args, **kwargs)
+
+                requests.Session.request = _thread_aware_session_request  # type: ignore[method-assign]
+            _EARTHACCESS_TIMEOUT_REFCOUNT += 1
+            refcount_acquired = True
+
+        yield
+    finally:
+        stack.pop()
+        with _EARTHACCESS_TIMEOUT_LOCK:
+            for sid in reversed(touched_session_ids):
+                entry = _EARTHACCESS_PATCHED_SESSIONS.get(sid)
+                if entry is None:
+                    continue
+                entry[3] -= 1
+                if entry[3] <= 0:
+                    sess_obj, orig_dict_attr, had_own_attr, _ = entry
+                    if had_own_attr:
+                        sess_obj.request = orig_dict_attr
+                    elif "request" in getattr(sess_obj, "__dict__", {}):
+                        delattr(sess_obj, "request")
+                    del _EARTHACCESS_PATCHED_SESSIONS[sid]
+
+            if refcount_acquired and _EARTHACCESS_TIMEOUT_REFCOUNT > 0:
+                _EARTHACCESS_TIMEOUT_REFCOUNT -= 1
+                if (
+                    _EARTHACCESS_TIMEOUT_REFCOUNT == 0
+                    and _EARTHACCESS_ORIG_SESSION_REQUEST is not None
+                ):
+                    requests.Session.request = _EARTHACCESS_ORIG_SESSION_REQUEST  # type: ignore[method-assign]
+                    _EARTHACCESS_ORIG_SESSION_REQUEST = None
 
 
 # =====================================================================
@@ -2287,6 +2503,8 @@ __all__ = [
     "MAX_WORKERS_CAP",
     "SOURCE_MAX_WORKERS_CAPS",
     "CACHE_MANIFEST_SCHEMA_VERSION",
+    "DEFAULT_HTTP_TIMEOUT",
+    "DEFAULT_EARTHACCESS_TIMEOUT",
     "get_default_user_agent",
     "clamp_max_workers",
     "get_available_memory_mb",
@@ -2301,6 +2519,8 @@ __all__ = [
     "RateLimiter",
     "retry_with_backoff",
     "http_get_bytes",
+    "configure_http_session_timeout",
+    "earthaccess_timeout_scope",
     "atomic_write_file",
     "atomic_write_parquet",
     "atomic_write_zarr",

@@ -350,13 +350,15 @@ class TestArbitraryVariableRequests:
 
     def test_open_meteo_arbitrary_variable_passthrough(self, tmp_path: Path) -> None:
         from masharikiweather.extract.apis.reanalysis import OpenMeteo
+        from masharikiweather.extract.apis.reanalysis import open_meteo as open_meteo_mod
 
+        payload = b'{"hourly": {"time": ["2023-01-01T00:00"], "any_custom_provider_var": [42.0]}}'
         client = OpenMeteo(cache_dir=str(tmp_path))
-        with patch("urllib.request.urlopen") as mock_urlopen:
+        with patch.object(open_meteo_mod, "http_get_bytes", return_value=payload, create=True), patch(
+            "urllib.request.urlopen"
+        ) as mock_urlopen:
             mock_resp = MagicMock()
-            mock_resp.read.return_value = (
-                b'{"hourly": {"time": ["2023-01-01T00:00"], "any_custom_provider_var": [42.0]}}'
-            )
+            mock_resp.read.return_value = payload
             mock_urlopen.return_value.__enter__.return_value = mock_resp
 
             records = client.fetch_point(

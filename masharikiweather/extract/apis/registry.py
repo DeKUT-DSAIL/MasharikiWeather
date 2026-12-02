@@ -58,7 +58,10 @@ _VALID_STORAGE_FORMATS: Tuple[str, ...] = ("parquet", "zarr")
 
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _SEPARATOR_RE = re.compile(r"[\s\-]+")
-_SENSOR_SUFFIX_RE = re.compile(r"^(?:[sS]\d+|\d+|sensor_?\d+)$")
+_TRAILING_SENSOR_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+)$",
+    re.IGNORECASE,
+)
 
 _T = TypeVar("_T")
 
@@ -2225,10 +2228,11 @@ class SourceRegistry:
                 if norm_key and alias_norm == norm_key:
                     return var_spec
 
-        # 4. Safe sensor-suffix stripping (e.g., 'te_s1', '2m_temperature_s2'; never corrupts 'uv_index')
-        if "_" in raw:
-            base_part, suffix = raw.rsplit("_", 1)
-            if base_part and _SENSOR_SUFFIX_RE.match(suffix):
+        # 4. Safe sensor-suffix stripping (e.g., 'te_s1', 'te_sensor_1', '2m_temperature_s2'; never corrupts 'uv_index')
+        match = _TRAILING_SENSOR_SUFFIX_RE.match(raw)
+        if match:
+            base_part = match.group("base")
+            if base_part:
                 return cls._match_variable_in_spec(spec, base_part)
 
         return None

@@ -536,6 +536,7 @@ def test_unified_variable_registry_across_all_sources() -> None:
     assert len(tahmo_entry["canonical_variables"]) >= 33
     assert tahmo_entry["aliases"]["sm"] == "soil_moisture"
     assert tahmo_entry["aliases"]["volumetric_soil_moisture"] == "soil_moisture"
+    assert tahmo_entry["aliases"]["sr"] == "surface_downwelling_shortwave_flux"
     assert "uv_index" in tahmo_entry["canonical_variables"]
 
     cds_entry = GLOBAL_EXTRACTOR_VARIABLE_REGISTRY["cds_insitu"]
@@ -544,6 +545,12 @@ def test_unified_variable_registry_across_all_sources() -> None:
     imerg_entry = GLOBAL_EXTRACTOR_VARIABLE_REGISTRY["imerg"]
     assert imerg_entry["aliases"]["precipitation"] == "total_precipitation"
     assert imerg_entry["aliases"]["precipitationcal"] == "total_precipitation"
+
+    # validate_variables integrates seamlessly with SourceRegistry for all sources & aliases (MW-32)
+    ghcn_res = validate_variables(["2m_temperature", "mdpr", "wt03"], extractor_name="ghcn", strict=True)
+    assert ghcn_res.is_valid
+    om_res = validate_variables(["temperature_2m"], extractor_name="open_meteo", strict=True)
+    assert om_res.is_valid
 
 
 class TestTemporalPrimitivesAndPointWrapper:
@@ -990,6 +997,8 @@ class TestSourceRegistryAndSpecs:
         )
         assert SourceRegistry.resolve_variable("tahmo", "uv_index").canonical_name == "uv_index"
         assert SourceRegistry.resolve_variable("tahmo", "te_s1").canonical_name == "2m_temperature"
+        assert SourceRegistry.resolve_variable("tahmo", "te_sensor_1").canonical_name == "2m_temperature"
+        assert SourceRegistry.resolve_variable("tahmo", "te_SENSOR_1").canonical_name == "2m_temperature"
         assert SourceRegistry.resolve_variable("tahmo", "tp").canonical_name == "temperature_probe"
         sr_spec = SourceRegistry.resolve_variable("tahmo", "sr")
         assert sr_spec.canonical_name == "surface_downwelling_shortwave_flux"
@@ -1230,4 +1239,30 @@ class TestStorageContractAndPathResolver:
         assert req.start_date == pd.Timestamp("2024-01-01 00:00:00")
         assert req.end_date == pd.Timestamp("2024-01-15 23:59:59.999999")
         assert req.variables == ("2m_temperature",)
+
+    def test_validate_temporal_coverage_handles_mixed_timezone_offsets(self) -> None:
+        catalog = pd.DataFrame(
+            {
+                "station_id": ["TA00001", "TA00002", "TA00003"],
+                "start_date": [
+                    "2020-01-01T03:00:00+03:00",
+                    "2020-01-01T00:00:00Z",
+                    "2020-01-01",
+                ],
+                "end_date": [
+                    "2025-12-31T23:00:00+03:00",
+                    "2025-12-31T20:00:00Z",
+                    "2025-12-31",
+                ],
+            }
+        )
+        tr = TemporalRange.from_dates("2023-01-01", "2023-01-10")
+        res = validate_temporal_coverage(
+            temporal_range=tr,
+            station_catalog=catalog,
+            requested_stations=["TA00001", "TA00002", "TA00003"],
+            strict=True,
+        )
+        assert res.is_valid
+        assert set(res.active_stations) == {"TA00001", "TA00002", "TA00003"}
 

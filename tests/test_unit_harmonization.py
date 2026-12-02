@@ -459,3 +459,10 @@ def test_additional_physical_conversions_and_unit_normalization() -> None:
     tf = pd.Series([32.0, 68.0, 212.0])
     tc = convert_series_units(tf, "2m_temperature", source_unit="degF")
     np.testing.assert_allclose(tc.to_numpy(), [0.0, 20.0, 100.0], atol=1e-9)
+
+    # Sensor-qualified suffix stripping including underscore-separated sensor_N without corrupting uv_index
+    assert canonicalize_variable_name("te_sensor_1") == "2m_temperature"
+    assert canonicalize_variable_name("te_SENSOR_1") == "2m_temperature"
+    assert canonicalize_variable_name("te_sensor1") == "2m_temperature"
+    assert canonicalize_variable_name("surface_pressure_S001402") == "surface_pressure"
+    assert canonicalize_variable_name("uv_index") == "uv_index"

@@ -456,7 +456,7 @@ EASTERN_AFRICA_BBOX = EAST_AFRICA_BBOX
 KENYA_BBOX = SpatialBoundingBox(lat_min=-4.7, lat_max=5.5, lon_min=33.8, lon_max=41.9)
 PAN_AFRICA_BBOX = AFRICA_BBOX
 
-# 12 Eastern Africa countries defined in AI4Weather
+# 12 Eastern Africa countries
 EASTERN_AFRICA_COUNTRIES: Dict[str, str] = {
     "KE": "Kenya",
     "UG": "Uganda",
@@ -991,9 +991,10 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
             "sd": "sunshine_duration",
             "sm": "soil_moisture",
             "volumetric_soil_moisture": "soil_moisture",
-            "sr": "surface_solar_radiation_downwards",
-            "rad": "surface_solar_radiation_downwards",
-            "solar_radiation": "surface_solar_radiation_downwards",
+            "sr": "surface_downwelling_shortwave_flux",
+            "rad": "surface_downwelling_shortwave_flux",
+            "solar_radiation": "surface_downwelling_shortwave_flux",
+            "ssrd": "surface_solar_radiation_downwards",
             "tc": "canopy_temperature",
             "td": "2m_dewpoint_temperature",
             "dewpoint": "2m_dewpoint_temperature",
@@ -1019,26 +1020,34 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "in_situ",
         "canonical_variables": [
             "2m_temperature",
+            "2m_temperature_max",
+            "2m_temperature_min",
             "2m_temperature_maximum",
             "2m_temperature_minimum",
             "2m_dewpoint_temperature",
             "diurnal_temperature_range",
             "total_precipitation",
+            "multiday_precipitation",
+            "multiday_precipitation_days",
             "snowfall",
             "snow_depth",
             "wind_speed",
             "wind_from_direction",
+            "wind_speed_of_gust",
             "relative_humidity",
             "surface_pressure",
             "mean_sea_level_pressure",
+            "thunderstorm_indicator",
+            "dust_haze_indicator",
+            "evaporation",
         ],
         "aliases": {
             "t2m": "2m_temperature",
-            "t2m_max": "2m_temperature_maximum",
-            "t2m_min": "2m_temperature_minimum",
+            "t2m_max": "2m_temperature_max",
+            "t2m_min": "2m_temperature_min",
             "t2m_mean": "2m_temperature",
-            "tmax": "2m_temperature_maximum",
-            "tmin": "2m_temperature_minimum",
+            "tmax": "2m_temperature_max",
+            "tmin": "2m_temperature_min",
             "tavg": "2m_temperature",
             "dtr": "diurnal_temperature_range",
             "temperature": "2m_temperature",
@@ -1046,13 +1055,22 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
             "precipitation": "total_precipitation",
             "prcp": "total_precipitation",
             "pr": "total_precipitation",
+            "mdpr": "multiday_precipitation",
+            "dapr": "multiday_precipitation_days",
             "snow": "snowfall",
             "snwd": "snow_depth",
             "awnd": "wind_speed",
             "awdr": "wind_from_direction",
+            "wsfg": "wind_speed_of_gust",
+            "wind_gust": "wind_speed_of_gust",
             "rhav": "relative_humidity",
             "stp": "surface_pressure",
             "slp": "mean_sea_level_pressure",
+            "wt03": "thunderstorm_indicator",
+            "wt08": "dust_haze_indicator",
+            "tobs": "2m_temperature",
+            "observation_temperature": "2m_temperature",
+            "evap": "evaporation",
         },
     },
     "cds_insitu": {
@@ -1682,6 +1700,31 @@ def detect_station_network_heuristic(station_id: str) -> Optional[str]:
     return None
 
 
+def _lookup_registry_variable_pool(extractor_name: str) -> Set[str]:
+    """Resolve valid variable names and aliases from SourceRegistry without heavy imports."""
+    if not extractor_name:
+        return set()
+    try:
+        from .registry import SourceRegistry
+
+        if not SourceRegistry.has(extractor_name):
+            return set()
+        spec = SourceRegistry.get(extractor_name)
+    except Exception:
+        return set()
+
+    pool: Set[str] = set()
+    for key, var_spec in spec.variables.items():
+        pool.add(key)
+        pool.add(key.lower())
+        pool.add(var_spec.canonical_name)
+        pool.add(var_spec.canonical_name.lower())
+        for alias in var_spec.aliases:
+            pool.add(alias)
+            pool.add(alias.lower())
+    return pool
+
+
 def suggest_extractor_for_variable(variable_name: str) -> List[str]:
     """
     Identify which MasharikiWeather extractors support a given meteorological variable.
@@ -1691,8 +1734,25 @@ def suggest_extractor_for_variable(variable_name: str) -> List[str]:
     Output: List of extractor names supporting the variable or its aliases.
     """
     clean = str(variable_name).strip().lower().replace(" ", "_")
+    found: List[str] = []
     if clean in CANONICAL_VARIABLE_EXTRACTOR_MAP:
-        return list(CANONICAL_VARIABLE_EXTRACTOR_MAP[clean])
+        found.extend(CANONICAL_VARIABLE_EXTRACTOR_MAP[clean])
+
+    # Augment with registered plugin sources from SourceRegistry (MW-32, MW-60)
+    try:
+        from .registry import SourceRegistry
+
+        for src in SourceRegistry.list_sources():
+            if src in found or (src == "ghcn" and "ghcnd" in found):
+                continue
+            spec = SourceRegistry.get(src)
+            if SourceRegistry._match_variable_in_spec(spec, clean) is not None:
+                found.append(src)
+    except Exception:
+        pass
+
+    if found:
+        return found
 
     # Check fuzzy matches across all known variables
     all_known = list(CANONICAL_VARIABLE_EXTRACTOR_MAP.keys())
@@ -1731,7 +1791,7 @@ def validate_variables(
         Direct set of valid variables for this extractor. If None, resolved from registry.
     extractor_name : Optional[str]
         Identifier of the calling extractor ('imerg', 'era5', 'tahmo', etc.).
-    fixed : bool, default True
+    strict : bool, default True
         If True, raises VariableNotAvailableError when any requested variable is unavailable.
         If False, issues UserWarning and returns sanitized results.
 
@@ -1745,10 +1805,12 @@ def validate_variables(
 
     if available_variables is not None:
         avail_pool = set(available_variables)
-    elif registry_entry:
-        avail_pool = set(registry_entry["canonical_variables"]).union(registry_entry.get("aliases", {}).keys())
     else:
         avail_pool = set()
+        if registry_entry:
+            avail_pool.update(registry_entry["canonical_variables"])
+            avail_pool.update(registry_entry.get("aliases", {}).keys())
+        avail_pool.update(_lookup_registry_variable_pool(ext_key))
 
     clean_requested = [str(v).strip() for v in requested_variables]
     valid_vars: List[str] = []
@@ -2031,12 +2093,16 @@ def validate_temporal_coverage(
 
         if not df.empty and "start_date" in df.columns and "end_date" in df.columns:
             st_ids = df[id_col].astype(str).str.strip().values
-            st_start = pd.to_datetime(df["start_date"], errors="coerce")
-            if getattr(st_start.dt, "tz", None) is not None:
-                st_start = st_start.dt.tz_convert("UTC").dt.tz_localize(None)
-            st_end = pd.to_datetime(df["end_date"], errors="coerce")
-            if getattr(st_end.dt, "tz", None) is not None:
-                st_end = st_end.dt.tz_convert("UTC").dt.tz_localize(None)
+
+            def _series_to_utc_naive(series: pd.Series) -> pd.Series:
+                try:
+                    parsed = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
+                except TypeError:
+                    parsed = pd.to_datetime(series, errors="coerce", utc=True)
+                return parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+
+            st_start = _series_to_utc_naive(df["start_date"])
+            st_end = _series_to_utc_naive(df["end_date"])
             st_end = st_end.fillna(pd.Timestamp.max)
 
             # Vectorized masks

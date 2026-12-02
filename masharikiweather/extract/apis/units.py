@@ -48,7 +48,10 @@ AggregationMethod = Literal["mean", "sum", "min", "max", "last", "static"]
 
 DEFAULT_SENTINEL_VALUES: Tuple[float, ...] = (-9999.9, -9999.0, -999.9)
 
-_SENSOR_SUFFIX_RE = re.compile(r"^(?:[sS]\d+|\d+|sensor_?\d+)$")
+_TRAILING_SENSOR_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -1613,13 +1616,12 @@ def canonicalize_variable_name(variable: str) -> str:
     if low in ALIAS_TO_CANONICAL:
         return ALIAS_TO_CANONICAL[low]
 
-    # Handle sensor-qualified names such as 'surface_pressure_S001402' or 'rh_S001'
-    if "_" in raw:
-        base, suffix = raw.rsplit("_", 1)
-        if _SENSOR_SUFFIX_RE.match(suffix):
-            base_low = base.lower()
-            if base_low in ALIAS_TO_CANONICAL:
-                return ALIAS_TO_CANONICAL[base_low]
+    # Handle sensor-qualified names such as 'surface_pressure_S001402', 'rh_S001', or 'te_sensor_1'
+    match = _TRAILING_SENSOR_SUFFIX_RE.match(raw)
+    if match:
+        base_low = match.group("base").lower()
+        if base_low in ALIAS_TO_CANONICAL:
+            return ALIAS_TO_CANONICAL[base_low]
     return raw
 
 

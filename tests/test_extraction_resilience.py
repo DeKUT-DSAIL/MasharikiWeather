@@ -1003,7 +1003,7 @@ class TestRamSafeStreamingAndBudget:
         append_to_zarr(ds1, store)
         append_to_zarr(ds2, store)
 
-        opened = xr.open_zarr(store)
+        opened = xr.open_zarr(store, consolidated=False)
         assert opened.sizes["time"] == 4
         assert float(opened["t2m"].isel(time=0, lat=0).values) == 1.0
         assert float(opened["t2m"].isel(time=3, lat=0).values) == 2.0
@@ -1699,6 +1699,143 @@ def test_deterministic_filename_hashing_and_per_station_resume(tmp_path: Path) -
     c_diff_dataset = ExtractionCache(tmp_path, source="tahmo", request_params=dict(run_params, dataset="raw"))
     assert c_diff_dataset.request_hash != c1.request_hash
     assert c_diff_dataset.is_done("TA00001") is False
+
+
+def test_http_session_timeout_and_earthaccess_timeout_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MW-19 shared HTTP timeout helpers inject timeouts and restore cleanly."""
+    import sys
+    import threading
+    import types
+    import requests
+    from masharikiweather.extract.apis.resilience import (
+        DEFAULT_EARTHACCESS_TIMEOUT,
+        DEFAULT_HTTP_TIMEOUT,
+        configure_http_session_timeout,
+        earthaccess_timeout_scope,
+    )
+
+    assert DEFAULT_HTTP_TIMEOUT > 0
+    assert DEFAULT_EARTHACCESS_TIMEOUT > 0
+
+    # 1. configure_http_session_timeout injects default timeout and preserves explicit overrides
+    captured: List[Dict[str, Any]] = []
+
+    class _FakeSession:
+        def request(self, method: str, url: str, **kwargs: Any) -> str:
+            captured.append({"method": method, "url": url, "timeout": kwargs.get("timeout")})
+            return "ok"
+
+    sess = configure_http_session_timeout(_FakeSession(), timeout=45.0)
+    assert sess.request("GET", "https://example.invalid/a") == "ok"
+    assert sess.request("GET", "https://example.invalid/b", timeout=12.0) == "ok"
+    assert captured[0]["timeout"] == 45.0
+    assert captured[1]["timeout"] == 12.0
+
+    with pytest.raises(ValueError, match="timeout"):
+        configure_http_session_timeout(_FakeSession(), timeout=0.0)
+    for bad_timeout in (float("nan"), float("inf"), float("-inf"), -1.0, True):
+        with pytest.raises(ValueError, match="timeout"):
+            configure_http_session_timeout(_FakeSession(), timeout=bad_timeout)  # type: ignore[arg-type]
+
+    # 2. earthaccess_timeout_scope enforces timeouts on real requests.Session subclasses,
+    #    deduplicates aliased sessions, avoids __dict__ pollution, and restores cleanly.
+    sess_captured: List[Tuple[str, Optional[float]]] = []
+
+    def _mock_base_request(self_s: Any, method: str, url: str, **kwargs: Any) -> str:
+        sess_captured.append((threading.current_thread().name, kwargs.get("timeout")))
+        return "req_ok"
+
+    monkeypatch.setattr(requests.Session, "request", _mock_base_request)
+
+    class _RealEarthaccessSession(requests.Session):
+        pass
+
+    real_ea_sess = _RealEarthaccessSession()
+
+    ea_captured: List[Optional[float]] = []
+
+    class _BoundEASession:
+        def request(self, method: str, url: str, **kwargs: Any) -> str:
+            ea_captured.append(kwargs.get("timeout"))
+            return "ea_ok"
+
+    fake_duck_sess = _BoundEASession()
+    fake_ea_mod = types.ModuleType("earthaccess")
+    # Alias real_ea_sess across both __auth__ and __store__ to verify deduplication
+    fake_ea_mod.__auth__ = types.SimpleNamespace(  # type: ignore[attr-defined]
+        _session=real_ea_sess,
+        session=fake_duck_sess,
+    )
+    fake_ea_mod.__store__ = types.SimpleNamespace(  # type: ignore[attr-defined]
+        _session=real_ea_sess,
+        _requests_session=fake_duck_sess,
+    )
+    monkeypatch.setitem(sys.modules, "earthaccess", fake_ea_mod)
+
+    with earthaccess_timeout_scope(timeout=75.0):
+        assert real_ea_sess.request("GET", "https://earthdata.invalid/real") == "req_ok"
+        assert fake_duck_sess.request("GET", "https://earthdata.invalid/duck") == "ea_ok"
+        assert requests.Session().request("GET", "https://earthdata.invalid/s") == "req_ok"
+
+    assert [t for _, t in sess_captured] == [75.0, 75.0]
+    assert ea_captured == [75.0]
+
+    # Zero attribute pollution and clean restoration after exiting scope
+    assert "request" not in real_ea_sess.__dict__
+    assert "request" not in fake_duck_sess.__dict__
+    assert requests.Session.request is _mock_base_request
+    assert real_ea_sess.request("GET", "https://earthdata.invalid/after_real") == "req_ok"
+    assert fake_duck_sess.request("GET", "https://earthdata.invalid/after_duck") == "ea_ok"
+    assert sess_captured[-1][1] is None
+    assert ea_captured[-1] is None
+
+    # 3. Concurrent threads exiting out of LIFO order remain isolated and restore cleanly
+    sess_captured.clear()
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    t1_exited = threading.Event()
+    thread_results: Dict[str, Optional[float]] = {}
+
+    def _worker_1() -> None:
+        with earthaccess_timeout_scope(timeout=10.0):
+            t1_entered.set()
+            assert t2_entered.wait(timeout=5.0)
+            real_ea_sess.request("GET", "https://earthdata.invalid/t1")
+        t1_exited.set()
+
+    def _worker_2() -> None:
+        assert t1_entered.wait(timeout=5.0)
+        with earthaccess_timeout_scope(timeout=20.0):
+            t2_entered.set()
+            # Wait until worker 1 has exited BEFORE worker 2 issues its request (non-LIFO exit)
+            assert t1_exited.wait(timeout=5.0)
+            real_ea_sess.request("GET", "https://earthdata.invalid/t2")
+
+    th1 = threading.Thread(target=_worker_1, name="T1")
+    th2 = threading.Thread(target=_worker_2, name="T2")
+    th1.start()
+    th2.start()
+    th1.join(timeout=10.0)
+    th2.join(timeout=10.0)
+    assert not th1.is_alive() and not th2.is_alive()
+
+    for name, observed_timeout in sess_captured:
+        thread_results[name] = observed_timeout
+    assert thread_results["T1"] == 10.0
+    assert thread_results["T2"] == 20.0
+    assert requests.Session.request is _mock_base_request
+    assert "request" not in real_ea_sess.__dict__
+
+    real_ea_sess.request("GET", "https://earthdata.invalid/main_after")
+    assert sess_captured[-1][1] is None
+
+    for bad_timeout in (0.0, -5.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="timeout"):
+            with earthaccess_timeout_scope(timeout=bad_timeout):
+                pass
+
 
 
 
