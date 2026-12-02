@@ -524,7 +524,7 @@ class TestTopographyRemediationContracts:
         assert ("TA00001", "TPI_2000M") in topo_df.columns
         assert ("TA00001", "land_cover") in topo_df.columns
         np.testing.assert_allclose(topo_df[("TA00001", "TPI_2000M")].values, [12.0])
-        assert int(mask_dfs["topography"][("TA00001", "dem")].iloc[0]) == 0
+        assert bool(mask_dfs["topography"][("TA00001", "dem")].iloc[0]) is True
 
     def test_missing_elevation_stays_nan_and_skips_lapse_correction(
         self,
