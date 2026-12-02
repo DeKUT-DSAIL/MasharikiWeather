@@ -117,7 +117,10 @@ Reanalysis extraction from ECMWF ERA5 features an automated three-tiered backend
 The Copernicus Analysis-Ready Data Layer (CADL) ARCO stores use internal variable identifiers that differ from legacy CDS GRIB short codes. For example, CADL stores designate 2-metre temperature as `t2m` rather than the GRIB code `2t`, and 10-metre wind components as `u10`/`v10` rather than `10u`/`10v`.
 
 MasharikiWeather implements a bidirectional multi-alias candidate resolver:
-$$\text{Candidates}(V) = \{V, \text{canonical}(V)\} \cup \{k \mid \text{Registry}[k] = \text{canonical}(V)\} \cup \{\text{short}(V)\}$$
+
+$$
+\text{Candidates}(V) = \{V, \text{canonical}(V)\} \cup \{k \mid \text{Registry}[k] = \text{canonical}(V)\} \cup \{\text{short}(V)\}
+$$
 
 Any candidate variable matching a dataset's active data variables is extracted and mapped to its canonical standard name, preventing variable omission across CADL Zarr stores and NetCDF4 files.
 
@@ -156,7 +159,9 @@ When `MasharikiWeatherDataset` is instantiated, `interpolate_topography()` sampl
 #### Continuous Cyclical Aspect Encoding
 Raw aspect angles ($[0^\circ, 360^\circ)$) create an artificial discontinuity between $359^\circ$ and $1^\circ$. MasharikiWeather computes continuous sine and cosine pairs for all aspect variables:
 
-$$\text{aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \text{aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)$$
+$$
+\mathrm{aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \mathrm{aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)
+$$
 
 Both the original angles and their $(\sin, \cos)$ representations are retained, providing physically continuous inputs for neural network models while preserving degrees for human inspection.
 
@@ -216,7 +221,10 @@ When a station has multiple collocated sensors measuring the same variable, sens
 
 ### Gridded Reanalysis & Satellites (`gridded/`)
 Gridded fields are stored as consolidated Zarr stores cropped to the continental African bounding box:
-$$\text{Latitude} \in [-35.0^\circ, 38.0^\circ], \quad \text{Longitude} \in [-20.0^\circ, 55.0^\circ]$$
+
+$$
+\text{Latitude} \in [-35.0^\circ, 38.0^\circ], \quad \text{Longitude} \in [-20.0^\circ, 55.0^\circ]
+$$
 
 All coordinate axes are standardized to monotonically ascending orders with EPSG:4326 (WGS 84) coordinate reference system compliance.
 
@@ -233,6 +241,10 @@ Houses local caches of `africa_topography.zarr` containing the 17 continental te
 MasharikiWeather provides direct adapters for machine learning workflows:
 * **PyTorch Geometric `HeteroData`:** Constructs graph datasets where weather stations and gridded reanalysis points form distinct node types. Distance-bounded directed edges ($30\text{--}50\text{ km}$) connect nearest stations and link gridded cells to observation points.
 * **Topological Wind Advection:** Edge attributes include physical advection scalars computed from ERA5 horizontal wind vectors $(u, v)$ and static terrain gradients $(\nabla z)$:
-  $$a_{ij} = (\mathbf{u} \cdot \mathbf{e}_{ij}) \exp\left(-\alpha |\Delta z_{ij}|\right)$$
+
+  $$
+  a_{ij} = (\mathbf{u} \cdot \mathbf{e}_{ij}) \exp\left(-\alpha |\Delta z_{ij}|\right)
+  $$
+
   where $\mathbf{e}_{ij}$ is the unit directional vector from node $i$ to node $j$, and $\Delta z_{ij}$ is the elevation difference.
 * **Framework-Agnostic Tensors:** Extracted features can be exported to NumPy arrays, PyTorch tensors, JAX arrays, or TensorFlow tensors for time series forecasting, spatial downscaling, or neural weather prediction models.

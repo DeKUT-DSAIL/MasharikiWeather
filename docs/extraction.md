@@ -119,7 +119,10 @@ Users can bypass the automated cascade at any time by supplying direct boolean f
 In ECMWF CADL ARCO Zarr stores, variable identifiers differ from legacy CDS GRIB codes. For example, CADL stores designate 2-metre temperature as `t2m` (not GRIB `2t`), 10-metre winds as `u10`/`v10` (not GRIB `10u`/`10v`), and dewpoint as `d2m` (not GRIB `2d`).
 
 MasharikiWeather solves this with a bidirectional candidate resolver:
-$$\text{Candidates}(V) = \{V, \text{canonical}(V)\} \cup \{k \mid \text{Registry}[k] = \text{canonical}(V)\} \cup \{\text{short}(V)\}$$
+
+$$
+\text{Candidates}(V) = \{V, \text{canonical}(V)\} \cup \{k \mid \text{Registry}[k] = \text{canonical}(V)\} \cup \{\text{short}(V)\}
+$$
 
 Every requested variable is mapped across all possible representations. The extractor slices whichever variable name is present in the target store and standardizes the output `xr.Dataset` to canonical CF names.
 

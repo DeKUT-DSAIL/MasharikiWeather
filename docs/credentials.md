@@ -31,9 +31,9 @@ If credentials are provided via environment variables, function arguments, or `.
 | **Hugging Face Hub** | Continental Topography Zarr, Preprocessed Archives | `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN` | `~/.cache/huggingface/token` | [Hugging Face User Settings](https://huggingface.co/settings/tokens) |
 | **TAHMO DataHub** | In-situ ground stations (Africa) | `TAHMO_API_KEY`, `TAHMO_API_SECRET` | None | [TAHMO Portal](https://tahmo.org/) |
 | **Copernicus CDS** | ERA5 NetCDF4 reanalysis, CAMS atmospheric composition | `CDSAPI_KEY` | `~/.cdsapirc` | [Copernicus CDS User Guide](https://cds.climate.copernicus.eu/user-guide) |
+| **Copernicus CDS In-Situ** | Surface station observations | `CDSAPI_KEY` | `~/.cdsapirc` | [Copernicus CDS User Guide](https://cds.climate.copernicus.eu/user-guide) |
 | **NASA Earthdata** | IMERG precipitation, MERRA-2 reanalysis | `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` | `~/.netrc` | [NASA Earthdata Login](https://urs.earthdata.nasa.gov/) |
 | **Google Cloud ARCO** | ERA5 Analysis-Ready Cloud Zarr | None (Public open-access bucket) | None | None |
-| **Copernicus CDS In-Situ** | Surface station observations | None (Public open access) | None | None |
 | **NOAA GHCNd** | Daily station records | None (Public open access) | None | None |
 | **Open-Meteo** | Numerical weather reanalysis | None (Public open access) | None | None |
 
@@ -56,7 +56,7 @@ TAHMO_API_SECRET="your-tahmo-api-secret"
 # TAHMO_RETRIES=3               # Optional: maximum retry attempts (default: 3)
 # TAHMO_VERIFY_SSL=false        # Optional: set false to bypass TLS verification during upstream cert outages
 
-# Copernicus Climate Data Store
+# Copernicus Climate Data Store (ERA5, CAMS, CDS In-Situ)
 CDSAPI_KEY="your-cds-api-key"
 
 # NASA Earthdata (IMERG, MERRA-2)
