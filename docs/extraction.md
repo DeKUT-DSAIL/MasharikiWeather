@@ -7,8 +7,9 @@ The extraction layer in `masharikiweather/extract/apis/` provides data pipelines
 > 2. **Step 2: Data Extraction Pipelines** (This guide)
 > 3. **Step 3: Dataset Ingestion & Data Interface** ([dataset_user_guide.md](dataset_user_guide.md))
 > 4. **Step 4: System Architecture & Physical Standards** ([architecture.md](architecture.md))
+> 5. **Step 5: Adding a New Extractor and Dagster Composition** ([extensibility_and_dagster.md](extensibility_and_dagster.md))
 >
-> **Why Extraction Comes First:** MasharikiWeather is an offline-first dataset engine. Before you instantiate `MasharikiWeatherDataset(root_dir=DATA_DIR, ...)` in Step 3 to query observation matrices or construct ML graphs, the raw observation files and gridded products must first be extracted into your target directory (`DATA_DIR`). This guide covers the extraction workflows for all supported providers.
+> **Why Extraction Comes First:** MasharikiWeather is an offline-first dataset engine. Before you instantiate `MasharikiWeatherDataset(root_dir=DATA_DIR, ...)` in Step 3 to query observation matrices or construct ML graphs, the raw observation files and gridded products must first be extracted into your target directory (`DATA_DIR`). This guide covers the extraction workflows for all 13 built-in providers registered in `SourceRegistry`.
 
 ---
 
@@ -49,7 +50,8 @@ The extraction layer in `masharikiweather/extract/apis/` provides data pipelines
 External meteorological APIs impose fixed rate limits and connection caps. The extraction layer handles these transparently:
 
 * **Configurable TAHMO Concurrency, Retry Timing & SSL Verification:**
-  TAHMO DataHub legacy endpoints are protected by bounded thread concurrency and configurable retry policies. The default extraction concurrency is `max_workers=4`, backed by an HTTP connection pool (`HTTPAdapter(pool_connections=8, pool_maxsize=8)`), thread-local sessions, and inter-request pacing delays. When HTTP or network failures occur, `TAHMOExtractor` waits `retry_delay=120.0` seconds before retrying (configurable via `retry_delay` or `TAHMO_RETRY_DELAY`, with attempt count tuned via `retries` or `TAHMO_RETRIES`). If the upstream server encounters TLS certificate expiration, certificate verification can be bypassed safely during maintenance windows via `verify_ssl=False` or `TAHMO_VERIFY_SSL=false`. Concurrency can be tuned via `max_workers` in `TAHMOExtractor`, `pull_station_data()`, or `pull_weather_data()`: TAHMO is capped at 16 workers and GHCN at 24 workers to prevent server saturation, while high-throughput sources such as IMERG can scale beyond 16.
+  TAHMO DataHub legacy endpoints are protected by bounded thread concurrency and configurable retry policies. The default extraction concurrency is `max_workers=4`, backed by an HTTP connection pool (`HTTPAdapter(pool_connections=8, pool_maxsize=8)`), thread-local sessions, and inter-request pacing delays. When HTTP or network failures occur, `TAHMOExtractor` waits `retry_delay=120.0` seconds before retrying (configurable via `retry_delay` or `TAHMO_RETRY_DELAY`, with attempt count tuned via `retries` or `TAHMO_RETRIES`). If the upstream server encounters TLS certificate expiration, certificate verification can be bypassed safely during maintenance windows via `verify_ssl=False` or `TAHMO_VERIFY_SSL=false`. Concurrency can be tuned via `max_workers` in `TAHMOExtractor.extract(...)`, `extract_stations()`, or `pull_weather_data()`: TAHMO is capped at 16 workers and GHCN at 24 workers to prevent server saturation, while high-throughput sources such as IMERG can scale beyond 16.
+* **Canonical Spatial Bounds & Physical Units:** All extractors accept `SpatialBoundingBox(lat_min, lat_max, lon_min, lon_max)` or the canonical sequence `[lat_min, lon_min, lat_max, lon_max]` in WGS 84 (EPSG:4326). Harmonized outputs use canonical physical units: `degC` for air/dewpoint temperatures, `mm` for accumulated precipitation, and `Pa` for atmospheric pressure.
 * **Copernicus CDS Concurrency & Adaptive Chunking:**
   ECMWF CDS limits simultaneous user requests. In NetCDF4 download mode (`data_format="netcdf4"`), queries start at a maximum 5-day interval. If the server rejects the query due to size limits or request timeouts, MasharikiWeather catches the error, logs a notice, and automatically downsizes the chunk size (4 days, 3 days, down to 1 day).
 * **NASA Earthdata Non-Interactive Authentication:**
@@ -171,22 +173,25 @@ UserWarning: Variable 'temperature' is not provided by source 'imerg'.
 Available variables: ['precipitation', 'precipitation_amount', 'precipitationcal', 'total_precipitation'].
 ```
 
-### Supported Variable Inventory by Source
+### Supported Variable Inventory by Built-In Source
 
-| Source Key | Supported Physical Parameters |
-|---|---|
-| `imerg` | `precipitationcal`, `precipitation_amount`, `precip`, `total_precipitation`, `precipitation`, `probabilityliquidprecipitation` |
-| `chirps` | `precip`, `precipitation`, `precipitation_amount`, `total_precipitation` |
-| `tamsat` | `rfe`, `rfe_filled`, `precipitation`, `precipitation_amount`, `soil_moisture` |
-| `era5` | All surface, wave, and pressure level variables listed in the Cross-Reference Matrix |
-| `cams` | `pm2_5`, `pm10`, `dust`, `ozone`, `nitrogen_dioxide`, `sulphur_dioxide`, `carbon_monoxide` |
-| `merra2` | `T2M`, `U10M`, `V10M`, `PRECTOTCORR`, `PS`, `SLP`, `QV2M`, `AODANA` |
-| `open_meteo` | `temperature_2m`, `relative_humidity_2m`, `dew_point_2m`, `precipitation`, `surface_pressure`, `wind_speed_10m`, `wind_direction_10m`, `shortwave_radiation` |
-| `nasa_power` | `T2M`, `T2MDEW`, `RH2M`, `PRECTOTCORR`, `WS10M`, `WD10M`, `PS`, `ALLSKY_SFC_SW_DWN` |
-| `pvgis` | `Gb(i)` (direct irradiance), `Gd(i)` (diffuse irradiance), `T2m`, `WS10m` |
-| `sarah3` | `SIS` (surface incoming shortwave), `SID` (surface incoming direct), `DNI` (direct normal irradiance) |
-| `landsaf` | `LST` (land surface temperature), `DSSF` (downwelling surface shortwave flux), `FVC` (fractional vegetation cover) |
-| `tropomi` | `nitrogendioxide_tropospheric_column`, `carbonmonoxide_total_column`, `ozone_total_column` |
+All 13 built-in sources are registered in `SourceRegistry` (additional sources such as CHIRPS or TAMSAT can be plugged in via `@register_source` as described in [Step 5](extensibility_and_dagster.md)). Point reanalysis and satellite extractors can be instantiated directly via their canonical classes (`CAMS`, `MERRA2`, `OpenMeteo`, `NASAPower`, `PVGIS`, `SARAH3`, `LANDSAF`, `TROPOMI`) or dynamically via `SourceRegistry.create_extractor(source, ...)`.
+
+| Source Key | Canonical Class | Supported Physical Parameters |
+|---|---|---|
+| `tahmo` | `TAHMOExtractor` | Complete 33-variable TAHMO catalog (`2m_temperature`, `total_precipitation`, `surface_pressure`, `relative_humidity`, `surface_downwelling_shortwave_flux`, etc.) |
+| `ghcn` | `GHCNExtractor` | `2m_temperature`, `2m_temperature_max`, `2m_temperature_min`, `total_precipitation`, `wind_speed`, `surface_pressure`, `relative_humidity` |
+| `cds_insitu` | `CDSInSituExtractor` | `2m_temperature`, `2m_dewpoint_temperature`, `total_precipitation`, `surface_pressure`, `mean_sea_level_pressure`, `relative_humidity`, `wind_speed` |
+| `era5` | `ERA5Extractor` | All surface, wave, and pressure level variables listed in the Cross-Reference Matrix |
+| `imerg` | `IMERGExtractor` | `total_precipitation`, `precipitation_rate`, `uncalibrated_precipitation`, `high_quality_precipitation`, `precipitation_error`, `probability_liquid_precipitation` |
+| `cams` | `CAMS` | `aerosol_optical_depth`, `dust`, `pm2_5`, `pm10`, `nitrogen_dioxide`, `ozone`, `sulphur_dioxide`, `carbon_monoxide` (Copernicus Atmosphere Monitoring Service) |
+| `merra2` | `MERRA2` | `2m_temperature`, `10m_u_component_of_wind`, `10m_v_component_of_wind`, `total_precipitation`, `surface_pressure`, `mean_sea_level_pressure`, `specific_humidity`, `aerosol_optical_depth` |
+| `open_meteo` | `OpenMeteo` | `2m_temperature`, `relative_humidity`, `2m_dewpoint_temperature`, `total_precipitation`, `surface_pressure`, `wind_speed`, `wind_direction`, `surface_downwelling_shortwave_flux` (Open-Meteo) |
+| `nasa_power` | `NASAPower` | `2m_temperature`, `2m_dewpoint_temperature`, `relative_humidity`, `total_precipitation`, `wind_speed`, `wind_direction`, `surface_pressure`, `surface_downwelling_shortwave_flux` |
+| `pvgis` | `PVGIS` | `surface_downwelling_shortwave_flux`, `direct_normal_irradiance`, `diffuse_horizontal_irradiance`, `2m_temperature`, `wind_speed` |
+| `sarah3` | `SARAH3` | `surface_downwelling_shortwave_flux`, `direct_normal_irradiance`, `direct_horizontal_irradiance` (EUMETSAT CM SAF SARAH-3) |
+| `landsaf` | `LANDSAF` | `skin_temperature`, `surface_downwelling_shortwave_flux`, `surface_albedo`, `fractional_vegetation_cover` |
+| `tropomi` | `TROPOMI` | `nitrogen_dioxide`, `carbon_monoxide`, `ozone`, `sulphur_dioxide`, `methane` |
 
 ---
 
@@ -209,58 +214,102 @@ ds_era5 = extract_gridded(
 )
 ```
 
-### 2. Direct Backend Selection
+### 2. Direct Backend Selection via `ERA5Extractor.extract(...)`
+
+All ERA5 backends are accessed through the single canonical `ERA5Extractor.extract(...)` method (or via `extract_gridded(source="era5", ...)`). The default legacy CDS download format is `data_format="netcdf4"`.
 
 ```python
+from masharikiweather.extract.apis.base import SpatialBoundingBox
+from masharikiweather.extract.apis.era5 import ERA5Extractor
+
+ea_bbox = SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42.0)
+era5 = ERA5Extractor(output_dir="./mashariki_data/gridded/era5")
+
 # Force Google Cloud ARCO extraction
-ds_google = extract_gridded(
-    source="era5",
+ds_google = era5.extract(
     start_date="2023-01-01",
     end_date="2023-01-07",
+    bbox=ea_bbox,
     variables=["2m_temperature", "total_precipitation"],
     use_google_arco=True,
-    output_dir="./mashariki_data/gridded/era5_google",
+    save_zarr=False,
 )
 
-# Force Copernicus CDS Legacy API with NetCDF4 format and adaptive chunking
-ds_cds = extract_gridded(
-    source="era5",
+# Force Copernicus CDS Legacy API with NetCDF4 default format and adaptive chunking
+ds_cds = era5.extract(
     start_date="2023-01-01",
     end_date="2023-01-07",
+    bbox=ea_bbox,
     variables=["2m_temperature", "total_precipitation"],
     use_legacy=True,
     data_format="netcdf4",
     chunk_days=5,
-    output_dir="./mashariki_data/gridded/era5_cds",
+    save_zarr=False,
 )
 
 # Force Copernicus CDS CADL ARCO via obstore
-ds_arco = extract_gridded(
-    source="era5",
+ds_arco = era5.extract(
     start_date="2023-01-01",
     end_date="2023-01-07",
+    bbox=ea_bbox,
     variables=["2m_temperature", "total_precipitation"],
     use_cds_arco=True,
     chunking="geo",
-    output_dir="./mashariki_data/gridded/era5_cadl",
+    save_zarr=False,
 )
 ```
 
 ### 3. TAHMO Extraction with Server-Respecting Concurrency
 
 ```python
-from masharikiweather.dataset import pull_station_data
+from masharikiweather import extract_stations
+from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX
+from masharikiweather.extract.apis.tahmo import TAHMOExtractor
 
-# Extract TAHMO observations using safe thread concurrency (default 4 workers)
-tahmo_files = pull_station_data(
+# Option A: Canonical top-level station extractor (default 4 workers, capped at 16)
+tahmo_files = extract_stations(
     source="tahmo",
-    years=[2023],
+    start_date="2023-01-01",
+    end_date="2023-12-31",
+    bbox=EAST_AFRICA_BBOX,
     variables=["2m_temperature", "total_precipitation", "relative_humidity"],
-    output_dir="./mashariki_data",
+    output_dir="./mashariki_data/obs/tahmo",
+)
+
+# Option B: Direct single-station or subset extraction via TAHMOExtractor.extract(...)
+tahmo = TAHMOExtractor(output_dir="./mashariki_data/obs/tahmo")
+station_frames = tahmo.extract(
+    start_date="2023-01-01",
+    end_date="2023-01-07",
+    stations=["TA00001"],
+    save_parquet=False,
 )
 ```
 
-### 4. NASA IMERG Satellite Precipitation
+### 4. Point Reanalysis and Satellite Sources (`SourceRegistry` & Canonical Classes)
+
+Instantiate auxiliary reanalysis and satellite sources via `SourceRegistry.create_extractor(...)` or their canonical classes (`CAMS`, `MERRA2`, `OpenMeteo`, `NASAPower`, `PVGIS`, `SARAH3`, `LANDSAF`, `TROPOMI`):
+
+```python
+from masharikiweather.extract.apis.reanalysis import CAMS, OpenMeteo
+from masharikiweather.extract.apis.registry import SourceRegistry
+from masharikiweather.extract.apis.satellite import NASAPower, SARAH3
+
+# Direct canonical class instantiation
+om = OpenMeteo(cache_dir="./mashariki_data/cache/open_meteo")
+df_om = om.extract(
+    lat=-1.286,
+    lon=36.817,
+    start_date="2023-01-01",
+    end_date="2023-01-07",
+    variables=["2m_temperature", "total_precipitation"],
+)
+
+# Dynamic instantiation via SourceRegistry
+power = SourceRegistry.create_extractor("nasa_power", cache_dir="./mashariki_data/cache/nasa_power")
+```
+
+### 5. NASA IMERG Satellite Precipitation
 
 ```python
 # Automatic transition between Final Run (< Nov 2025) and Late Run (>= Nov 2025)
@@ -268,13 +317,13 @@ ds_imerg = extract_gridded(
     source="imerg",
     start_date="2023-01-01",
     end_date="2023-01-02",
-    bbox=[-5.0, 33.0, 5.0, 42.0],
+    bbox=[-5.0, 33.0, 5.0, 42.0],  # Canonical [lat_min, lon_min, lat_max, lon_max]
     output_dir="./mashariki_data/gridded/imerg",
     save_zarr=True,
 )
 ```
 
-### 5. Combined In-Situ and Reanalysis Extraction
+### 6. Combined In-Situ and Reanalysis Extraction
 
 ```python
 from masharikiweather.dataset import pull_weather_data

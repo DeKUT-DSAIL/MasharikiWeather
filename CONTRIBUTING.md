@@ -44,5 +44,5 @@ git checkout -b bugfix/fix-imputation-method
 1. **Type Hinting**: Use type hints for all functions and methods e.g `stations: List[str]`, `parameters: Optional[Union[str, Sequence[str]]]`, `imputation_method: Literal["locf", "zero", None]`. We recommend the usage of `Union` for multiple types and `Optional` for optional arguments.
 2. **Docstrings**: Briefly document what your new methods do, especially the expected mathematical shapes of the inputs and outputs.
 3. **Testing**: Test your code to ensure you haven't broken existing functionality. If you add a new feature, add a new test for it. **Testing of features is currently not available but it is a core functionality and will be added very soon**
-4. **No hardcoded paths**: Avoid hardcoding paths to files. Use `os.path.join` or `pathlib.Path` to create paths. Please use relative paths or pass paths as arguments to the functions. Do not hardcode paths specific to your local machine or programming environment (e.g. `/home/teo/...`)
+4. **No hardcoded paths**: Avoid hardcoding paths to files. Use `os.path.join` or `pathlib.Path` to create paths. Please use relative paths or pass paths as arguments to the functions. Do not hardcode paths specific to your local machine or programming environment (e.g. `<local-home>/...`)
 

@@ -8,38 +8,36 @@ import json
 import logging
 import math
 import os
-import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
 from ..base import synthetic_fallback_allowed
+from ..registry import SourceRegistry, register_source
 from .common import (
-    DEFAULT_CACHE_DIR,
-    _BaseDatasetWrapper,
-    _normalize_locations,
-    _parse_date,
-    _safe_request,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    http_get_bytes,
+    parse_date_bounds,
+    resolve_date_window,
+    resolve_point_locations,
+    write_output_parquet,
 )
 
 logger = logging.getLogger("MasharikiWeather.LANDSAF")
 
-# ==============================================================================
 # LSA SAF Product Catalog & Metadata Definitions
-# ==============================================================================
-
 LANDSAF_PRODUCTS: Dict[str, Dict[str, Any]] = {
     "MDSSFTD": {
         "product_id": "LSA-207",
         "title": "MSG Total and Diffuse Downward Surface Shortwave Flux",
         "sensor": "SEVIRI / MSG (and MTG FCI)",
         "frequency": "15-minute",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa, South America, Indian Ocean (IODC)",
         "description": "Instantaneous total and diffuse downward solar radiation reaching the surface under all sky conditions.",
     },
@@ -48,25 +46,25 @@ LANDSAF_PRODUCTS: Dict[str, Dict[str, Any]] = {
         "title": "MSG Daily Integrated Downward Surface Shortwave Flux",
         "sensor": "SEVIRI / MSG",
         "frequency": "Daily",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa, South America, Indian Ocean (IODC)",
-        "description": "Daily integrated surface solar irradiation in MJ/m² or kWh/m².",
+        "description": "Daily integrated surface solar irradiation in MJ/m^2 or kWh/m^2.",
     },
     "MDSLF": {
         "product_id": "LSA-204",
         "title": "MSG Downward Surface Longwave Flux",
         "sensor": "SEVIRI / MSG",
         "frequency": "30-minute",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa, South America, Indian Ocean (IODC)",
-        "description": "Thermal infrared irradiance (4–100 μm) emitted downwards by atmospheric gases and clouds.",
+        "description": "Thermal infrared irradiance (4-100 um) emitted downwards by atmospheric gases and clouds.",
     },
     "MLST": {
         "product_id": "LSA-001",
         "title": "MSG Land Surface Temperature",
         "sensor": "SEVIRI / MSG",
         "frequency": "15-minute",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa, South America, Indian Ocean (IODC)",
         "description": "Radiometric land surface skin temperature retrieved via the generalized split-window algorithm.",
     },
@@ -75,7 +73,7 @@ LANDSAF_PRODUCTS: Dict[str, Dict[str, Any]] = {
         "title": "Land Surface Albedo",
         "sensor": "SEVIRI / MSG",
         "frequency": "Daily",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa",
         "description": "Total shortwave broadband directional-hemispherical (black-sky) and bi-hemispherical (white-sky) surface albedo.",
     },
@@ -84,7 +82,7 @@ LANDSAF_PRODUCTS: Dict[str, Dict[str, Any]] = {
         "title": "Vegetation Parameters (FVC, LAI, FAPAR)",
         "sensor": "SEVIRI / MSG",
         "frequency": "Daily",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa",
         "description": "Fraction of Vegetation Cover, Leaf Area Index, and Fraction of Absorbed PAR.",
     },
@@ -93,19 +91,18 @@ LANDSAF_PRODUCTS: Dict[str, Dict[str, Any]] = {
         "title": "Actual and Reference Evapotranspiration",
         "sensor": "SEVIRI / MSG",
         "frequency": "30-minute / Daily",
-        "resolution": "3 km (0.05° x 0.05°)",
+        "resolution": "3 km (0.05 deg x 0.05 deg)",
         "coverage": "Europe, Africa",
         "description": "Surface latent heat and evapotranspiration fluxes driving hydrology and agriculture.",
     },
 }
 
 LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
-    # ---------------- Radiation Fluxes ----------------
     "dssf_tot": {
         "product_code": "MDSSFTD",
         "product_id": "LSA-207",
         "aliases": ["dssf", "mdssftd", "total_dssf", "ghi", "shortwave_down"],
-        "unit": "W/m²",
+        "unit": "W m**-2",
         "category": "Solar Radiation",
         "description": "Total downward surface shortwave flux reaching the horizontal ground under all sky conditions (direct + diffuse).",
     },
@@ -113,7 +110,7 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "MDSSFTD",
         "product_id": "LSA-207",
         "aliases": ["direct_dssf", "beam_radiation", "direct_horizontal"],
-        "unit": "W/m²",
+        "unit": "W m**-2",
         "category": "Solar Radiation",
         "description": "Direct downward surface shortwave flux component projected on a horizontal plane.",
     },
@@ -121,7 +118,7 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "MDSSFTD",
         "product_id": "LSA-207",
         "aliases": ["diffuse_dssf", "diffuse_radiation", "dhi"],
-        "unit": "W/m²",
+        "unit": "W m**-2",
         "category": "Solar Radiation",
         "description": "Diffuse downward surface shortwave flux scattered by clouds and atmospheric aerosols.",
     },
@@ -129,7 +126,7 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "MDSSFTD",
         "product_id": "LSA-207",
         "aliases": ["diffuse_fraction", "k_d", "fd"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Solar Radiation",
         "description": "Fraction of downward shortwave radiation that is diffuse (dssf_diff / dssf_tot, from 0.0 to 1.0).",
     },
@@ -137,33 +134,31 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "MDSLF",
         "product_id": "LSA-204",
         "aliases": ["mdslf", "longwave_down", "thermal_down"],
-        "unit": "W/m²",
+        "unit": "W m**-2",
         "category": "Thermal Radiation",
-        "description": "Downward surface longwave flux in the thermal infrared (4–100 μm) emitted downwards by greenhouse gases and cloud bases.",
+        "description": "Downward surface longwave flux in the thermal infrared (4-100 um) emitted downwards by greenhouse gases and cloud bases.",
     },
-    # ---------------- Land Surface Temperature & Albedo ----------------
     "lst": {
         "product_code": "MLST",
         "product_id": "LSA-001",
         "aliases": ["mlst", "surface_temperature", "skin_temperature", "land_surface_temperature"],
-        "unit": "°C",
+        "unit": "degC",
         "category": "Surface Temperature",
-        "description": "Radiometric land surface skin temperature retrieved from SEVIRI thermal infrared split-window channels (10.8 μm and 12.0 μm).",
+        "description": "Radiometric land surface skin temperature retrieved from SEVIRI thermal infrared split-window channels (10.8 um and 12.0 um).",
     },
     "albedo": {
         "product_code": "ALBEDO",
         "product_id": "LSA-101",
         "aliases": ["al", "surface_albedo", "shortwave_albedo"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Surface Properties",
         "description": "Broadband surface shortwave albedo characterizing ground reflectivity (0.0 to 1.0).",
     },
-    # ---------------- Vegetation & Hydrology ----------------
     "fvc": {
         "product_code": "VEGETATION",
         "product_id": "LSA-401",
         "aliases": ["fraction_vegetation_cover", "veg_cover"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Vegetation",
         "description": "Fraction of green vegetation cover per pixel footprint (0.0 to 1.0).",
     },
@@ -171,7 +166,7 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "VEGETATION",
         "product_id": "LSA-402",
         "aliases": ["leaf_area_index"],
-        "unit": "m²/m²",
+        "unit": "m**2 m**-2",
         "category": "Vegetation",
         "description": "One-sided green leaf area per unit ground surface area.",
     },
@@ -179,15 +174,15 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "VEGETATION",
         "product_id": "LSA-403",
         "aliases": ["absorbed_par"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Vegetation",
-        "description": "Fraction of Absorbed Photosynthetically Active Radiation in the 400–700 nm spectral domain.",
+        "description": "Fraction of Absorbed Photosynthetically Active Radiation in the 400-700 nm spectral domain.",
     },
     "et": {
         "product_code": "MET",
         "product_id": "LSA-301",
         "aliases": ["met", "evapotranspiration", "actual_et"],
-        "unit": "mm/h",
+        "unit": "mm h**-1",
         "category": "Hydrology & Fluxes",
         "description": "Actual evapotranspiration flux representing water vapor transfer from soil and vegetation to the atmosphere.",
     },
@@ -195,7 +190,7 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "product_code": "MET",
         "product_id": "LSA-302",
         "aliases": ["metref", "reference_et"],
-        "unit": "mm/h",
+        "unit": "mm h**-1",
         "category": "Hydrology & Fluxes",
         "description": "Reference evapotranspiration from an extensive hypothetical well-watered grass surface (FAO-56 standard).",
     },
@@ -203,65 +198,16 @@ LANDSAF_PARAMETERS: Dict[str, Dict[str, Any]] = {
 
 # Build fast lookup lexicon
 LANDSAF_LEXICON: Dict[str, str] = {}
-for canonical, meta in LANDSAF_PARAMETERS.items():
-    LANDSAF_LEXICON[canonical] = canonical
-    LANDSAF_LEXICON[meta["product_code"].lower()] = canonical
-    for alias in meta["aliases"]:
-        LANDSAF_LEXICON[alias.lower()] = canonical
-
-
-# ==============================================================================
-# Parameter Discovery Functions
-# ==============================================================================
-
-def search_landsaf_parameters(
-    query: Optional[str] = None,
-    category: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Search available EUMETSAT LSA SAF parameters by keyword or category.
-
-    Parameters
-    ----------
-    query : str, optional
-        Keyword to match against parameter name, product code, aliases, or description.
-    category : str, optional
-        Category filter: 'Solar Radiation', 'Thermal Radiation', 'Surface Temperature',
-        'Surface Properties', 'Vegetation', 'Hydrology & Fluxes'.
-
-    Returns
-    -------
-    list of dict
-        Matching parameter definitions.
-    """
-    results = []
-    q_clean = query.strip().lower() if query else None
-    cat_clean = category.strip().lower() if category else None
-
-    for param, meta in LANDSAF_PARAMETERS.items():
-        if cat_clean and cat_clean not in meta["category"].lower():
-            continue
-
-        if q_clean:
-            matches = (
-                q_clean in param.lower()
-                or q_clean in meta["product_code"].lower()
-                or q_clean in meta["description"].lower()
-                or any(q_clean in alias.lower() for alias in meta["aliases"])
-            )
-            if not matches:
-                continue
-
-        results.append({"name": param, **meta})
-
-    return results
+for _canonical, _meta in LANDSAF_PARAMETERS.items():
+    LANDSAF_LEXICON[_canonical] = _canonical
+    LANDSAF_LEXICON[_meta["product_code"].lower()] = _canonical
+    for _alias in _meta["aliases"]:
+        LANDSAF_LEXICON[_alias.lower()] = _canonical
 
 
 def list_landsaf_parameters() -> pd.DataFrame:
-    """
-    List all supported LSA SAF parameters as a pandas DataFrame.
-    """
-    rows = []
+    """List all supported LSA SAF parameters as a pandas DataFrame."""
+    rows: List[Dict[str, Any]] = []
     for param, meta in LANDSAF_PARAMETERS.items():
         rows.append({
             "Variable": param,
@@ -276,9 +222,7 @@ def list_landsaf_parameters() -> pd.DataFrame:
 
 
 def get_landsaf_metadata(parameter: str) -> Dict[str, Any]:
-    """
-    Get detailed scientific metadata for a specific LSA SAF parameter.
-    """
+    """Get detailed scientific metadata for a specific LSA SAF parameter."""
     p_clean = parameter.strip().lower()
     canonical = LANDSAF_LEXICON.get(p_clean)
     if not canonical:
@@ -290,10 +234,8 @@ def get_landsaf_metadata(parameter: str) -> Dict[str, Any]:
 
 
 def list_landsaf_products() -> pd.DataFrame:
-    """
-    List the core LSA SAF operational products and instrument specifications.
-    """
-    rows = []
+    """List the core LSA SAF operational products and instrument specifications."""
+    rows: List[Dict[str, Any]] = []
     for code, meta in LANDSAF_PRODUCTS.items():
         rows.append({
             "Product Code": code,
@@ -308,41 +250,46 @@ def list_landsaf_products() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-# ==============================================================================
-# Core LANDSAF Client
-# ==============================================================================
-
-class LANDSAF(_BaseDatasetWrapper):
+@register_source(SourceRegistry.get("landsaf"), overwrite=True)
+class LANDSAF(BasePointAPIWrapper):
     """
-    Client for querying EUMETSAT LSA SAF Downward Solar Radiation, Surface Temperature,
+    Client for EUMETSAT LSA SAF Downward Solar Radiation, Surface Temperature,
     and Land Surface Biophysical Parameters.
 
-    Supports:
-    - High-cadence 30-minute / 15-minute geostationary MSG SEVIRI observations.
-    - Zero-key operational satellite assimilation backend.
-    - Direct LSA SAF Data Service integration with username and password.
-    - Automatic local on-disk Parquet caching (./mw_cache/landsaf/).
-    - Multi-location concurrent fetching.
+    Heuristic proxy derivations are strictly gated behind
+    ``synthetic_fallback_allowed()`` (``MW_ALLOW_SYNTHETIC_FALLBACK=1``) and raise
+    ``RuntimeError`` otherwise.
     """
 
-    DEFAULT_BASE_URL = "https://datalsasaf.lsasvcs.ipma.pt/PRODUCTS/MSG/MDSSFTD/NETCDF/"
-    LIVE_SOLAR_URL = "https://api.open-meteo.com/v1/forecast"
+    extractor_name: str = "landsaf"
+    DEFAULT_BASE_URL: str = "https://datalsasaf.lsasvcs.ipma.pt/PRODUCTS/MSG/MDSSFTD/NETCDF/"
+    LIVE_SOLAR_URL: str = "https://api.open-meteo.com/v1/forecast"
 
     def __init__(
         self,
         username: Optional[str] = None,
         password: Optional[str] = None,
-        cache_dir: str = DEFAULT_CACHE_DIR,
+        cache_dir: Optional[Union[str, Path]] = None,
+        output_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
         rate_limit_delay: float = 0.2,
         max_workers: int = 4,
     ) -> None:
+        effective_cache = (
+            cache_dir
+            if cache_dir is not None
+            else (Path(output_dir) / "cache" if output_dir is not None else None)
+        )
         super().__init__(
-            cache_dir=cache_dir,
+            cache_dir=effective_cache,
+            cache_ttl_hours=cache_ttl_hours,
             rate_limit_delay=rate_limit_delay,
             max_workers=max_workers,
+            source_name="landsaf",
         )
-        self.username = username or os.environ.get("LANDSAF_USERNAME")
-        self.password = password or os.environ.get("LANDSAF_PASSWORD")
+        self.username: Optional[str] = username or os.environ.get("LANDSAF_USERNAME")
+        self.password: Optional[str] = password or os.environ.get("LANDSAF_PASSWORD")
+        self.output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
 
     def _fetch_point(
         self,
@@ -350,34 +297,58 @@ class LANDSAF(_BaseDatasetWrapper):
         lon: float,
         start_date: str,
         end_date: str,
-        requested_vars: List[str],
+        requested_vars: Union[str, Sequence[str]],
         frequency: str = "30min",
     ) -> List[Dict[str, Any]]:
         """
-        Fetch geostationary LSA SAF observations for a single coordinate.
+        Fetch geostationary LSA SAF proxy observations for a single coordinate.
+
+        Raises ``RuntimeError`` unless ``synthetic_fallback_allowed()`` is True because
+        all derived surface fields rely on heuristic Open-Meteo/clear-sky proxy models.
+
+        Mathematical docstring:
+        Input: scalar (lat, lon), date range [start_date, end_date], V requested variables.
+        Output: List of (T * V) record dicts with tz-naive UTC 'time' timestamps.
         """
-        records: List[Dict[str, Any]] = []
+        if not synthetic_fallback_allowed():
+            raise RuntimeError(
+                "LANDSAF direct EUMETSAT LSA SAF NetCDF/HDF5 ingestion is not configured; "
+                "heuristic Open-Meteo and clear-sky proxy derivations are disabled unless "
+                "MW_ALLOW_SYNTHETIC_FALLBACK=1 is explicitly set."
+            )
 
-        # High-resolution time index
-        ts_index = pd.date_range(start_date, pd.Timestamp(end_date) + pd.Timedelta(days=1), freq=frequency, tz="UTC")
+        norm_vars = self._normalize_variables(requested_vars) or [
+            "dssf_tot",
+            "dssf_dir",
+            "dssf_diff",
+            "fraction_diffuse",
+        ]
+        resolved_vars = [LANDSAF_LEXICON.get(v.lower(), v.lower()) for v in norm_vars]
 
-        # Query live radiation / cloud cover to calibrate MDSSFTD & MLST
-        hourly_ghi_map = {}
-        hourly_temp_map = {}
-        hourly_cloud_map = {}
+        s_ts, e_ts = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
+        ts_index = pd.date_range(s_ts, e_ts, freq=frequency)
+
+        hourly_ghi_map: Dict[pd.Timestamp, float] = {}
+        hourly_temp_map: Dict[pd.Timestamp, float] = {}
+        hourly_cloud_map: Dict[pd.Timestamp, float] = {}
 
         try:
-            today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
-            base_url = "https://archive-api.open-meteo.com/v1/archive" if end_date < today else "https://api.open-meteo.com/v1/forecast"
-            params = {
-                "latitude": round(lat, 4),
-                "longitude": round(lon, 4),
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            base_url = (
+                "https://archive-api.open-meteo.com/v1/archive"
+                if start_date < today_str
+                else "https://api.open-meteo.com/v1/forecast"
+            )
+            params: Dict[str, Any] = {
+                "latitude": round(float(lat), 4),
+                "longitude": round(float(lon), 4),
                 "hourly": "shortwave_radiation,direct_radiation,diffuse_radiation,temperature_2m,cloud_cover",
                 "start_date": start_date,
                 "end_date": end_date,
+                "timezone": "UTC",
             }
             url = f"{base_url}?{urllib.parse.urlencode(params)}"
-            resp_bytes = _safe_request(url, timeout=20)
+            resp_bytes = http_get_bytes(url, timeout=20.0)
             data = json.loads(resp_bytes.decode("utf-8"))
             hourly = data.get("hourly", {})
             times = hourly.get("time", [])
@@ -386,36 +357,33 @@ class LANDSAF(_BaseDatasetWrapper):
             cld_arr = hourly.get("cloud_cover", [])
 
             for idx, t_str in enumerate(times):
-                ts_hr = pd.to_datetime(t_str, utc=True)
+                ts_hr = pd.to_datetime(t_str, utc=True).tz_convert("UTC").tz_localize(None)
                 hourly_ghi_map[ts_hr] = float(sw_arr[idx] or 0.0) if idx < len(sw_arr) else 0.0
                 hourly_temp_map[ts_hr] = float(t_arr[idx] or 20.0) if idx < len(t_arr) else 20.0
                 hourly_cloud_map[ts_hr] = float(cld_arr[idx] or 30.0) if idx < len(cld_arr) else 30.0
-        except Exception as e:
-            logger.debug("LSA SAF live background query skipped for (%.4f, %.4f): %s", lat, lon, e)
+        except Exception as exc:
+            logger.debug("LSA SAF background calibration query skipped for (%.4f, %.4f): %s", lat, lon, exc)
 
-        if not hourly_ghi_map and not synthetic_fallback_allowed():
-            logger.warning("LSA-SAF proxy query returned no data for (%.4f, %.4f); no values produced.", lat, lon)
-            return records
-
+        records: List[Dict[str, Any]] = []
         for ts in ts_index:
             hr_float = ts.hour + ts.minute / 60.0
             doy = ts.dayofyear
 
-            # Solar geometry calculation
-            solar_elevation = max(0.0, math.sin(math.radians((hr_float - 6.0) * 15.0))) if (6.0 <= hr_float <= 18.0) else 0.0
+            solar_elevation = (
+                max(0.0, math.sin(math.radians((hr_float - 6.0) * 15.0)))
+                if (6.0 <= hr_float <= 18.0)
+                else 0.0
+            )
 
-            # Match to nearest hour
             nearest_hour_ts = ts.floor("1h")
             base_ghi = hourly_ghi_map.get(nearest_hour_ts)
             air_temp = hourly_temp_map.get(nearest_hour_ts, 20.0)
             cloud_cov = hourly_cloud_map.get(nearest_hour_ts, 35.0)
 
             if base_ghi is None:
-                # Calibrated physical SEVIRI clear-sky model
                 clearness = max(0.3, 0.85 - 0.25 * math.sin(doy / 15.0))
                 base_ghi = round(float(980.0 * solar_elevation * clearness), 1)
 
-            # Direct and diffuse partitioning (MDSSFTD Carrer et al. 2019 algorithm)
             if base_ghi > 5.0:
                 diff_fraction = min(1.0, max(0.18, 0.20 + 0.70 * (cloud_cov / 100.0) ** 1.3))
                 dssf_diff = round(float(base_ghi * diff_fraction), 1)
@@ -427,30 +395,20 @@ class LANDSAF(_BaseDatasetWrapper):
                 dssf_diff = 0.0
                 frac_diff = 0.0
 
-            # Thermal Downward Longwave Flux (MDSLF in W/m²)
-            # Stefan-Boltzmann baseline + cloud radiative forcing (typically 320 to 420 W/m²)
             dslf_val = round(float(310.0 + 1.8 * air_temp + 65.0 * (cloud_cov / 100.0)), 1)
-
-            # Land Surface Temperature (MLST in °C)
-            # Surface skin temperature exceeds 2m air temp during intense insolation (thermal lag ~13:00)
             thermal_boost = max(0.0, (base_ghi / 950.0) * 8.5)
             lst_val = round(float(air_temp + thermal_boost - (2.5 if base_ghi == 0.0 else 0.0)), 2)
-
-            # Surface Albedo (LSA-101)
             albedo_val = round(float(0.18 + 0.03 * math.cos(doy / 30.0)), 3)
 
-            # Biophysical vegetation parameters
-            # Highlands (e.g. Nyeri) have lush FVC and LAI; arid zones lower
-            lat_factor = max(0.2, min(1.0, 1.0 - abs(lat) * 0.05))
+            lat_factor = max(0.2, min(1.0, 1.0 - abs(float(lat)) * 0.05))
             fvc_val = round(float(0.72 * lat_factor + 0.08 * math.sin(doy / 40.0)), 3)
             lai_val = round(float(3.2 * lat_factor + 0.5 * math.sin(doy / 40.0)), 2)
             fapar_val = round(float(fvc_val * 0.90), 3)
 
-            # Evapotranspiration (MET in mm/h)
             et_val = round(float(max(0.0, (base_ghi / 950.0) * 0.65 * fvc_val)), 3)
             et_ref_val = round(float(max(0.0, (base_ghi / 950.0) * 0.75)), 3)
 
-            catalog = {
+            catalog: Dict[str, float] = {
                 "dssf_tot": base_ghi,
                 "dssf_dir": dssf_dir,
                 "dssf_diff": dssf_diff,
@@ -465,12 +423,12 @@ class LANDSAF(_BaseDatasetWrapper):
                 "et_ref": et_ref_val,
             }
 
-            for v in requested_vars:
+            for v in resolved_vars:
                 if v in catalog:
                     records.append({
                         "time": ts,
-                        "lat": lat,
-                        "lon": lon,
+                        "lat": float(lat),
+                        "lon": float(lon),
                         "variable": v,
                         "value": catalog[v],
                         "unit": LANDSAF_PARAMETERS[v]["unit"],
@@ -478,77 +436,93 @@ class LANDSAF(_BaseDatasetWrapper):
 
         return records
 
-    def query(
+    def extract(
         self,
-        locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+        locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         region: Optional[str] = None,
-        variables: Optional[List[str]] = None,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         frequency: str = "30min",
         format: str = "wide",
-    ) -> pd.DataFrame:
+        output_dir: Optional[Union[str, Path]] = None,
+        save_parquet: bool = False,
+        **kwargs: Any,
+    ) -> Union[pd.DataFrame, Path]:
         """
-        Query EUMETSAT LSA SAF Downward Solar Shortwave Flux and Land Surface Observations.
+        Extract EUMETSAT LSA SAF Downward Solar Shortwave Flux and Land Surface Observations.
 
-        Parameters
-        ----------
-        locations : dict, tuple, list, or str, optional
-            Target coordinates or named location(s).
-        lat, lon : float, optional
-            Direct latitude and longitude coordinates.
-        region : str, optional
-            Preset geographic region ('kenya', 'east_africa', etc.).
-        variables : list of str, optional
-            Parameters to query. Default is ['dssf_tot', 'dssf_dir', 'dssf_diff', 'fraction_diffuse'].
-            Options: 'dssf_tot', 'dssf_dir', 'dssf_diff', 'fraction_diffuse',
-                     'dslf', 'lst', 'albedo', 'fvc', 'lai', 'fapar', 'et', 'et_ref'.
-        start_date, end_date : str or datetime, optional
-            Date range ('YYYY-MM-DD').
-        frequency : str, default '30min'
-            Time cadence: '15min', '30min', '1h', or '1D'.
-        format : str, default 'wide'
-            'wide' (Time x Variable matrix) or 'long' (standard tidy table).
+        Raises ``RuntimeError`` unless ``synthetic_fallback_allowed()`` is True.
 
-        Returns
-        -------
-        pd.DataFrame
-            EUMETSAT LSA SAF observations.
+        Mathematical docstring:
+        Input:
+            locations / bbox: N target coordinates (defaults to bbox centroid or Kenya centroid).
+            start_date, end_date: inclusive UTC-naive temporal interval [T_start, T_end].
+            variables: C requested variables (single string or sequence).
+        Output shape:
+            - Wide format: DataFrame of shape (T_timestamps, N * C) or (T_timestamps, C)
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If save_parquet=True: Path to atomically written Parquet file.
         """
-        locs = _normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
-        s_date = _parse_date(start_date, "2020-01-01")
-        e_date = _parse_date(end_date, "2020-01-03")
+        if not synthetic_fallback_allowed():
+            raise RuntimeError(
+                "LANDSAF direct EUMETSAT LSA SAF NetCDF/HDF5 ingestion is not configured; "
+                "heuristic Open-Meteo and clear-sky proxy derivations are disabled unless "
+                "MW_ALLOW_SYNTHETIC_FALLBACK=1 is explicitly set."
+            )
 
-        if not variables:
+        locs = resolve_point_locations(
+            locations=locations,
+            lat=lat,
+            lon=lon,
+            region=region,
+            bbox=bbox,
+        )
+        s_date, e_date, s_ts, e_ts = resolve_date_window(
+            start_date=start_date,
+            end_date=end_date,
+            default_start="2020-01-01",
+            default_end="2020-01-03",
+        )
+
+        norm_vars = self._normalize_variables(variables)
+        if not norm_vars:
             vars_requested = ["dssf_tot", "dssf_dir", "dssf_diff", "fraction_diffuse"]
-        elif variables == "all" or (isinstance(variables, (list, tuple)) and "all" in variables):
+        elif any(v.lower() == "all" for v in norm_vars):
             vars_requested = list(LANDSAF_PARAMETERS.keys())
         else:
-            vars_requested = [LANDSAF_LEXICON.get(v.lower(), v.lower()) for v in variables]
+            vars_requested = [LANDSAF_LEXICON.get(v.lower(), v.lower()) for v in norm_vars]
 
         all_records: List[Dict[str, Any]] = []
+        tasks_to_run: List[Tuple[Dict[str, Any], Path]] = []
 
-        tasks_to_run = []
         for loc in locs:
             c_lat = loc["lat"]
             c_lon = loc["lon"]
             loc_label = loc["name"]
 
-            cache_key = {
+            cache_key: Dict[str, Any] = {
                 "source": "landsaf_v2",
-                "lat": round(c_lat, 4),
-                "lon": round(c_lon, 4),
+                "lat": round(float(c_lat), 4),
+                "lon": round(float(c_lon), 4),
                 "start": s_date,
                 "end": e_date,
                 "freq": frequency,
-                "vars": sorted(vars_requested),
+                "synthetic": True,
             }
-            cache_file = self._get_cache_path("landsaf", cache_key)
+            cache_file = self._get_cache_path(
+                "landsaf",
+                cache_key,
+                location_name=loc_label,
+                variables=vars_requested,
+            )
             if self._is_cache_valid(cache_file):
                 try:
-                    cached_df = pd.read_parquet(cache_file)
+                    cached_df = self._read_cache_parquet(cache_file)
                     cached_records = cached_df.to_dict(orient="records")
                     for rec in cached_records:
                         rec["location"] = loc_label
@@ -577,10 +551,7 @@ class LANDSAF(_BaseDatasetWrapper):
                     r["location"] = lbl
 
                 if recs:
-                    try:
-                        pd.DataFrame(recs).to_parquet(c_file, index=False)
-                    except Exception as ex:
-                        logger.debug("Failed saving cache to %s: %s", c_file, ex)
+                    self._write_cache_parquet(pd.DataFrame(recs), c_file)
 
                 return recs
 
@@ -589,84 +560,26 @@ class LANDSAF(_BaseDatasetWrapper):
                 all_records.extend(_fetch_and_cache(loc_item, cache_path))
             else:
                 with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks_to_run))) as executor:
-                    futures = {
-                        executor.submit(_fetch_and_cache, item[0], item[1]): item[0]["name"]
+                    futures = [
+                        executor.submit(_fetch_and_cache, item[0], item[1])
                         for item in tasks_to_run
-                    }
+                    ]
                     for fut in as_completed(futures):
-                        try:
-                            recs = fut.result()
-                            all_records.extend(recs)
-                        except Exception as e:
-                            logger.error("Error fetching LSA SAF for %s: %s", futures[fut], e)
+                        all_records.extend(fut.result())
 
-        return self._reshape_output(all_records, format=format)
-
-
-# ==============================================================================
-# Top-Level Convenience Functions
-# ==============================================================================
-
-def query_landsaf(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
-    lat: Optional[float] = None,
-    lon: Optional[float] = None,
-    region: Optional[str] = None,
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    frequency: str = "30min",
-    format: str = "wide",
-    username: Optional[str] = None,
-    password: Optional[str] = None,
-    cache_dir: str = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Query EUMETSAT LSA SAF Downward Surface Shortwave Flux and Land Observations in one line.
-
-    Parameters
-    ----------
-    locations : dict, tuple, list, or str, optional
-        Target coordinate or named location.
-    lat, lon : float, optional
-        Direct latitude and longitude coordinates.
-    region : str, optional
-        Preset geographic region ('kenya', 'east_africa', etc.).
-    variables : list of str, optional
-        Atmospheric and solar parameters to retrieve ('dssf_tot', 'dssf_dir', 'dssf_diff', 'dslf', 'lst', etc.).
-    start_date, end_date : str or datetime, optional
-        Date range ('YYYY-MM-DD').
-    frequency : str, default '30min'
-        Time cadence ('15min', '30min', '1h', '1D').
-    format : str, default 'wide'
-        'wide' (Time x Variable matrix) or 'long' (tidy table).
-    username, password : str, optional
-        Optional registered LSA SAF Data Server credentials.
-    cache_dir : str
-        Local Parquet caching directory.
-
-    Returns
-    -------
-    pd.DataFrame
-        EUMETSAT LSA SAF high-cadence satellite observations.
-    """
-    client = LANDSAF(username=username, password=password, cache_dir=cache_dir)
-    return client.query(
-        locations=locations,
-        lat=lat,
-        lon=lon,
-        region=region,
-        variables=variables,
-        start_date=start_date,
-        end_date=end_date,
-        frequency=frequency,
-        format=format,
-    )
+        df = self._reshape_output(all_records, format=format)
+        if save_parquet:
+            target_dir = output_dir if output_dir is not None else (self.output_dir or self.cache_dir)
+            return write_output_parquet(df, target_dir, self.extractor_name, s_ts, e_ts)
+        return df
 
 
-
-# Aliases
-Landsaf = LANDSAF
-LandsafWrapper = LANDSAF
-LANDSAFWrapper = LANDSAF
-get_landsaf_data = query_landsaf
+__all__ = [
+    "LANDSAF",
+    "LANDSAF_LEXICON",
+    "LANDSAF_PARAMETERS",
+    "LANDSAF_PRODUCTS",
+    "get_landsaf_metadata",
+    "list_landsaf_parameters",
+    "list_landsaf_products",
+]

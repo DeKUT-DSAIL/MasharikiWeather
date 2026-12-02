@@ -1,45 +1,80 @@
 """
-Dagster Pipeline Definitions and Programmatic Materialization Runner.
+Composable Operational Dagster Control Plane and Programmatic Materialization Runner.
 
-Exposes unified Dagster definitions and batch extraction helpers:
-1. defs: Production Dagster Definitions bundle binding assets and IO managers.
-2. materialize_extraction: Programmatic execution helper orchestrating partitioned
-   ingestion with dynamic progress bars (e.g. '2017.parquet: 56.9MB [00:14, 3.93MB/s]').
+Exposes the unified MasharikiWeather Dagster factory (`MW-60`):
+1. ``build_mashariki_definitions(...) -> dg.Definitions``: Parameterized factory
+   constructing partitioned extraction assets, ``BackfillPolicy.multi_run()``,
+   blocking ``@asset_check`` gates, ``AutomationCondition`` bindings, trailing
+   late-telemetry refresh sensors, optional schedules/freshness checks, and
+   atomic ``PathResolver``-backed IO managers for any source in ``SourceRegistry``.
+2. ``defs``: Default production ``dg.Definitions`` bundle for the 5 primary
+   operational sources (``tahmo``, ``ghcn``, ``cds_insitu``, ``era5``, ``imerg``).
+3. ``materialize_extraction``: Programmatic execution helper supporting explicit
+   assets or source-based execution with ``PathResolver`` storage metrics.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import time
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import dagster as dg
-import pandas as pd
 
+from .base import AFRICA_BBOX, SpatialBoundingBox
 from .dagster_assets import (
+    ASSET_KEY_CDS_INSITU,
+    ASSET_KEY_ERA5,
+    ASSET_KEY_GHCN,
+    ASSET_KEY_IMERG,
+    ASSET_KEY_TAHMO,
     EXTRACTION_CONFIG_SCHEMA,
+    IMERG_TRANSITION_DATE,
+    STANDARD_RETRY_POLICY,
+    build_default_partitions_def,
+    build_source_asset,
     cds_insitu_observations,
     cds_insitu_partitions,
-    decode_cds_insitu_dataframe,
     era5_gridded_reanalysis,
     era5_partitions,
+    get_source_asset_key,
     ghcn_partitions,
     ghcn_station_observations,
     imerg_partitions,
     imerg_satellite_precipitation,
     tahmo_partitions,
     tahmo_station_observations,
-    write_station_metadata_parquets,
 )
-from .dagster_io import ParquetStationIOManager, ZarrGriddedIOManager
+from .dagster_automation import (
+    DOWNSTREAM_SAFE_EAGER_CONDITION,
+    INGESTION_CRON_CONDITION,
+    build_last_update_freshness_checks,
+    build_source_schedule,
+    build_trailing_refresh_sensor,
+)
+from .dagster_checks import build_source_asset_checks
+from .dagster_io import (
+    MasharikiStorageConfig,
+    MasharikiStorageResource,
+    ParquetStationIOManager,
+    ZarrGriddedIOManager,
+)
+from .registry import SourceRegistry, normalize_source_name
+from .storage import PathResolver, resolve_data_root
 
 logger = logging.getLogger("MasharikiWeather.DagsterPipeline")
 
-DEFAULT_ROOT_DIR = "./mashariki-data"
+DEFAULT_PRIMARY_SOURCES: Tuple[str, ...] = (
+    "tahmo",
+    "ghcn",
+    "cds_insitu",
+    "era5",
+    "imerg",
+)
 
-SOURCE_ASSET_MAP: Dict[str, Any] = {
+SOURCE_ASSET_MAP: Dict[str, dg.AssetsDefinition] = {
     "tahmo": tahmo_station_observations,
     "ghcn": ghcn_station_observations,
     "ghcnd": ghcn_station_observations,
@@ -51,41 +86,212 @@ SOURCE_ASSET_MAP: Dict[str, Any] = {
     "cds": cds_insitu_observations,
 }
 
-# Standard definitions bundling all software-defined assets and IO managers
-defs = dg.Definitions(
-    assets=[
-        tahmo_station_observations,
-        ghcn_station_observations,
-        era5_gridded_reanalysis,
-        imerg_satellite_precipitation,
-        cds_insitu_observations,
-    ],
-    resources={
-        "parquet_io": ParquetStationIOManager(root_dir=DEFAULT_ROOT_DIR),
-        "zarr_io": ZarrGriddedIOManager(root_dir=DEFAULT_ROOT_DIR),
-    },
-)
+
+def _lookup_source_override(
+    mapping: Optional[Mapping[str, Any]],
+    raw_name: str,
+    canonical_name: str,
+) -> Any:
+    """Resolve a per-source override dictionary by canonical name or raw alias."""
+    if not mapping:
+        return None
+    if canonical_name in mapping:
+        return mapping[canonical_name]
+    if raw_name in mapping:
+        return mapping[raw_name]
+    for k, v in mapping.items():
+        try:
+            if normalize_source_name(k) == canonical_name:
+                return v
+        except ValueError:
+            continue
+    return None
+
+
+def build_mashariki_definitions(
+    *,
+    sources: Optional[Sequence[str]] = None,
+    partitions_def: Optional[
+        Union[dg.PartitionsDefinition, Dict[str, dg.PartitionsDefinition]]
+    ] = None,
+    bbox: Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str] = AFRICA_BBOX,
+    variables: Optional[Dict[str, Sequence[str]]] = None,
+    automation_condition: Optional[
+        Union[dg.AutomationCondition, Dict[str, dg.AutomationCondition]]
+    ] = None,
+    storage: Optional[MasharikiStorageConfig] = None,
+    enable_checks: bool = True,
+    enable_schedules: bool = False,
+    enable_freshness: bool = False,
+    asset_key_prefix: Optional[Sequence[str]] = None,
+    backfill_max_partitions_per_run: int = 1,
+) -> dg.Definitions:
+    """
+    Construct a composable, operational Dagster ``dg.Definitions`` bundle from ``SourceRegistry``.
+
+    Designed for direct composition into downstream quality-control, fusion, or
+    forecasting repositories via ``dg.Definitions.merge(mw_defs, downstream_defs)``.
+
+    Parameters
+    ----------
+    sources : Optional[Sequence[str]], default None
+        Canonical source names or aliases to include (built-in or third-party
+        plugins). Defaults to ``("tahmo", "ghcn", "cds_insitu", "era5", "imerg")``.
+    partitions_def : Optional[Union[dg.PartitionsDefinition, Dict[str, dg.PartitionsDefinition]]], default None
+        Global partition definition or per-source mapping overriding default
+        ``SourceSpec`` partition cadences.
+    bbox : Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str], default AFRICA_BBOX
+        Target spatial bounding box for all generated extraction assets.
+    variables : Optional[Dict[str, Sequence[str]]], default None
+        Optional per-source variable subset overrides.
+    automation_condition : Optional[Union[dg.AutomationCondition, Dict[str, dg.AutomationCondition]]], default None
+        Optional global or per-source declarative ``AutomationCondition``
+        (e.g., ``INGESTION_CRON_CONDITION("0 2 * * *")``).
+    storage : Optional[MasharikiStorageConfig], default None
+        Storage configuration for ``MasharikiStorageResource`` and IO managers.
+    enable_checks : bool, default True
+        Attach the 4 blocking ``@dg.asset_check`` data-quality gates to each asset.
+    enable_schedules : bool, default False
+        Register operational schedules for each generated asset.
+    enable_freshness : bool, default False
+        Register last-update freshness checks for each generated asset.
+    asset_key_prefix : Optional[Sequence[str]], default None
+        Optional prefix prepended to every generated ``AssetKey``.
+    backfill_max_partitions_per_run : int, default 1
+        Maximum partitions executed per backfill run via ``BackfillPolicy.multi_run``.
+
+    Returns
+    -------
+    dg.Definitions
+        Complete, self-contained Dagster definitions bundle ready for deployment
+        or composition via ``dg.Definitions.merge``.
+    """
+    storage_cfg = storage if storage is not None else MasharikiStorageConfig()
+    resolved_root = storage_cfg.resolve_root()
+    requested_sources = list(sources) if sources is not None else list(DEFAULT_PRIMARY_SOURCES)
+
+    generated_assets: List[dg.AssetsDefinition] = []
+    all_checks: List[dg.AssetChecksDefinition] = []
+    schedules: List[dg.ScheduleDefinition] = []
+    sensors: List[dg.SensorDefinition] = []
+    seen_canonical: set[str] = set()
+
+    for raw_src in requested_sources:
+        spec = SourceRegistry.get(raw_src)
+        if spec.name in seen_canonical:
+            continue
+        seen_canonical.add(spec.name)
+
+        # Resolve per-source partition definition
+        if isinstance(partitions_def, dict):
+            src_partitions = _lookup_source_override(partitions_def, raw_src, spec.name)
+            if src_partitions is None and spec.name not in partitions_def and raw_src not in partitions_def:
+                src_partitions = build_default_partitions_def(spec)
+        elif partitions_def is not None:
+            src_partitions = partitions_def
+        else:
+            src_partitions = build_default_partitions_def(spec)
+
+        # Resolve per-source variable subset
+        src_vars = _lookup_source_override(variables, raw_src, spec.name)
+
+        # Resolve per-source automation condition
+        if isinstance(automation_condition, dict):
+            src_auto = _lookup_source_override(automation_condition, raw_src, spec.name)
+        else:
+            src_auto = automation_condition
+
+        asset_def = build_source_asset(
+            spec,
+            partitions_def=src_partitions,
+            bbox=bbox,
+            variables=src_vars,
+            automation_condition=src_auto,
+            asset_key_prefix=asset_key_prefix,
+            backfill_max_partitions_per_run=backfill_max_partitions_per_run,
+        )
+        generated_assets.append(asset_def)
+
+        if enable_checks:
+            all_checks.extend(
+                build_source_asset_checks(
+                    asset_def,
+                    spec,
+                    partitions_def=asset_def.partitions_def,
+                    root_dir=resolved_root,
+                )
+            )
+
+        if spec.supports_late_telemetry:
+            sensors.append(
+                build_trailing_refresh_sensor(
+                    asset_def,
+                    spec,
+                    partitions_def=asset_def.partitions_def,
+                )
+            )
+
+        if enable_schedules:
+            sched = build_source_schedule(asset_def, spec)
+            if sched is not None:
+                schedules.append(sched)
+
+    if enable_freshness and generated_assets:
+        all_checks.extend(
+            build_last_update_freshness_checks(
+                generated_assets,
+                lower_bound_delta=timedelta(hours=48),
+            )
+        )
+
+    resources: Dict[str, Any] = {
+        "storage": MasharikiStorageResource.from_config(storage_cfg),
+        "parquet_io": ParquetStationIOManager(
+            root_dir=storage_cfg.root_dir,
+            compression=storage_cfg.parquet_compression,
+            pivot_to_multiindex=storage_cfg.pivot_to_multiindex,
+        ),
+        "zarr_io": ZarrGriddedIOManager(
+            root_dir=storage_cfg.root_dir,
+            zarr_format=storage_cfg.zarr_format,
+            consolidated=storage_cfg.zarr_consolidated,
+        ),
+    }
+
+    return dg.Definitions(
+        assets=generated_assets,
+        asset_checks=all_checks,
+        schedules=schedules,
+        sensors=sensors,
+        resources=resources,
+    )
+
+
+# Default operational definitions bundle
+defs: dg.Definitions = build_mashariki_definitions()
 
 
 def format_duration(seconds: float) -> str:
-    """Format elapsed seconds into MM:SS string."""
+    """Format elapsed seconds into ``MM:SS`` string."""
     m, s = divmod(int(seconds), 60)
     return f"{m:02d}:{s:02d}"
 
 
 def get_partition_storage_size(
-    root_dir: Path,
+    root_dir: Union[str, Path],
     asset_name: str,
     partition_key: str,
 ) -> int:
     """
-    Locate persisted partition artifact and return size in bytes.
+    Locate persisted partition artifact via ``PathResolver`` and return size in bytes.
     """
-    parquet_p = root_dir / "obs" / asset_name / f"{partition_key}.parquet"
-    if parquet_p.exists():
+    resolver = PathResolver(root_dir)
+
+    parquet_p = resolver.obs_partition_path(asset_name, partition_key)
+    if parquet_p.is_file():
         return parquet_p.stat().st_size
 
-    zarr_p = root_dir / "gridded" / asset_name / f"{partition_key}.zarr"
+    zarr_p = resolver.gridded_partition_path(asset_name, partition_key)
     if zarr_p.exists():
         total = 0
         for p in zarr_p.rglob("*"):
@@ -99,7 +305,7 @@ def get_partition_storage_size(
 def materialize_extraction(
     assets: Optional[Sequence[Any]] = None,
     partition_keys: Optional[Sequence[str]] = None,
-    root_dir: Union[str, Path] = DEFAULT_ROOT_DIR,
+    root_dir: Optional[Union[str, Path]] = None,
     resources: Optional[Dict[str, Any]] = None,
     run_config: Optional[Dict[str, Any]] = None,
     show_progress: bool = True,
@@ -113,37 +319,52 @@ def materialize_extraction(
     """
     Programmatically materialize software-defined extraction assets with progress reporting.
 
-    Supports both explicit Dagster ``assets`` / ``partition_keys`` and source-based
-    invocation via ``sources`` / ``years`` (used by ``MasharikiWeatherDataset``).
+    Supports both explicit Dagster ``assets`` / ``partition_keys`` and dynamic
+    registry-backed invocation via ``sources`` / ``years``.
     """
     resolved_assets: List[Any] = list(assets) if assets is not None else []
     if not resolved_assets and sources is not None:
         for src in sources:
-            asset_obj = SOURCE_ASSET_MAP.get(str(src).lower().strip())
-            if asset_obj is not None and asset_obj not in resolved_assets:
+            raw_key = str(src).lower().strip()
+            asset_obj = SOURCE_ASSET_MAP.get(raw_key)
+            if asset_obj is None:
+                spec = SourceRegistry.get(src)
+                asset_obj = SOURCE_ASSET_MAP.get(spec.name) or build_source_asset(spec)
+            if asset_obj not in resolved_assets:
                 resolved_assets.append(asset_obj)
     if not resolved_assets:
         raise ValueError("materialize_extraction requires either 'assets' or valid 'sources'.")
 
-    resolved_partitions: Optional[List[str]] = list(partition_keys) if partition_keys is not None else None
+    resolved_partitions: Optional[List[str]] = (
+        list(partition_keys) if partition_keys is not None else None
+    )
     if resolved_partitions is None and years:
-        resolved_partitions = [f"{int(y):04d}-{m:02d}-01" for y in sorted(set(years)) for m in range(1, 13)]
+        resolved_partitions = [
+            f"{int(y):04d}-{m:02d}-01" for y in sorted(set(years)) for m in range(1, 13)
+        ]
 
-    root_path = Path(root_dir)
+    root_path = resolve_data_root(root_dir)
     root_path.mkdir(parents=True, exist_ok=True)
+    resolver = PathResolver(root_path)
 
-    effective_resources = resources or {
+    effective_resources = dict(resources) if resources is not None else {
+        "storage": MasharikiStorageResource(root_dir=str(root_path)),
         "parquet_io": ParquetStationIOManager(root_dir=str(root_path)),
         "zarr_io": ZarrGriddedIOManager(root_dir=str(root_path)),
     }
 
-    effective_run_config: Optional[Dict[str, Any]] = dict(run_config) if run_config is not None else None
+    effective_run_config: Optional[Dict[str, Any]] = (
+        dict(run_config) if run_config is not None else None
+    )
     if max_workers is not None or not resume or keep_cache:
         effective_run_config = effective_run_config or {}
         ops_cfg = dict(effective_run_config.get("ops", {}))
         for asset_item in resolved_assets:
-            key = getattr(asset_item, "key", None)
-            op_name = key.path[-1] if key else None
+            op_obj = getattr(asset_item, "op", None)
+            op_name = getattr(op_obj, "name", None)
+            if not op_name:
+                key = getattr(asset_item, "key", None)
+                op_name = "__".join(key.path) if key else None
             if op_name:
                 existing_op = dict(ops_cfg.get(op_name, {}))
                 existing_cfg = dict(existing_op.get("config", {}))
@@ -156,17 +377,21 @@ def materialize_extraction(
                 ops_cfg[op_name] = existing_op
         effective_run_config["ops"] = ops_cfg
 
-    # Identify primary asset name for logging/progress display
     asset_obj = resolved_assets[0]
-    asset_name = getattr(asset_obj, "key", None)
-    asset_name_str = asset_name.path[-1] if asset_name else "asset"
+    asset_key = getattr(asset_obj, "key", None)
+    asset_name_str = asset_key.path[-1] if asset_key else "asset"
 
     results: List[dg.ExecuteInProcessResult] = []
 
     if resolved_partitions is not None and len(resolved_partitions) > 0:
         try:
             from tqdm import tqdm
-            iterator = tqdm(resolved_partitions, desc=f"Materializing {asset_name_str}", disable=not show_progress)
+
+            iterator: Any = tqdm(
+                resolved_partitions,
+                desc=f"Materializing {asset_name_str}",
+                disable=not show_progress,
+            )
         except ImportError:
             iterator = resolved_partitions
 
@@ -185,14 +410,15 @@ def materialize_extraction(
             size_mb = size_bytes / (1024 * 1024)
             speed_mb_s = size_mb / elapsed
 
-            ext = "parquet" if (root_path / "obs" / asset_name_str / f"{pk}.parquet").exists() else "zarr"
-            progress_msg = f"{pk}.{ext}: {size_mb:.1f}MB [{format_duration(elapsed)}, {speed_mb_s:.2f}MB/s]"
+            ext = "parquet" if resolver.obs_partition_path(asset_name_str, pk).exists() else "zarr"
+            progress_msg = (
+                f"{pk}.{ext}: {size_mb:.1f}MB [{format_duration(elapsed)}, {speed_mb_s:.2f}MB/s]"
+            )
 
             if hasattr(iterator, "set_postfix_str"):
                 iterator.set_postfix_str(progress_msg)
             else:
                 logger.info(progress_msg)
-
     else:
         t0 = time.time()
         res = dg.materialize(
@@ -214,12 +440,28 @@ def materialize_extraction(
 __all__: List[str] = [
     # Pipeline definitions and materialization
     "defs",
+    "build_mashariki_definitions",
     "materialize_extraction",
+    "format_duration",
+    "get_partition_storage_size",
     "EXTRACTION_CONFIG_SCHEMA",
-    # IO Managers
+    "STANDARD_RETRY_POLICY",
+    "IMERG_TRANSITION_DATE",
+    "SOURCE_ASSET_MAP",
+    # Storage Resources & IO Managers
+    "MasharikiStorageConfig",
+    "MasharikiStorageResource",
     "ParquetStationIOManager",
     "ZarrGriddedIOManager",
-    # Software-Defined Assets
+    # Stable Public Asset Keys & Asset Factory
+    "ASSET_KEY_TAHMO",
+    "ASSET_KEY_GHCN",
+    "ASSET_KEY_CDS_INSITU",
+    "ASSET_KEY_ERA5",
+    "ASSET_KEY_IMERG",
+    "get_source_asset_key",
+    "build_source_asset",
+    # Default Software-Defined Assets
     "tahmo_station_observations",
     "ghcn_station_observations",
     "era5_gridded_reanalysis",
@@ -231,7 +473,10 @@ __all__: List[str] = [
     "era5_partitions",
     "imerg_partitions",
     "cds_insitu_partitions",
-    # Helpers
-    "decode_cds_insitu_dataframe",
-    "write_station_metadata_parquets",
+    # Blocking Checks & Automation
+    "build_source_asset_checks",
+    "INGESTION_CRON_CONDITION",
+    "DOWNSTREAM_SAFE_EAGER_CONDITION",
+    "build_trailing_refresh_sensor",
+    "build_last_update_freshness_checks",
 ]

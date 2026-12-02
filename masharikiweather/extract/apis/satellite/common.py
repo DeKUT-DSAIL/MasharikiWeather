@@ -1,229 +1,139 @@
 """
-Shared Common Infrastructure for MasharikiWeather Satellite API Wrappers.
+Shared Common Re-Exports and Point-Location Utilities for Satellite API Wrappers.
 
-Provides unified caching, rate limiting, HTTP retry handlers,
-location normalization (Africa defaults + global coverage),
-canonical variable aliasing, and output reshaping (wide / long).
+Re-exports canonical point-API infrastructure from ``masharikiweather.extract.apis.base``
+and HTTP/atomic I/O primitives from ``masharikiweather.extract.apis.resilience`` so all
+satellite wrappers share a single DRY implementation without duplicated helpers.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-import os
-import time
-import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
-from ..resilience import clamp_max_workers
-
-logger = logging.getLogger("MasharikiWeather.Satellite.Common")
-
-# Regional centroids and bounding boxes (Africa is first-class priority, global supported)
-REGIONAL_CENTROIDS: Dict[str, Tuple[float, float]] = {
-    "kenya": (-1.286389, 36.817223),          # Nairobi
-    "east_africa": (-0.5, 36.0),              # Great Rift region
-    "west_africa": (9.0820, 8.6753),          # Nigeria / Sahel
-    "southern_africa": (-22.5609, 17.0658),   # Southern Africa
-    "north_africa": (26.8206, 30.8025),       # North Africa / Egypt
-    "central_africa": (3.8480, 11.5021),      # Central Africa / Congo Basin
-    "africa": (1.6508, 20.0),                 # Pan-African Centroid
-    "europe": (52.10, 5.18),                  # Central Europe (De Bilt, Netherlands)
-    "netherlands": (52.1009, 5.1764),         # KNMI De Bilt
-}
-
-DEFAULT_CACHE_DIR = "./mw_cache"
+from ..base import (
+    DEFAULT_CACHE_DIR,
+    REGIONAL_CENTROIDS,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    normalize_locations,
+    parse_date_bounds,
+    parse_spatial_bbox,
+    parse_utc_naive,
+)
+from ..resilience import atomic_write_file, atomic_write_parquet, http_get_bytes
 
 
-def _safe_request(
-    url: str,
-    headers: Optional[Dict[str, str]] = None,
-    timeout: int = 45,
-    max_retries: int = 4,
-    backoff_factor: float = 1.5,
-) -> bytes:
-    """Fetch URL with exponential backoff and timeout handling."""
-    req_headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 MasharikiWeather/1.0"
-        )
-    }
-    if headers:
-        req_headers.update(headers)
-
-    req = urllib.request.Request(url, headers=req_headers)
-    delay = 1.0
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.read()
-        except Exception as exc:
-            if attempt == max_retries:
-                logger.error("HTTP request failed after %d attempts: %s -> %s", max_retries, url, exc)
-                raise
-            time.sleep(delay)
-            delay *= backoff_factor
-
-    raise RuntimeError(f"Failed to fetch {url}")
-
-
-def _parse_date(val: Optional[Union[str, datetime]], default: str) -> str:
-    """Parse date into 'YYYY-MM-DD' ISO string."""
-    if val is None:
-        return default
-    if isinstance(val, (datetime, pd.Timestamp)):
-        return val.strftime("%Y-%m-%d")
-    s = str(val).strip()
-    return pd.to_datetime(s).strftime("%Y-%m-%d")
-
-
-def _normalize_locations(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+def resolve_point_locations(
+    locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
     lat: Optional[float] = None,
     lon: Optional[float] = None,
     region: Optional[str] = None,
+    bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Standardize location inputs into a list of dictionaries:
-    [{'name': 'loc_0', 'lat': 1.23, 'lon': 36.45}, ...]
-    Defaults to Kenya/Africa if none provided.
+    Resolve heterogeneous point specifications or a spatial bounding box into target dicts.
+
+    When ``locations``, ``lat``/``lon``, and ``region`` are all omitted but ``bbox`` is
+    provided, computes the geographic centroid of ``bbox`` as a single representative point.
+
+    Mathematical docstring:
+    Input:
+        locations / (lat, lon) / region / bbox: spatial target specification.
+    Output:
+        List of N dicts, each with keys {'name': str, 'lat': float, 'lon': float}.
     """
-    targets: List[Dict[str, Any]] = []
+    if locations is None and lat is None and lon is None and region is None and bbox is not None:
+        box = parse_spatial_bbox(bbox)
+        if box is not None:
+            c_lat = (box.lat_min + box.lat_max) / 2.0
+            c_lon = (box.lon_min + box.lon_max) / 2.0
+            return [{"name": f"bbox_{c_lat:.3f}_{c_lon:.3f}", "lat": float(c_lat), "lon": float(c_lon)}]
 
-    # Direct lat/lon pair
-    if lat is not None and lon is not None:
-        name = f"{float(lat):.3f}_{float(lon):.3f}"
-        return [{"name": name, "lat": float(lat), "lon": float(lon)}]
-
-    # Named region preset
-    if region is not None:
-        reg_clean = region.strip().lower().replace("-", "_").replace(" ", "_")
-        if reg_clean in REGIONAL_CENTROIDS:
-            c_lat, c_lon = REGIONAL_CENTROIDS[reg_clean]
-            return [{"name": reg_clean, "lat": c_lat, "lon": c_lon}]
-
-    if locations is None:
-        # Default priority is Kenya
-        c_lat, c_lon = REGIONAL_CENTROIDS["kenya"]
-        return [{"name": "kenya_centroid", "lat": c_lat, "lon": c_lon}]
-
-    if isinstance(locations, str):
-        loc_clean = locations.strip().lower().replace("-", "_").replace(" ", "_")
-        if loc_clean in REGIONAL_CENTROIDS:
-            c_lat, c_lon = REGIONAL_CENTROIDS[loc_clean]
-            return [{"name": loc_clean, "lat": c_lat, "lon": c_lon}]
-        # Try splitting 'lat,lon'
-        if "," in locations:
-            parts = [float(p.strip()) for p in locations.split(",")]
-            return [{"name": f"{parts[0]:.3f}_{parts[1]:.3f}", "lat": parts[0], "lon": parts[1]}]
-
-    if isinstance(locations, tuple) and len(locations) == 2:
-        return [{"name": f"{locations[0]:.3f}_{locations[1]:.3f}", "lat": float(locations[0]), "lon": float(locations[1])}]
-
-    if isinstance(locations, dict):
-        if "lat" in locations and "lon" in locations:
-            name = str(locations.get("name", f"{locations['lat']:.3f}_{locations['lon']:.3f}"))
-            return [{"name": name, "lat": float(locations["lat"]), "lon": float(locations["lon"])}]
-        # Dictionary of name -> (lat, lon)
-        for k, v in locations.items():
-            if isinstance(v, (tuple, list)) and len(v) >= 2:
-                targets.append({"name": str(k), "lat": float(v[0]), "lon": float(v[1])})
-        return targets
-
-    if isinstance(locations, list):
-        for idx, item in enumerate(locations):
-            if isinstance(item, dict) and "lat" in item and "lon" in item:
-                name = str(item.get("name", f"loc_{idx}"))
-                targets.append({"name": name, "lat": float(item["lat"]), "lon": float(item["lon"])})
-            elif isinstance(item, (tuple, list)) and len(item) >= 2:
-                name = str(item[2]) if len(item) >= 3 else f"loc_{idx}"
-                targets.append({"name": name, "lat": float(item[0]), "lon": float(item[1])})
-
-    if not targets:
-        c_lat, c_lon = REGIONAL_CENTROIDS["kenya"]
-        targets = [{"name": "kenya_centroid", "lat": c_lat, "lon": c_lon}]
-
-    return targets
+    return normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
 
 
-class _BaseDatasetWrapper:
+def resolve_date_window(
+    start_date: Optional[Union[str, date, datetime, pd.Timestamp]],
+    end_date: Optional[Union[str, date, datetime, pd.Timestamp]],
+    default_start: str,
+    default_end: str,
+) -> Tuple[str, str, pd.Timestamp, pd.Timestamp]:
     """
-    Abstract base class providing common persistence, caching,
-    concurrency, and output transformations across weather/solar wrappers.
+    Resolve optional start and end date bounds into validated UTC-naive timestamps and ISO dates.
+
+    Mathematical docstring:
+    Input: (start_date, end_date) optional temporal bounds.
+    Output: (start_iso, end_iso, start_ts, end_ts) with start_ts <= end_ts (tz-naive UTC).
     """
+    if start_date is None and end_date is None:
+        s_raw: Union[str, date, datetime, pd.Timestamp] = default_start
+        e_raw: Union[str, date, datetime, pd.Timestamp] = default_end
+    elif start_date is not None and end_date is None:
+        s_raw = start_date
+        s_probe = parse_utc_naive(start_date)
+        def_e = parse_utc_naive(default_end)
+        e_raw = default_end if s_probe <= def_e else (s_probe + pd.Timedelta(days=6)).strftime("%Y-%m-%d")
+    elif start_date is None and end_date is not None:
+        e_raw = end_date
+        e_probe = parse_utc_naive(end_date)
+        def_s = parse_utc_naive(default_start)
+        s_raw = default_start if def_s <= e_probe else (e_probe - pd.Timedelta(days=6)).strftime("%Y-%m-%d")
+    else:
+        s_raw = start_date  # type: ignore[assignment]
+        e_raw = end_date  # type: ignore[assignment]
 
-    def __init__(
-        self,
-        cache_dir: str = DEFAULT_CACHE_DIR,
-        cache_ttl_hours: float = 168.0,  # 7 days
-        max_workers: int = 8,
-        rate_limit_delay: float = 0.1,
-    ) -> None:
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_ttl_hours = cache_ttl_hours
-        self.max_workers = clamp_max_workers(max_workers, default=8, max_cap=None, source="satellite")
-        self.rate_limit_delay = rate_limit_delay
+    s_ts, e_ts = parse_date_bounds(s_raw, e_raw, inclusive_date_only=True)
+    return s_ts.strftime("%Y-%m-%d"), e_ts.strftime("%Y-%m-%d"), s_ts, e_ts
 
-    def _get_cache_path(self, prefix: str, params: Dict[str, Any]) -> Path:
-        """Create a deterministic on-disk path for query caching."""
-        h = hashlib.sha256(json.dumps(params, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
-        return self.cache_dir / f"{prefix}_{h}.parquet"
 
-    def _is_cache_valid(self, path: Path) -> bool:
-        """Check if cached Parquet file exists and is within TTL."""
-        if not path.exists():
-            return False
-        age_hours = (time.time() - path.stat().st_mtime) / 3600.0
-        return age_hours < self.cache_ttl_hours
+def write_output_parquet(
+    df: pd.DataFrame,
+    output_dir: Union[str, Path],
+    source_name: str,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> Path:
+    """
+    Atomically persist an extracted satellite DataFrame to a Parquet file in ``output_dir``.
 
-    def __call__(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
-        """Forward direct invocation to query method."""
-        if hasattr(self, "query"):
-            return self.query(*args, **kwargs)
-        raise NotImplementedError(f"{self.__class__.__name__} does not implement query()")
+    Mathematical docstring:
+    Input df: Wide (T, N*C) or long (N_records, K) DataFrame.
+    Output: Path to atomically written Parquet file.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    st_str = start_ts.strftime("%Y%m%d")
+    en_str = end_ts.strftime("%Y%m%d")
+    out_file = out_dir / f"{source_name}_{st_str}_{en_str}.parquet"
 
-    def _reshape_output(
-        self,
-        records: List[Dict[str, Any]],
-        format: str = "wide",
-        column_key: str = "location",
-    ) -> pd.DataFrame:
-        """
-        Reshape a list of standardized observation dicts into:
-        - 'wide': DatetimeIndex with MultiIndex columns (location, variable) or (variable, location)
-        - 'long': Standard spatiotemporal table ['time', 'location', 'lat', 'lon', 'variable', 'value']
-        """
-        if not records:
-            return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        flat_cols = ["_".join(str(c) for c in col).strip("_") for col in df.columns]
+        flat_df = df.copy()
+        flat_df.columns = flat_cols
+        to_save = flat_df.reset_index()
+    else:
+        to_save = df.reset_index() if isinstance(df.index, pd.DatetimeIndex) else df
 
-        df = pd.DataFrame(records)
-        if "time" in df.columns:
-            df["time"] = pd.to_datetime(df["time"], utc=True)
+    return atomic_write_parquet(to_save, out_file, index=False)
 
-        if format.lower() == "long":
-            cols_order = [c for c in ["time", "location", "lat", "lon", "variable", "value"] if c in df.columns]
-            return df[cols_order].sort_values(by=["time", "location"] if "location" in df.columns else ["time"]).reset_index(drop=True)
 
-        # Wide format pivot
-        if "time" in df.columns and "variable" in df.columns and "value" in df.columns:
-            pivot_idx = "time"
-            if column_key in df.columns and df[column_key].nunique() > 1:
-                pivot_cols = [column_key, "variable"]
-            else:
-                pivot_cols = ["variable"]
-            wide = df.pivot_table(index=pivot_idx, columns=pivot_cols, values="value", aggfunc="first")
-            wide.index.name = "time"
-            return wide
-
-        return df
+__all__ = [
+    "BasePointAPIWrapper",
+    "DEFAULT_CACHE_DIR",
+    "REGIONAL_CENTROIDS",
+    "SpatialBoundingBox",
+    "atomic_write_file",
+    "atomic_write_parquet",
+    "http_get_bytes",
+    "normalize_locations",
+    "parse_date_bounds",
+    "parse_spatial_bbox",
+    "parse_utc_naive",
+    "resolve_date_window",
+    "resolve_point_locations",
+    "write_output_parquet",
+]

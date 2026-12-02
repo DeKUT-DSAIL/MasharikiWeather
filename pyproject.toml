@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "masharikiweather"
-version = "0.2.10"
+version = "0.3.0"
 description = "A geostatistical extraction and alignment engine for African weather and satellite data."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [
   { name="Teofilo Ligawa" },
   { name="Samuel Mbugua" },
@@ -18,39 +18,61 @@ authors = [
 maintainers = [
   { name="DSAIL, Dedan Kimathi University of Technology" },
 ]
-
-# Tell the build system to read dependencies dynamically
-dynamic = ["dependencies"]
+dependencies = [
+    "numpy>=1.26.0",
+    "pandas>=2.1.0",
+    "xarray>=2024.10.0",
+    "zarr>=3.0.0",
+    "pyarrow>=15.0.0",
+    "fsspec>=2025.3.0",
+    "huggingface_hub>=0.20.0",
+    "scipy>=1.11.0",
+    "tqdm>=4.65.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.28.0",
+    "urllib3>=2.0.0",
+    "pyproj>=3.6.0",
+]
 
 [project.optional-dependencies]
+extract = [
+    "cdsapi>=0.7.0",
+    "earthaccess>=0.9.0",
+    "h5py>=3.12.1",
+    "netCDF4>=1.6.4",
+    "h5netcdf>=1.2.0",
+    "rioxarray>=0.15.0",
+    "orjson",
+]
+arco = [
+    "obstore>=0.10.0",
+    "gcsfs>=2025.3.0",
+    "zarr>=3.0.0",
+]
+orchestration = [
+    "dagster>=1.8.0",
+]
+rechunk = [
+    "dask>=2023.10.0",
+    "distributed>=2023.10.0",
+]
 ml = [
     "torch>=2.0.0",
     "torch-geometric>=2.5.0",
-    "torchvision"
+]
+dev = [
+    "pytest>=8.0.0",
+    "matplotlib",
+    "psutil",
 ]
 docs = [
     "sphinx>=8.0.0",
     "sphinx-rtd-theme>=2.0.0",
-    "myst-parser>=3.0.0"
-]
-arco = [
-    "obstore>=0.10.0",
-    "gcsfs>=2023.9.0"
-]
-extract = [
-    "cdsapi>=0.7.0",
-    "earthaccess>=0.9.0",
-    "rioxarray>=0.15.0",
-    "requests>=2.28.0",
-    "python-dotenv>=1.0.0"
+    "myst-parser>=3.0.0",
 ]
 all = [
-    "masharikiweather[ml,docs,arco,extract]"
+    "masharikiweather[extract,arco,orchestration,rechunk,ml,dev,docs]",
 ]
-
-# Point setuptools strictly to your requirements file
-[tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.packages.find]
 include = ["masharikiweather*"]
@@ -58,3 +80,6 @@ include = ["masharikiweather*"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "integration: marks tests requiring live network access",
+]

@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import calendar
 import difflib
+import hashlib
+import json
 import logging
 import os
 import re
+import time
+import uuid
 import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -304,6 +308,146 @@ def synthetic_fallback_allowed() -> bool:
     return os.environ.get("MW_ALLOW_SYNTHETIC_FALLBACK", "").strip().lower() in ("1", "true", "yes")
 
 
+def resolve_cache_dir(cache_dir: Optional[Union[str, Path]] = None) -> Path:
+    """
+    Resolve cache directory path using deterministic precedence without side effects.
+
+    Precedence order:
+    1. Explicit ``cache_dir`` argument (when non-empty).
+    2. ``MASHARIKI_CACHE_DIR`` environment variable (when non-empty).
+    3. ``Path.home() / ".cache" / "masharikiweather"``.
+
+    Parameters
+    ----------
+    cache_dir : Optional[Union[str, Path]], default None
+        Explicit directory override for local cache storage.
+
+    Returns
+    -------
+    Path
+        Expanded local filesystem path for cache storage.
+    """
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir).expanduser()
+    env_dir = os.environ.get("MASHARIKI_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / ".cache" / "masharikiweather"
+
+
+DEFAULT_CACHE_DIR: Path = resolve_cache_dir()
+
+# Regional centroids (Africa is first-class priority; global coverage supported)
+REGIONAL_CENTROIDS: Dict[str, Tuple[float, float]] = {
+    "kenya": (-1.286389, 36.817223),          # Nairobi
+    "east_africa": (-0.5, 36.0),              # Great Rift region
+    "west_africa": (9.0820, 8.6753),          # Nigeria / Sahel
+    "southern_africa": (-22.5609, 17.0658),   # Southern Africa
+    "north_africa": (26.8206, 30.8025),       # North Africa / Egypt
+    "central_africa": (3.8480, 11.5021),      # Central Africa / Congo Basin
+    "africa": (1.6508, 20.0),                 # Pan-African Centroid
+    "europe": (52.10, 5.18),                  # Central Europe (De Bilt, Netherlands)
+    "netherlands": (52.1009, 5.1764),         # KNMI De Bilt
+}
+
+
+def normalize_locations(
+    locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+    region: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Standardize heterogeneous point location inputs into a uniform list of target dicts.
+
+    Mathematical docstring:
+    Input: Arbitrary point specification (scalar lat/lon, named region preset,
+           mapping, or sequence of N coordinates).
+    Output: List of N dicts, each with keys {'name': str, 'lat': float, 'lon': float}.
+            Defaults to the Kenya centroid when no location is provided.
+
+    Parameters
+    ----------
+    locations : dict, tuple, list, or str, optional
+        Coordinate container or named regional preset.
+    lat, lon : float, optional
+        Explicit scalar latitude and longitude in degrees.
+    region : str, optional
+        Named region key resolved against ``REGIONAL_CENTROIDS``.
+
+    Returns
+    -------
+    List[Dict[str, Any]]
+        Normalized list of point coordinate dictionaries.
+    """
+    targets: List[Dict[str, Any]] = []
+
+    def _lookup_region(name: str) -> Optional[Tuple[str, float, float]]:
+        clean = name.strip().lower().replace("-", "_").replace(" ", "_")
+        if clean == "eastern_africa":
+            clean = "east_africa"
+        if clean in REGIONAL_CENTROIDS:
+            c_lat, c_lon = REGIONAL_CENTROIDS[clean]
+            return clean, c_lat, c_lon
+        return None
+
+    # Direct lat/lon pair
+    if lat is not None and lon is not None:
+        f_lat, f_lon = float(lat), float(lon)
+        return [{"name": f"{f_lat:.3f}_{f_lon:.3f}", "lat": f_lat, "lon": f_lon}]
+
+    # Named region preset
+    if region is not None:
+        found = _lookup_region(region)
+        if found is not None:
+            reg_key, c_lat, c_lon = found
+            return [{"name": reg_key, "lat": c_lat, "lon": c_lon}]
+
+    if locations is None:
+        c_lat, c_lon = REGIONAL_CENTROIDS["kenya"]
+        return [{"name": "kenya_centroid", "lat": c_lat, "lon": c_lon}]
+
+    if isinstance(locations, str):
+        found = _lookup_region(locations)
+        if found is not None:
+            loc_key, c_lat, c_lon = found
+            return [{"name": loc_key, "lat": c_lat, "lon": c_lon}]
+        if "," in locations:
+            parts = [float(p.strip()) for p in locations.split(",")]
+            if len(parts) >= 2:
+                return [{"name": f"{parts[0]:.3f}_{parts[1]:.3f}", "lat": parts[0], "lon": parts[1]}]
+
+    if isinstance(locations, tuple) and len(locations) == 2:
+        f_lat, f_lon = float(locations[0]), float(locations[1])
+        return [{"name": f"{f_lat:.3f}_{f_lon:.3f}", "lat": f_lat, "lon": f_lon}]
+
+    if isinstance(locations, dict):
+        if "lat" in locations and "lon" in locations:
+            f_lat, f_lon = float(locations["lat"]), float(locations["lon"])
+            name = str(locations.get("name", f"{f_lat:.3f}_{f_lon:.3f}"))
+            return [{"name": name, "lat": f_lat, "lon": f_lon}]
+        for k, v in locations.items():
+            if isinstance(v, (tuple, list)) and len(v) >= 2:
+                targets.append({"name": str(k), "lat": float(v[0]), "lon": float(v[1])})
+        if targets:
+            return targets
+
+    if isinstance(locations, list):
+        for idx, item in enumerate(locations):
+            if isinstance(item, dict) and "lat" in item and "lon" in item:
+                name = str(item.get("name", f"loc_{idx}"))
+                targets.append({"name": name, "lat": float(item["lat"]), "lon": float(item["lon"])})
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                name = str(item[2]) if len(item) >= 3 else f"loc_{idx}"
+                targets.append({"name": name, "lat": float(item[0]), "lon": float(item[1])})
+
+    if not targets:
+        c_lat, c_lon = REGIONAL_CENTROIDS["kenya"]
+        targets = [{"name": "kenya_centroid", "lat": c_lat, "lon": c_lon}]
+
+    return targets
+
+
 # Canonical preset regions for Africa and continent
 # Eastern Africa domain is defined as 17°E - 52°E, 18°S - 19°N (covering 12 countries)
 AFRICA_BBOX = SpatialBoundingBox(lat_min=-35.0, lat_max=38.0, lon_min=-20.0, lon_max=55.0)
@@ -312,7 +456,7 @@ EASTERN_AFRICA_BBOX = EAST_AFRICA_BBOX
 KENYA_BBOX = SpatialBoundingBox(lat_min=-4.7, lat_max=5.5, lon_min=33.8, lon_max=41.9)
 PAN_AFRICA_BBOX = AFRICA_BBOX
 
-# 12 Eastern Africa countries defined in AI4Weather
+# 12 Eastern Africa countries
 EASTERN_AFRICA_COUNTRIES: Dict[str, str] = {
     "KE": "Kenya",
     "UG": "Uganda",
@@ -365,13 +509,15 @@ def is_eastern_africa_country(country: Optional[str]) -> bool:
 
 
 def parse_spatial_bbox(
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]]
+    bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]]
 ) -> Optional[SpatialBoundingBox]:
     """
-    Parse a spatial boundary from SpatialBoundingBox, preset name string, or coordinate sequence.
+    Parse a spatial boundary from SpatialBoundingBox, preset name string, dict, or sequence.
 
     Supported string presets: 'eastern_africa', 'east_africa', 'africa', 'kenya'.
-    Supported sequence format: [lat_min, lon_min, lat_max, lon_max].
+    Canonical sequence format: [lat_min, lon_min, lat_max, lon_max].
+    Passing a positional 4-tuple emits a DeprecationWarning recommending
+    ``SpatialBoundingBox(lat_min=..., lat_max=..., lon_min=..., lon_max=...)``.
     """
     if bbox is None:
         return None
@@ -384,7 +530,23 @@ def parse_spatial_bbox(
         raise ValueError(
             f"Unknown preset bounding box: '{bbox}'. Available presets: {sorted(list(PRESET_BBOXES.keys()))}"
         )
+    if isinstance(bbox, dict) and all(k in bbox for k in ("lat_min", "lat_max", "lon_min", "lon_max")):
+        return SpatialBoundingBox(
+            lat_min=float(bbox["lat_min"]),
+            lat_max=float(bbox["lat_max"]),
+            lon_min=float(bbox["lon_min"]),
+            lon_max=float(bbox["lon_max"]),
+        )
     if isinstance(bbox, (list, tuple, np.ndarray)) and len(bbox) == 4:
+        if isinstance(bbox, tuple):
+            warnings.warn(
+                "Passing a positional 4-tuple to parse_spatial_bbox() is deprecated due to "
+                "cross-library coordinate order ambiguity (interpreted as [lat_min, lon_min, "
+                "lat_max, lon_max]). Pass a SpatialBoundingBox(lat_min=..., lat_max=..., "
+                "lon_min=..., lon_max=...) instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         return SpatialBoundingBox(
             lat_min=float(bbox[0]),
             lon_min=float(bbox[1]),
@@ -396,6 +558,122 @@ def parse_spatial_bbox(
     )
 
 
+_DATE_ONLY_RE: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_date_only(val: Any) -> bool:
+    """Return True if val represents a calendar date with no explicit time component."""
+    if type(val) is date:
+        return True
+    if isinstance(val, str):
+        return bool(_DATE_ONLY_RE.match(val.strip()))
+    return False
+
+
+def parse_utc_naive(val: Union[str, date, datetime, pd.Timestamp]) -> pd.Timestamp:
+    """
+    Parse any date, datetime, ISO string, or pandas Timestamp into a tz-naive UTC Timestamp.
+
+    Timezone-aware inputs (including non-UTC offsets such as ``+03:00``) are converted
+    to UTC via ``.tz_convert("UTC").tz_localize(None)`` rather than stripping the offset.
+
+    Mathematical docstring:
+    Input: Timestamp t in arbitrary timezone offset Delta_tz (or naive UTC).
+    Output: t_utc = t - Delta_tz represented as tz-naive pd.Timestamp.
+
+    Parameters
+    ----------
+    val : Union[str, date, datetime, pd.Timestamp]
+        Input timestamp or date representation.
+
+    Returns
+    -------
+    pd.Timestamp
+        Timezone-naive UTC pandas Timestamp.
+
+    Raises
+    ------
+    ValueError
+        If ``val`` is None, NaT, or cannot be parsed as a timestamp.
+    """
+    if val is None:
+        raise ValueError("Cannot parse None as a UTC timestamp.")
+    if isinstance(val, pd.Timestamp):
+        ts = val
+    elif isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            raise ValueError("Cannot parse empty string as a UTC timestamp.")
+        ts = pd.Timestamp(cleaned)
+    elif isinstance(val, (datetime, date, np.datetime64)):
+        ts = pd.Timestamp(val)
+    else:
+        ts = pd.to_datetime(val)
+
+    if pd.isna(ts):
+        raise ValueError(f"Cannot parse NaT/null value as a UTC timestamp: {val!r}")
+
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+def parse_date_bounds(
+    start: Union[str, date, datetime, pd.Timestamp],
+    end: Union[str, date, datetime, pd.Timestamp],
+    *,
+    inclusive_date_only: bool = True,
+    hourly_end: bool = False,
+) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    """
+    Parse and validate an inclusive UTC-naive temporal interval ``[start_ts, end_ts]``.
+
+    When ``inclusive_date_only=True`` and ``end`` is a date-only input (``type(end) is date``
+    or a ``YYYY-MM-DD`` string with no time component), ``end_ts`` is expanded to the end of
+    that calendar day: ``23:59:59.999999`` by default, or ``23:00:00`` when ``hourly_end=True``.
+    Explicit timestamp inputs preserve their exact precision.
+
+    Mathematical docstring:
+    Input: (start, end) temporal bounds.
+    Output: (start_ts, end_ts) tz-naive UTC Timestamps satisfying start_ts <= end_ts.
+
+    Parameters
+    ----------
+    start : Union[str, date, datetime, pd.Timestamp]
+        Inclusive lower temporal bound.
+    end : Union[str, date, datetime, pd.Timestamp]
+        Inclusive upper temporal bound.
+    inclusive_date_only : bool, default True
+        Expand date-only ``end`` inputs to end-of-day.
+    hourly_end : bool, default False
+        When expanding date-only ``end`` inputs, expand to ``23:00:00`` instead of
+        ``23:59:59.999999`` (suitable for hourly grids such as ERA5).
+
+    Returns
+    -------
+    Tuple[pd.Timestamp, pd.Timestamp]
+        Validated ``(start_ts, end_ts)`` pair as tz-naive UTC Timestamps.
+
+    Raises
+    ------
+    ValueError
+        If ``start_ts > end_ts``.
+    """
+    start_ts = parse_utc_naive(start)
+    end_ts = parse_utc_naive(end)
+
+    if inclusive_date_only and _is_date_only(end):
+        if hourly_end:
+            end_ts = end_ts + pd.Timedelta(hours=23)
+        else:
+            end_ts = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
+
+    if start_ts > end_ts:
+        raise ValueError(f"start date ({start_ts}) cannot exceed end date ({end_ts})")
+
+    return start_ts, end_ts
+
+
 @dataclass(frozen=True)
 class TemporalRange:
     """
@@ -404,25 +682,19 @@ class TemporalRange:
     Parameters
     ----------
     start : pd.Timestamp
-        Start timestamp (inclusive).
+        Start timestamp (inclusive, UTC-naive).
     end : pd.Timestamp
-        End timestamp (inclusive).
+        End timestamp (inclusive, UTC-naive).
     """
 
     start: pd.Timestamp
     end: pd.Timestamp
 
     def __post_init__(self) -> None:
-        if not isinstance(self.start, pd.Timestamp):
-            s = pd.to_datetime(self.start)
-            if s.tzinfo is not None:
-                s = s.tz_localize(None)
-            object.__setattr__(self, "start", s)
-        if not isinstance(self.end, pd.Timestamp):
-            e = pd.to_datetime(self.end)
-            if e.tzinfo is not None:
-                e = e.tz_localize(None)
-            object.__setattr__(self, "end", e)
+        s = parse_utc_naive(self.start)
+        e = parse_utc_naive(self.end)
+        object.__setattr__(self, "start", s)
+        object.__setattr__(self, "end", e)
         if self.start > self.end:
             raise ValueError(f"start date ({self.start}) cannot exceed end date ({self.end})")
 
@@ -431,12 +703,19 @@ class TemporalRange:
         cls,
         start_date: Union[str, datetime, date, pd.Timestamp],
         end_date: Union[str, datetime, date, pd.Timestamp],
+        *,
+        inclusive_date_only: bool = True,
+        hourly_end: bool = False,
     ) -> TemporalRange:
         """
-        Construct TemporalRange from strings or datetime objects.
+        Construct TemporalRange from strings or datetime objects using UTC-naive bounds.
         """
-        s = pd.to_datetime(start_date).tz_localize(None) if pd.to_datetime(start_date).tzinfo is not None else pd.to_datetime(start_date)
-        e = pd.to_datetime(end_date).tz_localize(None) if pd.to_datetime(end_date).tzinfo is not None else pd.to_datetime(end_date)
+        s, e = parse_date_bounds(
+            start_date,
+            end_date,
+            inclusive_date_only=inclusive_date_only,
+            hourly_end=hourly_end,
+        )
         return cls(start=s, end=e)
 
     def to_iso_tuple(self) -> Tuple[str, str]:
@@ -468,7 +747,7 @@ class TemporalRange:
             year = cur.year
             month = cur.month
             _, num_days = calendar.monthrange(year, month)
-            month_end = min(pd.Timestamp(datetime(year, month, num_days, 23, 59, 59)), self.end)
+            month_end = min(pd.Timestamp(datetime(year, month, num_days, 23, 59, 59, 999999)), self.end)
             windows.append((cur, month_end))
             next_start = pd.Timestamp(datetime(year, month, num_days)) + timedelta(days=1)
             cur = next_start
@@ -484,9 +763,9 @@ class TemporalRange:
         cur = self.start
         delta = timedelta(days=n_days)
         while cur <= self.end:
-            chunk_end = min(cur + delta - timedelta(seconds=1), self.end)
+            chunk_end = min(cur + delta - timedelta(microseconds=1), self.end)
             windows.append((cur, chunk_end))
-            cur = chunk_end + timedelta(seconds=1)
+            cur = chunk_end + timedelta(microseconds=1)
         return windows
 
 
@@ -523,6 +802,7 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "satellite_precipitation",
         "canonical_variables": [
             "total_precipitation",
+            "precipitation_rate",
             "uncalibrated_precipitation",
             "precipitation_error",
             "high_quality_precipitation",
@@ -535,6 +815,7 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
             "hqprecipitation": "high_quality_precipitation",
             "probabilityliquidprecipitation": "probability_liquid_precipitation",
             "precipitation": "total_precipitation",
+            "precipitationqualityindex": "precipitation_error",
             "precip": "total_precipitation",
             "prcp": "total_precipitation",
             "pr": "total_precipitation",
@@ -594,6 +875,7 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "aliases": {
             "t2m": "2m_temperature",
             "2t": "2m_temperature",
+            "temp": "2m_temperature",
             "d2m": "2m_dewpoint_temperature",
             "2d": "2m_dewpoint_temperature",
             "dewpoint": "2m_dewpoint_temperature",
@@ -608,6 +890,9 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
             "fg10": "10m_wind_gust_since_previous_post_processing",
             "10fg": "10m_wind_gust_since_previous_post_processing",
             "tp": "total_precipitation",
+            "precip": "total_precipitation",
+            "precipitation": "total_precipitation",
+            "prcp": "total_precipitation",
             "sp": "surface_pressure",
             "msl": "mean_sea_level_pressure",
             "mslp": "mean_sea_level_pressure",
@@ -640,27 +925,94 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "description": "Trans-African Hydro-Meteorological Observatory (TAHMO) Ground Stations",
         "category": "in_situ",
         "canonical_variables": [
-            "2m_temperature",
-            "relative_humidity",
-            "total_precipitation",
-            "wind_speed",
-            "wind_from_direction",
-            "surface_solar_radiation_downwards",
             "surface_pressure",
+            "convective_precipitation",
+            "water_depth",
+            "electrical_conductivity",
+            "pore_water_electrical_conductivity",
+            "humidity_sensor_temperature",
+            "logger_battery_voltage",
+            "lightning_distance",
+            "lightning_strike_count",
+            "logger_pressure",
+            "logger_temperature",
+            "matric_potential",
+            "precipitation_drop_count",
+            "total_precipitation",
+            "precipitation_tip_count",
+            "permittivity_pore_water",
+            "relative_humidity",
+            "rain_rate",
+            "sunshine_duration",
+            "soil_moisture",
+            "surface_solar_radiation_downwards",
+            "surface_downwelling_shortwave_flux",
+            "canopy_temperature",
+            "2m_dewpoint_temperature",
+            "2m_temperature",
+            "precipitation_temperature",
+            "uv_index",
+            "vapor_pressure",
+            "wind_from_direction",
+            "wind_speed_of_gust",
+            "water_level",
+            "water_discharge",
+            "wind_speed",
+            "water_velocity",
         ],
         "aliases": {
+            "ap": "surface_pressure",
+            "pres": "surface_pressure",
+            "pressure": "surface_pressure",
+            "cp": "convective_precipitation",
+            "cumulative_precip": "convective_precipitation",
+            "cumulative_precipitation": "convective_precipitation",
+            "dw": "water_depth",
+            "ec": "electrical_conductivity",
+            "soil_electrical_conductivity": "electrical_conductivity",
+            "ew": "pore_water_electrical_conductivity",
+            "ht": "humidity_sensor_temperature",
+            "lb": "logger_battery_voltage",
+            "logger_battery": "logger_battery_voltage",
+            "ld": "lightning_distance",
+            "le": "lightning_strike_count",
+            "lightning_events": "lightning_strike_count",
+            "lp": "logger_pressure",
+            "lt": "logger_temperature",
+            "mp": "matric_potential",
+            "pd": "precipitation_drop_count",
+            "pr": "total_precipitation",
+            "precip": "total_precipitation",
+            "precipitation": "total_precipitation",
+            "pt": "precipitation_tip_count",
+            "pw": "permittivity_pore_water",
+            "rh": "relative_humidity",
+            "rn": "rain_rate",
+            "sd": "sunshine_duration",
+            "sm": "soil_moisture",
+            "volumetric_soil_moisture": "soil_moisture",
+            "sr": "surface_downwelling_shortwave_flux",
+            "rad": "surface_downwelling_shortwave_flux",
+            "solar_radiation": "surface_downwelling_shortwave_flux",
+            "ssrd": "surface_solar_radiation_downwards",
+            "tc": "canopy_temperature",
+            "td": "2m_dewpoint_temperature",
+            "dewpoint": "2m_dewpoint_temperature",
+            "dew_point_temperature": "2m_dewpoint_temperature",
             "te": "2m_temperature",
             "temp": "2m_temperature",
             "temperature": "2m_temperature",
-            "rh": "relative_humidity",
-            "pr": "total_precipitation",
-            "precip": "total_precipitation",
-            "ws": "wind_speed",
+            "tp": "precipitation_temperature",
+            "uv": "uv_index",
+            "vp": "vapor_pressure",
             "wd": "wind_from_direction",
-            "sr": "surface_solar_radiation_downwards",
-            "rad": "surface_solar_radiation_downwards",
-            "ap": "surface_pressure",
-            "pres": "surface_pressure",
+            "wg": "wind_speed_of_gust",
+            "wind_gust": "wind_speed_of_gust",
+            "gust": "wind_speed_of_gust",
+            "wl": "water_level",
+            "wq": "water_discharge",
+            "ws": "wind_speed",
+            "wv": "water_velocity",
         },
     },
     "ghcnd": {
@@ -668,24 +1020,57 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "category": "in_situ",
         "canonical_variables": [
             "2m_temperature",
+            "2m_temperature_max",
+            "2m_temperature_min",
             "2m_temperature_maximum",
             "2m_temperature_minimum",
+            "2m_dewpoint_temperature",
+            "diurnal_temperature_range",
             "total_precipitation",
+            "multiday_precipitation",
+            "multiday_precipitation_days",
             "snowfall",
             "snow_depth",
+            "wind_speed",
+            "wind_from_direction",
+            "wind_speed_of_gust",
+            "relative_humidity",
+            "surface_pressure",
+            "mean_sea_level_pressure",
+            "thunderstorm_indicator",
+            "dust_haze_indicator",
+            "evaporation",
         ],
         "aliases": {
-            "t2m_max": "2m_temperature_maximum",
-            "t2m_min": "2m_temperature_minimum",
+            "t2m": "2m_temperature",
+            "t2m_max": "2m_temperature_max",
+            "t2m_min": "2m_temperature_min",
             "t2m_mean": "2m_temperature",
-            "tmax": "2m_temperature_maximum",
-            "tmin": "2m_temperature_minimum",
+            "tmax": "2m_temperature_max",
+            "tmin": "2m_temperature_min",
             "tavg": "2m_temperature",
+            "dtr": "diurnal_temperature_range",
             "temperature": "2m_temperature",
+            "dewpoint": "2m_dewpoint_temperature",
             "precipitation": "total_precipitation",
             "prcp": "total_precipitation",
+            "pr": "total_precipitation",
+            "mdpr": "multiday_precipitation",
+            "dapr": "multiday_precipitation_days",
             "snow": "snowfall",
             "snwd": "snow_depth",
+            "awnd": "wind_speed",
+            "awdr": "wind_from_direction",
+            "wsfg": "wind_speed_of_gust",
+            "wind_gust": "wind_speed_of_gust",
+            "rhav": "relative_humidity",
+            "stp": "surface_pressure",
+            "slp": "mean_sea_level_pressure",
+            "wt03": "thunderstorm_indicator",
+            "wt08": "dust_haze_indicator",
+            "tobs": "2m_temperature",
+            "observation_temperature": "2m_temperature",
+            "evap": "evaporation",
         },
     },
     "cds_insitu": {
@@ -702,13 +1087,18 @@ GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
             "wind_from_direction",
             "snowfall",
             "snow_depth",
+            "snow_water_equivalent",
         ],
         "aliases": {
             "air_temperature": "2m_temperature",
             "dew_point_temperature": "2m_dewpoint_temperature",
             "precipitation_amount": "total_precipitation",
+            "accumulated_precipitation": "total_precipitation",
             "surface_air_pressure": "surface_pressure",
+            "air_pressure": "surface_pressure",
             "air_pressure_at_mean_sea_level": "mean_sea_level_pressure",
+            "air_pressure_at_sea_level": "mean_sea_level_pressure",
+            "fresh_snow": "snowfall",
             "temperature": "2m_temperature",
             "dewpoint": "2m_dewpoint_temperature",
             "precipitation": "total_precipitation",
@@ -776,6 +1166,9 @@ def find_spatial_dimensions(
     """
     Identify latitude and longitude dimension or coordinate names in an xarray object.
 
+    Prefers actual spatial dimension names (e.g., ('latitude', 'longitude'),
+    ('lat', 'lon'), ('y', 'x')) before falling back to non-dimension coordinates.
+
     Mathematical docstring:
     Input ds: Dataset or DataArray with arbitrary coordinate labels.
     Output: (lat_name, lon_name) strings if identified, else (None, None).
@@ -787,16 +1180,162 @@ def find_spatial_dimensions(
     lon_dim: Optional[str] = None
 
     for candidate in lat_candidates:
-        if candidate in ds.dims or candidate in ds.coords:
+        if candidate in ds.dims:
             lat_dim = candidate
             break
+    if lat_dim is None:
+        for candidate in lat_candidates:
+            if candidate in ds.coords:
+                lat_dim = candidate
+                break
 
     for candidate in lon_candidates:
-        if candidate in ds.dims or candidate in ds.coords:
+        if candidate in ds.dims:
             lon_dim = candidate
             break
+    if lon_dim is None:
+        for candidate in lon_candidates:
+            if candidate in ds.coords:
+                lon_dim = candidate
+                break
 
     return lat_dim, lon_dim
+
+
+def _sort_coord_ascending(ds: xr.Dataset, dim: str) -> xr.Dataset:
+    """Lazily sort a 1D coordinate dimension into monotonically ascending order."""
+    if dim not in ds.coords or ds.sizes.get(dim, 0) <= 1:
+        return ds
+    vals = np.asarray(ds[dim].values)
+    diffs = np.diff(vals)
+    if bool(np.all(diffs >= 0)):
+        return ds
+    if bool(np.all(diffs <= 0)):
+        return ds.isel({dim: slice(None, None, -1)})
+    return ds.sortby(dim)
+
+
+def slice_bbox_lon_aware(
+    ds: xr.Dataset,
+    bbox: SpatialBoundingBox,
+    lat_dim: str = "latitude",
+    lon_dim: str = "longitude",
+) -> xr.Dataset:
+    """
+    Slice an xarray Dataset to ``bbox`` handling both ``[-180, 180]`` and ``[0, 360)``
+    longitude conventions and ascending or descending latitude/longitude coordinates.
+
+    When the dataset uses ``[0, 360)`` longitudes and ``bbox`` spans the prime meridian
+    (``lon_min < 0 <= lon_max``), the query is split across ``[lon_min + 360, 360)`` and
+    ``[0, lon_max]``, concatenated along ``lon_dim``, wrapped to ``[-180, 180]``, and
+    sorted monotonically ascending along both ``lat_dim`` and ``lon_dim``.
+
+    Mathematical docstring:
+    Input ds: Gridded tensor of shape (..., N_lat, N_lon), lon in [0, 360) or [-180, 180].
+    Input bbox: [lat_min, lat_max] x [lon_min, lon_max] subset of [-90, 90] x [-180, 180].
+    Output ds_sub: Sliced tensor of shape (..., M_lat, M_lon) with ascending
+                   lat in [lat_min, lat_max] and ascending lon in [lon_min, lon_max] subset [-180, 180].
+    Complexity: O(N_lat + N_lon) index selection; Dask array laziness preserved.
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Input gridded dataset.
+    bbox : SpatialBoundingBox
+        Target spatial bounding box in WGS 84 ``[-180, 180]`` degrees.
+    lat_dim : str, default 'latitude'
+        Name of the latitude dimension/coordinate. Falls back to auto-detection if absent.
+    lon_dim : str, default 'longitude'
+        Name of the longitude dimension/coordinate. Falls back to auto-detection if absent.
+
+    Returns
+    -------
+    xr.Dataset
+        Spatially clipped dataset with longitudes in ``[-180, 180]`` and both
+        spatial coordinates sorted monotonically ascending.
+    """
+    parsed_bbox = bbox if isinstance(bbox, SpatialBoundingBox) else parse_spatial_bbox(bbox)
+    if parsed_bbox is None:
+        return ds
+
+    if (lat_dim not in ds.dims and lat_dim not in ds.coords) or (
+        lon_dim not in ds.dims and lon_dim not in ds.coords
+    ):
+        det_lat, det_lon = find_spatial_dimensions(ds)
+        if det_lat is not None and (lat_dim not in ds.dims and lat_dim not in ds.coords):
+            lat_dim = det_lat
+        if det_lon is not None and (lon_dim not in ds.dims and lon_dim not in ds.coords):
+            lon_dim = det_lon
+
+    if lat_dim not in ds.coords or lon_dim not in ds.coords:
+        raise SpatialCoverageError(
+            f"Cannot slice bbox: missing spatial coordinates ({lat_dim!r}, {lon_dim!r}) in dataset."
+        )
+
+    # 1. Order-aware latitude slice (handles both ascending and descending latitude grids)
+    lat_vals = np.asarray(ds[lat_dim].values)
+    lat_desc = bool(lat_vals.size >= 2 and lat_vals[0] > lat_vals[-1])
+    lat_slice = slice(parsed_bbox.lat_max, parsed_bbox.lat_min) if lat_desc else slice(parsed_bbox.lat_min, parsed_bbox.lat_max)
+    ds_lat = ds.sel({lat_dim: lat_slice})
+
+    # 2. Longitude convention detection & slicing
+    lon_vals = np.asarray(ds_lat[lon_dim].values)
+    if lon_vals.size == 0:
+        return _sort_coord_ascending(ds_lat, lat_dim)
+
+    lon_desc = bool(lon_vals.size >= 2 and lon_vals[0] > lon_vals[-1])
+    uses_0_360 = bool(np.nanmax(lon_vals) > 180.0 and np.nanmin(lon_vals) >= -1e-6)
+    orig_lon_attrs = dict(ds_lat[lon_dim].attrs)
+
+    def _lon_slice(lo: float, hi: float) -> slice:
+        return slice(hi, lo) if lon_desc else slice(lo, hi)
+
+    if uses_0_360:
+        if parsed_bbox.lon_min < 0.0 <= parsed_bbox.lon_max:
+            # Split across prime meridian: [lon_min + 360, 360) U [0, lon_max]
+            west_lo = parsed_bbox.lon_min + 360.0
+            if parsed_bbox.lon_min <= -180.0 and parsed_bbox.lon_max >= 180.0:
+                # Avoid duplicating the antimeridian point 180.0 present in [0, 180]
+                west_lo = 180.0 + 1e-9
+            west_hi = 360.0 - 1e-9
+
+            ds_west = ds_lat.sel({lon_dim: _lon_slice(west_lo, west_hi)})
+            ds_east = ds_lat.sel({lon_dim: _lon_slice(0.0, parsed_bbox.lon_max)})
+
+            if ds_west.sizes.get(lon_dim, 0) > 0:
+                west_lon = ds_west[lon_dim] - 360.0
+                west_lon.attrs = orig_lon_attrs
+                ds_west = ds_west.assign_coords({lon_dim: west_lon})
+
+            if ds_west.sizes.get(lon_dim, 0) > 0 and ds_east.sizes.get(lon_dim, 0) > 0:
+                ds_sub = xr.concat([ds_west, ds_east], dim=lon_dim)
+            elif ds_west.sizes.get(lon_dim, 0) > 0:
+                ds_sub = ds_west
+            else:
+                ds_sub = ds_east
+        elif parsed_bbox.lon_max < 0.0:
+            # Entirely in Western Hemisphere -> shift query to [180, 360)
+            ds_sub = ds_lat.sel({lon_dim: _lon_slice(parsed_bbox.lon_min + 360.0, parsed_bbox.lon_max + 360.0)})
+            if ds_sub.sizes.get(lon_dim, 0) > 0:
+                wrapped = ds_sub[lon_dim] - 360.0
+                wrapped.attrs = orig_lon_attrs
+                ds_sub = ds_sub.assign_coords({lon_dim: wrapped})
+        else:
+            # Entirely in Eastern Hemisphere [0, 180]
+            ds_sub = ds_lat.sel({lon_dim: _lon_slice(parsed_bbox.lon_min, parsed_bbox.lon_max)})
+    else:
+        ds_sub = ds_lat.sel({lon_dim: _lon_slice(parsed_bbox.lon_min, parsed_bbox.lon_max)})
+
+    # Ensure any residual >180 longitudes are normalized to [-180, 180]
+    if ds_sub.sizes.get(lon_dim, 0) > 0 and bool(np.nanmax(ds_sub[lon_dim].values) > 180.0):
+        wrapped = xr.where(ds_sub[lon_dim] > 180.0, ds_sub[lon_dim] - 360.0, ds_sub[lon_dim])
+        wrapped.attrs = orig_lon_attrs
+        ds_sub = ds_sub.assign_coords({lon_dim: wrapped})
+
+    # 3. Sort both latitude and longitude monotonically ascending
+    ds_sub = _sort_coord_ascending(ds_sub, lat_dim)
+    ds_sub = _sort_coord_ascending(ds_sub, lon_dim)
+    return ds_sub
 
 
 def enforce_wgs84_crs(
@@ -804,35 +1343,40 @@ def enforce_wgs84_crs(
     standardize_names: bool = True,
     wrap_lon_to_180: bool = True,
     grid_mapping_name: str = "spatial_ref",
+    sort_coords: bool = True,
 ) -> xr.Dataset:
     """
     Enforce WGS 84 (EPSG:4326) CRS compliance in an xarray.Dataset for gridded products.
 
     Operations:
-    1. Detects spatial dimensions and coordinates (latitude, longitude).
-    2. Standardizes dimension names to ('latitude', 'longitude') if standardize_names=True.
-    3. Normalizes longitude coordinates from [0, 360) to [-180, 180] degrees east if wrap_lon_to_180=True,
-       preserving Dask chunking lazily and maintaining monotonic ordering.
-    4. Enforces CF-compliant standard attributes (standard_name, units, axis) on coordinates.
-    5. Injects CF grid_mapping container variable ('spatial_ref') with complete OGC WKT parameters.
-    6. Attaches 'grid_mapping' attribute to all multi-dimensional spatial data variables.
-    7. Employs rioxarray write_crs if rioxarray is installed; falls back to pyproj or native CF attributes.
+    1. Detects spatial dimensions and coordinates (``(y, x)``, ``(lat, lon)``,
+       ``(latitude, longitude)``, and uppercase variants).
+    2. Standardizes dimension names to ``('latitude', 'longitude')`` if ``standardize_names=True``.
+    3. Normalizes longitude coordinates from ``[0, 360)`` to ``[-180, 180]`` degrees east if
+       ``wrap_lon_to_180=True``, preserving Dask chunking lazily.
+    4. Sorts both latitude and longitude coordinates monotonically ascending if ``sort_coords=True``.
+    5. Enforces CF-compliant standard attributes (``standard_name``, ``units``, ``axis``) on coordinates.
+    6. Injects CF grid_mapping container variable (``spatial_ref``) with complete OGC WKT parameters.
+    7. Attaches ``grid_mapping`` attribute to all multi-dimensional spatial data variables.
+    8. Employs rioxarray ``write_crs`` if rioxarray is installed; falls back to pyproj or native CF attributes.
 
     Mathematical docstring:
     Input ds: Dataset of shape (..., N_lat, N_lon) with coordinates in degrees.
-    Output ds: Dataset of shape (..., N_lat, N_lon) with standard WGS 84 CF grid_mapping.
+    Output ds: Dataset of shape (..., N_lat, N_lon) with ascending WGS 84 coordinates and CF grid_mapping.
     Complexity: O(N_lat + N_lon) metadata and coordinate alignment; lazy dask evaluation preserved.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Input gridded weather dataset (ERA5, IMERG, etc.).
+        Input gridded weather dataset (ERA5, IMERG, topography, etc.).
     standardize_names : bool, default True
-        Whether to rename lat/lon dimensions to 'latitude' and 'longitude'.
+        Whether to rename spatial dimensions (``y/x``, ``lat/lon``) to ``latitude`` and ``longitude``.
     wrap_lon_to_180 : bool, default True
-        Whether to wrap longitudes > 180 to [-180, 180] degrees east.
+        Whether to wrap longitudes > 180 to ``[-180, 180]`` degrees east.
     grid_mapping_name : str, default 'spatial_ref'
         Name of the CF coordinate reference variable to inject.
+    sort_coords : bool, default True
+        Whether to ensure both latitude and longitude coordinates are sorted monotonically ascending.
 
     Returns
     -------
@@ -846,12 +1390,16 @@ def enforce_wgs84_crs(
         logger.warning("Could not identify spatial dimensions for CRS enforcement; leaving dataset unchanged.")
         return ds_out
 
-    # 1. Standardize coordinate names if requested
+    # 1. Standardize coordinate/dimension names (y/x, lat/lon -> latitude/longitude)
     rename_dict: Dict[str, str] = {}
     if standardize_names:
         if lat_dim != "latitude":
+            if "latitude" in ds_out.coords and "latitude" not in ds_out.dims:
+                ds_out = ds_out.drop_vars("latitude")
             rename_dict[lat_dim] = "latitude"
         if lon_dim != "longitude":
+            if "longitude" in ds_out.coords and "longitude" not in ds_out.dims:
+                ds_out = ds_out.drop_vars("longitude")
             rename_dict[lon_dim] = "longitude"
         if rename_dict:
             ds_out = ds_out.rename(rename_dict)
@@ -859,26 +1407,34 @@ def enforce_wgs84_crs(
             lon_dim = "longitude"
 
     # 2. Normalize longitude from [0, 360) to [-180, 180]
-    lon_vals = ds_out[lon_dim].values
-    if wrap_lon_to_180 and np.any(lon_vals > 180.0):
+    lon_vals = np.asarray(ds_out[lon_dim].values)
+    if wrap_lon_to_180 and lon_vals.size > 0 and bool(np.nanmax(lon_vals) > 180.0):
+        orig_attrs = dict(ds_out[lon_dim].attrs)
         wrapped = xr.where(ds_out[lon_dim] > 180.0, ds_out[lon_dim] - 360.0, ds_out[lon_dim])
+        wrapped.attrs = orig_attrs
         ds_out = ds_out.assign_coords({lon_dim: wrapped})
-        # Re-sort monotonically if wrapping disrupted monotonicity
+
+    # 3. Sort latitude and longitude coordinates monotonically ascending (lazily)
+    if sort_coords:
+        ds_out = _sort_coord_ascending(ds_out, lat_dim)
+        ds_out = _sort_coord_ascending(ds_out, lon_dim)
+    elif wrap_lon_to_180 and ds_out.sizes.get(lon_dim, 0) > 1:
         if not bool(np.all(np.diff(ds_out[lon_dim].values) >= 0)):
             ds_out = ds_out.sortby(lon_dim)
 
-    # 3. Coordinate sanity verification
-    min_lat = float(ds_out[lat_dim].min().values)
-    max_lat = float(ds_out[lat_dim].max().values)
-    min_lon = float(ds_out[lon_dim].min().values)
-    max_lon = float(ds_out[lon_dim].max().values)
+    # 4. Coordinate sanity verification
+    if ds_out.sizes.get(lat_dim, 0) > 0:
+        min_lat = float(np.nanmin(ds_out[lat_dim].values))
+        max_lat = float(np.nanmax(ds_out[lat_dim].values))
+        if not (-90.001 <= min_lat <= 90.001 and -90.001 <= max_lat <= 90.001):
+            raise CRSComplianceError(f"Latitude out of physical range [-90, 90]: [{min_lat}, {max_lat}]")
+    if ds_out.sizes.get(lon_dim, 0) > 0:
+        min_lon = float(np.nanmin(ds_out[lon_dim].values))
+        max_lon = float(np.nanmax(ds_out[lon_dim].values))
+        if not (-180.001 <= min_lon <= 180.001 and -180.001 <= max_lon <= 180.001):
+            raise CRSComplianceError(f"Longitude out of standard range [-180, 180]: [{min_lon}, {max_lon}]")
 
-    if not (-90.001 <= min_lat <= 90.001 and -90.001 <= max_lat <= 90.001):
-        raise CRSComplianceError(f"Latitude out of physical range [-90, 90]: [{min_lat}, {max_lat}]")
-    if not (-180.001 <= min_lon <= 180.001 and -180.001 <= max_lon <= 180.001):
-        raise CRSComplianceError(f"Longitude out of standard range [-180, 180]: [{min_lon}, {max_lon}]")
-
-    # 4. Enforce CF coordinate attributes
+    # 5. Enforce CF coordinate attributes
     ds_out[lat_dim].attrs.update({
         "standard_name": "latitude",
         "long_name": "latitude",
@@ -892,7 +1448,7 @@ def enforce_wgs84_crs(
         "axis": "X",
     })
 
-    # 5. Build CF grid_mapping attributes (Multi-tier: pyproj -> static dictionary)
+    # 6. Build CF grid_mapping attributes (Multi-tier: pyproj -> static dictionary)
     cf_attrs: Dict[str, Any] = dict(WGS84_CF_ATTRIBUTES)
     if HAS_PYPROJ:
         try:
@@ -904,16 +1460,18 @@ def enforce_wgs84_crs(
         except Exception as exc:
             logger.debug("pyproj CRS generation fallback: %s", exc)
 
-    # 6. Inject CF grid mapping scalar container
+    # 7. Inject CF grid mapping scalar container
+    if grid_mapping_name in ds_out.coords:
+        ds_out = ds_out.drop_vars(grid_mapping_name)
     ds_out[grid_mapping_name] = xr.DataArray(np.int32(0), attrs=cf_attrs)
 
-    # 7. Tag all multi-dimensional spatial data variables with grid_mapping
+    # 8. Tag all multi-dimensional spatial data variables with grid_mapping
     for var_name, da in ds_out.data_vars.items():
         if var_name != grid_mapping_name:
             if lat_dim in da.dims and lon_dim in da.dims:
                 da.attrs["grid_mapping"] = grid_mapping_name
 
-    # 8. rioxarray integration if available
+    # 9. rioxarray integration if available
     if HAS_RIOXARRAY:
         try:
             ds_out = ds_out.rio.write_crs("EPSG:4326", inplace=False)
@@ -922,6 +1480,107 @@ def enforce_wgs84_crs(
             logger.debug("rioxarray write_crs skipped: %s", exc)
 
     return ds_out
+
+
+def validate_gridded_dataset(
+    ds: xr.Dataset,
+    bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
+    *,
+    product_name: str = "gridded",
+    require_crs: bool = False,
+    strict: bool = True,
+) -> CRSValidationResult:
+    """
+    Validate spatial coordinates, physical WGS 84 bounds, optional CRS metadata, and
+    spatial coverage against a requested bounding box ``bbox``.
+
+    Mathematical docstring:
+    Input ds: Gridded Dataset with spatial domain [lat_ds_min, lat_ds_max] x [lon_ds_min, lon_ds_max].
+    Input bbox (optional): Requested domain [lat_min, lat_max] x [lon_min, lon_max].
+    Check: Verifies intersection is non-empty when bbox is supplied, raising SpatialCoverageError
+           if disjoint (strict=True).
+
+    Parameters
+    ----------
+    ds : xr.Dataset
+        Gridded dataset to validate.
+    bbox : Optional[Union[SpatialBoundingBox, Sequence[float], str]], default None
+        Optional requested spatial bounding box to check coverage against.
+    product_name : str, default 'gridded'
+        Human-readable product identifier for diagnostic messages.
+    require_crs : bool, default False
+        If True, require CF grid_mapping metadata and coordinate units in addition to
+        spatial coverage checks.
+    strict : bool, default True
+        If True, raise SpatialCoverageError / CRSComplianceError on validation failure.
+
+    Returns
+    -------
+    CRSValidationResult
+        Structured validation container including bounds and any issues.
+    """
+    crs_res = validate_crs_compliance(ds, strict=False)
+    issues: List[str] = list(crs_res.issues) if require_crs else [
+        msg for msg in crs_res.issues
+        if "Missing recognized spatial dimensions" in msg
+        or "Latitude bounds" in msg
+        or "Longitude bounds" in msg
+    ]
+
+    lat_dim, lon_dim = crs_res.spatial_dims
+    parsed_bbox = parse_spatial_bbox(bbox) if bbox is not None else None
+
+    if parsed_bbox is not None:
+        if lat_dim is None or lon_dim is None:
+            msg = f"[{product_name}] Cannot verify bbox coverage: missing spatial dimensions."
+            issues.append(msg)
+            if strict:
+                raise SpatialCoverageError(msg)
+        else:
+            lat_vals = np.asarray(ds[lat_dim].values)
+            lon_vals = np.asarray(ds[lon_dim].values)
+            if lat_vals.size == 0 or lon_vals.size == 0:
+                msg = f"[{product_name}] Gridded dataset has empty spatial coordinates for bbox {parsed_bbox}."
+                issues.append(msg)
+                if strict:
+                    raise SpatialCoverageError(msg)
+            else:
+                if bool(np.nanmax(lon_vals) > 180.0):
+                    lon_vals = np.where(lon_vals > 180.0, lon_vals - 360.0, lon_vals)
+                grid_lat_min, grid_lat_max = float(np.nanmin(lat_vals)), float(np.nanmax(lat_vals))
+                grid_lon_min, grid_lon_max = float(np.nanmin(lon_vals)), float(np.nanmax(lon_vals))
+
+                if (
+                    parsed_bbox.lat_max < grid_lat_min
+                    or parsed_bbox.lat_min > grid_lat_max
+                    or parsed_bbox.lon_max < grid_lon_min
+                    or parsed_bbox.lon_min > grid_lon_max
+                ):
+                    msg = (
+                        f"[{product_name}] Requested bbox {parsed_bbox} is completely outside "
+                        f"the dataset's native bounds: lat=[{grid_lat_min}, {grid_lat_max}], "
+                        f"lon=[{grid_lon_min}, {grid_lon_max}]."
+                    )
+                    issues.append(msg)
+                    if strict:
+                        raise SpatialCoverageError(msg)
+
+    is_compliant = len(issues) == 0
+    result = CRSValidationResult(
+        is_compliant=is_compliant,
+        epsg_code=crs_res.epsg_code if is_compliant else None,
+        crs_name=crs_res.crs_name,
+        spatial_dims=crs_res.spatial_dims,
+        lat_bounds=crs_res.lat_bounds,
+        lon_bounds=crs_res.lon_bounds,
+        has_grid_mapping=crs_res.has_grid_mapping,
+        issues=issues,
+    )
+
+    if strict and not is_compliant:
+        raise CRSComplianceError(f"[{product_name}] Gridded dataset validation failed: {'; '.join(issues)}")
+
+    return result
 
 
 def validate_crs_compliance(
@@ -1041,6 +1700,31 @@ def detect_station_network_heuristic(station_id: str) -> Optional[str]:
     return None
 
 
+def _lookup_registry_variable_pool(extractor_name: str) -> Set[str]:
+    """Resolve valid variable names and aliases from SourceRegistry without heavy imports."""
+    if not extractor_name:
+        return set()
+    try:
+        from .registry import SourceRegistry
+
+        if not SourceRegistry.has(extractor_name):
+            return set()
+        spec = SourceRegistry.get(extractor_name)
+    except Exception:
+        return set()
+
+    pool: Set[str] = set()
+    for key, var_spec in spec.variables.items():
+        pool.add(key)
+        pool.add(key.lower())
+        pool.add(var_spec.canonical_name)
+        pool.add(var_spec.canonical_name.lower())
+        for alias in var_spec.aliases:
+            pool.add(alias)
+            pool.add(alias.lower())
+    return pool
+
+
 def suggest_extractor_for_variable(variable_name: str) -> List[str]:
     """
     Identify which MasharikiWeather extractors support a given meteorological variable.
@@ -1050,8 +1734,25 @@ def suggest_extractor_for_variable(variable_name: str) -> List[str]:
     Output: List of extractor names supporting the variable or its aliases.
     """
     clean = str(variable_name).strip().lower().replace(" ", "_")
+    found: List[str] = []
     if clean in CANONICAL_VARIABLE_EXTRACTOR_MAP:
-        return list(CANONICAL_VARIABLE_EXTRACTOR_MAP[clean])
+        found.extend(CANONICAL_VARIABLE_EXTRACTOR_MAP[clean])
+
+    # Augment with registered plugin sources from SourceRegistry (MW-32, MW-60)
+    try:
+        from .registry import SourceRegistry
+
+        for src in SourceRegistry.list_sources():
+            if src in found or (src == "ghcn" and "ghcnd" in found):
+                continue
+            spec = SourceRegistry.get(src)
+            if SourceRegistry._match_variable_in_spec(spec, clean) is not None:
+                found.append(src)
+    except Exception:
+        pass
+
+    if found:
+        return found
 
     # Check fuzzy matches across all known variables
     all_known = list(CANONICAL_VARIABLE_EXTRACTOR_MAP.keys())
@@ -1090,7 +1791,7 @@ def validate_variables(
         Direct set of valid variables for this extractor. If None, resolved from registry.
     extractor_name : Optional[str]
         Identifier of the calling extractor ('imerg', 'era5', 'tahmo', etc.).
-    fixed : bool, default True
+    strict : bool, default True
         If True, raises VariableNotAvailableError when any requested variable is unavailable.
         If False, issues UserWarning and returns sanitized results.
 
@@ -1104,10 +1805,12 @@ def validate_variables(
 
     if available_variables is not None:
         avail_pool = set(available_variables)
-    elif registry_entry:
-        avail_pool = set(registry_entry["canonical_variables"]).union(registry_entry.get("aliases", {}).keys())
     else:
         avail_pool = set()
+        if registry_entry:
+            avail_pool.update(registry_entry["canonical_variables"])
+            avail_pool.update(registry_entry.get("aliases", {}).keys())
+        avail_pool.update(_lookup_registry_variable_pool(ext_key))
 
     clean_requested = [str(v).strip() for v in requested_variables]
     valid_vars: List[str] = []
@@ -1390,8 +2093,17 @@ def validate_temporal_coverage(
 
         if not df.empty and "start_date" in df.columns and "end_date" in df.columns:
             st_ids = df[id_col].astype(str).str.strip().values
-            st_start = pd.to_datetime(df["start_date"], errors="coerce")
-            st_end = pd.to_datetime(df["end_date"], errors="coerce").fillna(pd.Timestamp.max)
+
+            def _series_to_utc_naive(series: pd.Series) -> pd.Series:
+                try:
+                    parsed = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
+                except TypeError:
+                    parsed = pd.to_datetime(series, errors="coerce", utc=True)
+                return parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+
+            st_start = _series_to_utc_naive(df["start_date"])
+            st_end = _series_to_utc_naive(df["end_date"])
+            st_end = st_end.fillna(pd.Timestamp.max)
 
             # Vectorized masks
             pre_comm_mask = (st_start > q_end).values
@@ -1446,8 +2158,99 @@ def validate_temporal_coverage(
 
 
 # =====================================================================
-# 7. Base Extractor Class
+# 7. Typed Extraction Contracts & Base Extractor Classes
 # =====================================================================
+
+
+@dataclass(frozen=True)
+class ExtractionRequest:
+    """
+    Typed request container for standardized MasharikiWeather extractions.
+
+    Mathematical docstring:
+    Specifies a spatiotemporal extraction domain:
+      temporal: [start_date, end_date] normalized to UTC-naive timestamps
+      spatial: bbox subset of [-90, 90] x [-180, 180] and/or N_stations identifiers
+      variables: sequence of V_req requested variable names
+    """
+
+    source: str
+    start_date: pd.Timestamp
+    end_date: pd.Timestamp
+    bbox: Optional[SpatialBoundingBox] = None
+    variables: Optional[Tuple[str, ...]] = None
+    stations: Optional[Tuple[str, ...]] = None
+    output_dir: Optional[Path] = None
+    levels: Optional[Tuple[int, ...]] = None
+    harmonize: bool = True
+    resume: bool = True
+    overwrite: bool = False
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        s, e = parse_date_bounds(self.start_date, self.end_date, inclusive_date_only=True)
+        object.__setattr__(self, "start_date", s)
+        object.__setattr__(self, "end_date", e)
+        if self.bbox is not None and not isinstance(self.bbox, SpatialBoundingBox):
+            object.__setattr__(self, "bbox", parse_spatial_bbox(self.bbox))
+        if self.variables is not None:
+            if isinstance(self.variables, str):
+                object.__setattr__(self, "variables", (self.variables.strip(),))
+            elif not isinstance(self.variables, tuple):
+                object.__setattr__(self, "variables", tuple(str(v).strip() for v in self.variables))
+        if self.stations is not None:
+            if isinstance(self.stations, str):
+                object.__setattr__(self, "stations", (self.stations.strip(),))
+            elif not isinstance(self.stations, tuple):
+                object.__setattr__(self, "stations", tuple(str(st).strip() for st in self.stations))
+        if self.output_dir is not None and not isinstance(self.output_dir, Path):
+            object.__setattr__(self, "output_dir", Path(self.output_dir))
+        if self.levels is not None and not isinstance(self.levels, tuple):
+            object.__setattr__(self, "levels", tuple(int(lv) for lv in self.levels))
+
+
+@dataclass
+class ExtractionResult:
+    """
+    Typed result container returned by standardized extraction workflows.
+
+    Attributes
+    ----------
+    source : str
+        Canonical source identifier (e.g., 'tahmo', 'era5', 'imerg').
+    modality : Literal['station', 'gridded', 'point', 'static']
+        Extraction data modality.
+    paths : List[Path]
+        Persisted output artifact paths (Parquet files or Zarr stores).
+    data : Optional[Union[pd.DataFrame, xr.Dataset]]
+        Optional in-memory DataFrame (station/point) or xarray Dataset (gridded).
+    metadata_paths : Dict[str, Path]
+        Optional companion metadata catalog paths (e.g., 'installation', 'parameters').
+    start_date : Optional[pd.Timestamp]
+        Effective start timestamp of extracted data (UTC-naive).
+    end_date : Optional[pd.Timestamp]
+        Effective end timestamp of extracted data (UTC-naive).
+    variables : List[str]
+        Canonical variables included in the extracted output.
+    diagnostics : List[str]
+        Non-fatal warnings or extraction diagnostics.
+    """
+
+    source: str
+    modality: Literal["station", "gridded", "point", "static"] = "station"
+    paths: List[Path] = field(default_factory=list)
+    data: Optional[Union[pd.DataFrame, xr.Dataset]] = None
+    metadata_paths: Dict[str, Path] = field(default_factory=dict)
+    start_date: Optional[pd.Timestamp] = None
+    end_date: Optional[pd.Timestamp] = None
+    variables: List[str] = field(default_factory=list)
+    diagnostics: List[str] = field(default_factory=list)
+
+    @property
+    def primary_path(self) -> Optional[Path]:
+        """Return the first persisted output path, if any."""
+        return self.paths[0] if self.paths else None
+
 
 class BaseExtractor(ABC):
     """
@@ -1459,6 +2262,7 @@ class BaseExtractor(ABC):
 
     extractor_name: str = "base"
     network_name: str = ""
+    modality: Literal["station", "gridded", "point", "static"] = "station"
     supported_variables: Optional[Set[str]] = None
     operational_bounds: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None
 
@@ -1480,6 +2284,29 @@ class BaseExtractor(ABC):
         Validate and construct standard SpatialBoundingBox.
         """
         return SpatialBoundingBox(lat_min=lat_min, lat_max=lat_max, lon_min=lon_min, lon_max=lon_max)
+
+    def parse_bbox(
+        self,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]],
+    ) -> Optional[SpatialBoundingBox]:
+        """Parse and validate a bounding box input using canonical coordinate ordering."""
+        return parse_spatial_bbox(bbox)
+
+    def parse_date_bounds(
+        self,
+        start_date: Union[str, datetime, date, pd.Timestamp],
+        end_date: Union[str, datetime, date, pd.Timestamp],
+        *,
+        inclusive_date_only: bool = True,
+        hourly_end: bool = False,
+    ) -> Tuple[pd.Timestamp, pd.Timestamp]:
+        """Parse and validate inclusive UTC-naive date bounds."""
+        return parse_date_bounds(
+            start_date,
+            end_date,
+            inclusive_date_only=inclusive_date_only,
+            hourly_end=hourly_end,
+        )
 
     def validate_temporal_range(
         self,
@@ -1554,6 +2381,7 @@ class BaseExtractor(ABC):
         ds: xr.Dataset,
         standardize_names: bool = True,
         wrap_lon_to_180: bool = True,
+        sort_coords: bool = True,
     ) -> xr.Dataset:
         """
         Enforce WGS 84 (EPSG:4326) CRS compliance and CF-1.8 grid_mapping on dataset.
@@ -1562,6 +2390,7 @@ class BaseExtractor(ABC):
             ds=ds,
             standardize_names=standardize_names,
             wrap_lon_to_180=wrap_lon_to_180,
+            sort_coords=sort_coords,
         )
 
     def validate_crs(
@@ -1653,3 +2482,311 @@ class BaseExtractor(ABC):
             chunk_days=chunk_days,
             use_arco=use_arco,
         )
+
+    def build_request(
+        self,
+        start_date: Union[str, date, datetime, pd.Timestamp],
+        end_date: Union[str, date, datetime, pd.Timestamp],
+        *,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
+        stations: Optional[Union[str, Sequence[str]]] = None,
+        output_dir: Optional[Union[str, Path]] = None,
+        levels: Optional[Sequence[int]] = None,
+        harmonize: bool = True,
+        resume: bool = True,
+        overwrite: bool = False,
+        **extra: Any,
+    ) -> ExtractionRequest:
+        """Construct a validated ExtractionRequest bound to this extractor."""
+        s_ts, e_ts = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
+        return ExtractionRequest(
+            source=self.extractor_name,
+            start_date=s_ts,
+            end_date=e_ts,
+            bbox=parse_spatial_bbox(bbox) if bbox is not None else None,
+            variables=variables,  # type: ignore[arg-type]
+            stations=stations,  # type: ignore[arg-type]
+            output_dir=Path(output_dir) if output_dir is not None else None,
+            levels=tuple(int(lv) for lv in levels) if levels is not None else None,
+            harmonize=harmonize,
+            resume=resume,
+            overwrite=overwrite,
+            extra=extra,
+        )
+
+
+class BaseStationExtractor(BaseExtractor):
+    """
+    Abstract base contract for in-situ / ground-station weather extractors
+    (e.g., TAHMO, GHCN, CDS In-Situ, and third-party station plugins).
+    """
+
+    modality: Literal["station", "gridded", "point", "static"] = "station"
+
+    def get_stations(
+        self,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        """Discover available station metadata within an optional bounding box."""
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement get_stations().")
+
+    @staticmethod
+    def normalize_time_index(df: pd.DataFrame, time_col: str = "time") -> pd.DataFrame:
+        """
+        Ensure station observation timestamps are tz-naive UTC and monotonically sorted.
+
+        Mathematical docstring:
+        Input df: Table of shape (T_rows, C_cols) with DatetimeIndex or ``time_col``.
+        Output df: Table of shape (T_rows, C_cols) with tz-naive UTC timestamps sorted ascending.
+        """
+        if df.empty:
+            return df
+        out = df.copy()
+        if time_col in out.columns:
+            ts = pd.to_datetime(out[time_col], utc=True)
+            out[time_col] = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+            out = out.sort_values(time_col)
+        elif isinstance(out.index, pd.DatetimeIndex):
+            idx = out.index
+            if idx.tz is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+            out.index = idx
+            out.index.name = time_col
+            out = out.sort_index()
+        return out
+
+
+class BaseGriddedExtractor(BaseExtractor):
+    """
+    Abstract base contract for gridded reanalysis, satellite, and static raster extractors
+    (e.g., ERA5, IMERG, CHIRPS, and third-party gridded plugins).
+    """
+
+    modality: Literal["station", "gridded", "point", "static"] = "gridded"
+
+    def slice_bbox(
+        self,
+        ds: xr.Dataset,
+        bbox: Union[SpatialBoundingBox, Sequence[float], str],
+        lat_dim: str = "latitude",
+        lon_dim: str = "longitude",
+    ) -> xr.Dataset:
+        """Slice dataset to bbox handling [0, 360) longitude wrap and coordinate order."""
+        parsed = bbox if isinstance(bbox, SpatialBoundingBox) else parse_spatial_bbox(bbox)
+        if parsed is None:
+            return ds
+        return slice_bbox_lon_aware(ds=ds, bbox=parsed, lat_dim=lat_dim, lon_dim=lon_dim)
+
+    def validate_dataset(
+        self,
+        ds: xr.Dataset,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], str]] = None,
+        *,
+        require_crs: bool = False,
+        strict: bool = True,
+    ) -> CRSValidationResult:
+        """Validate gridded dataset spatial bounds, optional CRS metadata, and bbox coverage."""
+        return validate_gridded_dataset(
+            ds=ds,
+            bbox=bbox,
+            product_name=self.extractor_name,
+            require_crs=require_crs,
+            strict=strict,
+        )
+
+
+class BasePointAPIWrapper(BaseExtractor):
+    """
+    Unified base class for point-query reanalysis and satellite API wrappers
+    (CAMS, MERRA-2, Open-Meteo, NASA POWER, PVGIS, SARAH-3, LANDSAF, TROPOMI).
+
+    Provides:
+    - Hardened cache directory resolution via ``resolve_cache_dir``.
+    - String-safe variable normalization (``isinstance(variables, str) -> [variables]``).
+    - Full deterministic cache keys incorporating ``location_name``, ``variables``,
+      and ``components``.
+    - Atomic Parquet cache writes via UUID sibling temp file + ``os.replace``.
+    - Tz-naive UTC output reshaping for both ``wide`` and ``long`` tabular layouts.
+    - Seamless bridge between canonical ``.extract(...)`` and deprecated ``.query(...)``.
+    """
+
+    extractor_name: str = "point_api"
+    modality: Literal["station", "gridded", "point", "static"] = "point"
+
+    def __init__(
+        self,
+        cache_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
+        max_workers: int = 8,
+        rate_limit_delay: float = 0.1,
+        source_name: Optional[str] = None,
+    ) -> None:
+        self.cache_dir: Path = resolve_cache_dir(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_ttl_hours: float = float(cache_ttl_hours)
+        worker_source = source_name or self.extractor_name
+        self.max_workers: int = clamp_max_workers(
+            max_workers, default=8, max_cap=None, source=worker_source
+        )
+        self.rate_limit_delay: float = float(rate_limit_delay)
+
+    @staticmethod
+    def _normalize_variables(
+        variables: Optional[Union[str, Sequence[str]]],
+    ) -> Optional[List[str]]:
+        """
+        Normalize a single variable string or sequence into a clean list of strings.
+
+        Prevents accidental character iteration when callers pass ``variables="ghi"``.
+        """
+        if variables is None:
+            return None
+        if isinstance(variables, str):
+            cleaned = variables.strip()
+            return [cleaned] if cleaned else []
+        return [str(v).strip() for v in variables if str(v).strip()]
+
+    def _get_cache_path(
+        self,
+        prefix: str,
+        params: Dict[str, Any],
+        *,
+        location_name: Optional[str] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
+        components: Optional[Union[str, Sequence[str]]] = None,
+    ) -> Path:
+        """
+        Build a deterministic cache file path incorporating all request parameters,
+        including ``location_name``, normalized ``variables``, and ``components``.
+        """
+        key_payload: Dict[str, Any] = dict(params)
+        if location_name is not None:
+            key_payload["location_name"] = str(location_name)
+        if variables is not None:
+            norm_vars = self._normalize_variables(variables)
+            key_payload["variables"] = sorted(norm_vars) if norm_vars is not None else None
+        elif "variables" in key_payload and key_payload["variables"] is not None:
+            norm_vars = self._normalize_variables(key_payload["variables"])
+            key_payload["variables"] = sorted(norm_vars) if norm_vars is not None else None
+        if components is not None:
+            norm_comp = self._normalize_variables(components)
+            key_payload["components"] = sorted(norm_comp) if norm_comp is not None else None
+        elif "components" in key_payload and key_payload["components"] is not None:
+            norm_comp = self._normalize_variables(key_payload["components"])
+            key_payload["components"] = sorted(norm_comp) if norm_comp is not None else None
+
+        digest = hashlib.sha256(
+            json.dumps(key_payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:16]
+        return self.cache_dir / f"{prefix}_{digest}.parquet"
+
+    def _is_cache_valid(self, path: Path) -> bool:
+        """Return True if cached Parquet exists, is non-empty, and is within TTL."""
+        if not path.exists():
+            return False
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        if stat.st_size <= 0:
+            return False
+        age_hours = (time.time() - stat.st_mtime) / 3600.0
+        return age_hours < self.cache_ttl_hours
+
+    def _write_cache_parquet(self, df: pd.DataFrame, path: Path) -> Path:
+        """
+        Atomically write a DataFrame to Parquet via a UUID sibling temporary file
+        and ``os.replace`` so readers never observe truncated cache files.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            df.to_parquet(tmp_path)
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        return path
+
+    def _read_cache_parquet(self, path: Path) -> pd.DataFrame:
+        """Read a cached Parquet DataFrame and guarantee tz-naive UTC timestamps."""
+        df = pd.read_parquet(path)
+        if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
+            df.index = df.index.tz_convert("UTC").tz_localize(None)
+        if "time" in df.columns and pd.api.types.is_datetime64_any_dtype(df["time"]):
+            if getattr(df["time"].dt, "tz", None) is not None:
+                df["time"] = df["time"].dt.tz_convert("UTC").dt.tz_localize(None)
+        return df
+
+    def extract(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Canonical extraction entry point (delegates to legacy query() if overridden)."""
+        if type(self).query is not BasePointAPIWrapper.query:
+            return self.query(*args, **kwargs)
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement extract().")
+
+    def query(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Deprecated alias delegating to ``extract(...)``."""
+        if type(self).extract is not BasePointAPIWrapper.extract:
+            warnings.warn(
+                f"{self.__class__.__name__}.query() is deprecated; call .extract() instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return self.extract(*args, **kwargs)
+        raise NotImplementedError(f"{self.__class__.__name__} does not implement extract() or query().")
+
+    def __call__(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Forward direct invocation to canonical ``extract(...)``."""
+        return self.extract(*args, **kwargs)
+
+    def _reshape_output(
+        self,
+        records: List[Dict[str, Any]],
+        format: str = "wide",
+        column_key: str = "location",
+    ) -> pd.DataFrame:
+        """
+        Reshape standardized observation records into tz-naive UTC wide or long DataFrames.
+
+        Mathematical docstring:
+        Input:
+            records: list of N_records dicts with keys ['time', 'location', 'lat', 'lon', 'variable', 'value']
+        Output:
+            - Wide format: shape (T_timestamps, N_locations * C_variables) or (T_timestamps, C_variables),
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: shape (N_records, <=6) with tz-naive UTC 'time' column.
+        """
+        if not records:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(records)
+        if "time" in df.columns:
+            t_utc = pd.to_datetime(df["time"], utc=True)
+            df["time"] = t_utc.dt.tz_convert("UTC").dt.tz_localize(None)
+
+        if format.lower() == "long":
+            cols_order = [
+                c for c in ["time", "location", "lat", "lon", "variable", "value"] if c in df.columns
+            ]
+            sort_cols = ["time", "location"] if "location" in df.columns else ["time"]
+            return df[cols_order].sort_values(by=sort_cols).reset_index(drop=True)
+
+        if "time" in df.columns and "variable" in df.columns and "value" in df.columns:
+            pivot_idx = "time"
+            if column_key in df.columns and df[column_key].nunique() > 1:
+                pivot_cols = [column_key, "variable"]
+            else:
+                pivot_cols = ["variable"]
+            wide = df.pivot_table(index=pivot_idx, columns=pivot_cols, values="value", aggfunc="first")
+            if isinstance(wide.index, pd.DatetimeIndex) and wide.index.tz is not None:
+                wide.index = wide.index.tz_convert("UTC").tz_localize(None)
+            wide.index.name = "time"
+            return wide.sort_index()
+
+        return df

@@ -9,26 +9,28 @@ import logging
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
+from ..registry import SourceRegistry, register_source
 from .common import (
-    DEFAULT_CACHE_DIR,
-    _BaseDatasetWrapper,
-    _normalize_locations,
-    _parse_date,
-    _safe_request,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    http_get_bytes,
+    parse_utc_naive,
+    resolve_date_window,
+    resolve_point_locations,
+    write_output_parquet,
 )
 
 logger = logging.getLogger("MasharikiWeather.NASAPower")
 
 # Parameter catalog with descriptions, units, canonical aliases, and typical data latency
 NASA_POWER_CATALOG: Dict[str, Dict[str, Any]] = {
-    # --- Solar Irradiance & Radiation ---
+    # Solar Irradiance & Radiation
     "ALLSKY_SFC_SW_DWN": {
         "aliases": ["ghi", "allsky_ghi", "solar_radiation", "solar_rad", "rad", "surface_solar"],
         "description": "All Sky Surface Shortwave Downward Irradiance (GHI)",
@@ -85,52 +87,50 @@ NASA_POWER_CATALOG: Dict[str, Dict[str, Any]] = {
         "community": "RE",
         "typical_latency_days": "5 to 7 days",
     },
-
-    # --- Temperature & Thermal ---
+    # Temperature & Thermal
     "T2M": {
-        "aliases": ["t2m", "temp", "temperature"],
+        "aliases": ["t2m", "temp", "temperature", "2m_temperature"],
         "description": "Temperature at 2 Meters",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
     "T2M_MAX": {
-        "aliases": ["tmax", "max_temp", "t2m_max"],
+        "aliases": ["tmax", "max_temp", "t2m_max", "2m_temperature_max"],
         "description": "Maximum Temperature at 2 Meters",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
     "T2M_MIN": {
-        "aliases": ["tmin", "min_temp", "t2m_min"],
+        "aliases": ["tmin", "min_temp", "t2m_min", "2m_temperature_min"],
         "description": "Minimum Temperature at 2 Meters",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
     "T2MDEW": {
-        "aliases": ["t2mdew", "dew_point", "dewpoint"],
+        "aliases": ["t2mdew", "dew_point", "dewpoint", "2m_dewpoint_temperature"],
         "description": "Dew/Frost Point at 2 Meters",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
     "T2M_RANGE": {
         "aliases": ["temp_range", "t2m_range"],
         "description": "Temperature Range at 2 Meters (Tmax - Tmin)",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
     "TS": {
-        "aliases": ["ts", "skin_temp", "surface_temperature"],
+        "aliases": ["ts", "skin_temp", "surface_temperature", "skin_temperature"],
         "description": "Earth Skin Temperature",
-        "units": "°C",
+        "units": "degC",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
-
-    # --- Moisture, Humidity & Precipitation ---
+    # Moisture, Humidity & Precipitation
     "RH2M": {
         "aliases": ["rh2m", "rh", "relative_humidity"],
         "description": "Relative Humidity at 2 Meters",
@@ -146,14 +146,13 @@ NASA_POWER_CATALOG: Dict[str, Dict[str, Any]] = {
         "typical_latency_days": "3 to 4 days",
     },
     "PRECTOTCORR": {
-        "aliases": ["precip", "precipitation", "rain", "prectotcorr"],
+        "aliases": ["precip", "precipitation", "rain", "prectotcorr", "total_precipitation"],
         "description": "Corrected Total Precipitation",
         "units": "mm/hour (hourly) or mm/day (daily)",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
-
-    # --- Wind & Atmospheric Pressure ---
+    # Wind & Atmospheric Pressure
     "WS10M": {
         "aliases": ["ws10m", "wind_speed", "wind"],
         "description": "Wind Speed at 10 Meters",
@@ -182,17 +181,15 @@ NASA_POWER_CATALOG: Dict[str, Dict[str, Any]] = {
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
-
-    # --- Cloud Cover ---
+    # Cloud Cover
     "CLOUD_AMT": {
-        "aliases": ["cloud_amt", "cloud_cover", "cloud"],
+        "aliases": ["cloud_amt", "cloud_cover", "cloud", "total_cloud_cover"],
         "description": "Cloud Amount",
         "units": "%",
         "community": "RE",
         "typical_latency_days": "3 to 4 days",
     },
-
-    # --- Agroclimatology & Soil Moisture ---
+    # Agroclimatology & Soil Moisture
     "GWETROOT": {
         "aliases": ["gwetroot", "soil_moisture_root", "root_zone_moisture"],
         "description": "Root Zone Soil Wetness (0 to 1)",
@@ -216,22 +213,57 @@ NASA_POWER_CATALOG: Dict[str, Dict[str, Any]] = {
     },
 }
 
+NASA_POWER_PARAMETERS: Dict[str, Dict[str, Any]] = NASA_POWER_CATALOG
+
 # Construct reverse lexicon: canonical alias -> NASA POWER parameter code
 NASA_POWER_LEXICON: Dict[str, str] = {}
-for code, meta in NASA_POWER_CATALOG.items():
-    NASA_POWER_LEXICON[code.lower()] = code
-    for alias in meta["aliases"]:
-        NASA_POWER_LEXICON[alias.lower()] = code
+for _code, _meta in NASA_POWER_CATALOG.items():
+    NASA_POWER_LEXICON[_code.lower()] = _code
+    for _alias in _meta["aliases"]:
+        NASA_POWER_LEXICON[_alias.lower()] = _code
 
-DEFAULT_POWER_VARS = ["ghi", "clrsky_ghi", "dni", "dhi", "kt", "cloud_amt", "t2m"]
+DEFAULT_POWER_VARS: List[str] = ["ghi", "clrsky_ghi", "dni", "dhi", "kt", "cloud_amt", "t2m"]
+
+# Parameters defined only for daily, monthly, and climatology aggregations.
+# Requesting these codes against the NASA POWER hourly endpoint fails with HTTP 422.
+DAILY_ONLY_PARAMETERS: FrozenSet[str] = frozenset({"T2M_MAX", "T2M_MIN", "T2M_RANGE"})
 
 # Maximum parameters per single API query (NASA enforced limits)
-MAX_PARAMS_PER_QUERY = {
+MAX_PARAMS_PER_QUERY: Dict[str, int] = {
     "hourly": 15,
     "daily": 20,
     "monthly": 20,
     "climatology": 20,
 }
+
+_CLIMATOLOGY_MONTHS: Dict[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+
+def _expand_all_parameters(res_key: str) -> List[str]:
+    """
+    Expand ``variables='all'`` into NASA POWER parameter codes valid for ``res_key``.
+
+    Mathematical docstring:
+    Input: temporal resolution key ``res_key`` in {'hourly', 'daily', 'monthly', 'climatology'}.
+    Output: List of V_valid NASA POWER parameter codes (V_valid = |catalog| - |DAILY_ONLY_PARAMETERS|
+            for 'hourly', and V_valid = |catalog| otherwise).
+    """
+    if res_key == "hourly":
+        return [code for code in NASA_POWER_CATALOG.keys() if code not in DAILY_ONLY_PARAMETERS]
+    return list(NASA_POWER_CATALOG.keys())
 
 
 def list_parameters() -> List[str]:
@@ -239,129 +271,55 @@ def list_parameters() -> List[str]:
     return sorted(list(NASA_POWER_LEXICON.keys()))
 
 
-def search_parameters(query: Optional[str] = None) -> pd.DataFrame:
-    """
-    Search the NASA POWER parameter dictionary by keyword or view all parameters.
-
-    Parameters
-    ----------
-    query : str, optional
-        Keyword to search across parameter codes, aliases, descriptions, or units.
-        If None or empty, returns the full catalog.
-
-    Returns
-    -------
-    pd.DataFrame
-        Table with parameter code, primary alias, description, units, community, and typical latency.
-    """
-    rows = []
-    q = (query or "").lower().strip()
-    for code, meta in NASA_POWER_CATALOG.items():
-        aliases_str = ", ".join(meta["aliases"])
-        desc = meta["description"]
-        units = meta["units"]
-        comm = meta["community"]
-        latency = meta.get("typical_latency_days", "3 to 5 days")
-        searchable_text = f"{code} {aliases_str} {desc} {units} {comm} {latency}".lower()
-
-        if not q or q in searchable_text:
-            rows.append({
-                "code": code,
-                "primary_alias": meta["aliases"][0] if meta["aliases"] else code.lower(),
-                "all_aliases": aliases_str,
-                "description": desc,
-                "units": units,
-                "community": comm,
-                "typical_latency": latency,
-            })
-    return pd.DataFrame(rows)
-
-
-def get_parameter_latency() -> pd.DataFrame:
-    """
-    Return a full overview of expected data latency across variable streams.
-
-    Returns
-    -------
-    pd.DataFrame
-        Table summarizing variable groups, codes, units, and expected release latencies.
-    """
-    rows = []
-    for code, meta in NASA_POWER_CATALOG.items():
-        if "SW" in code or code in ("ALLSKY_KT", "ALLSKY_SFC_UV_INDEX", "ALLSKY_SFC_PAR_TOT"):
-            cat = "Solar Irradiance (CERES / GMAO)"
-        elif "GWET" in code or code == "EVLAND":
-            cat = "Agroclimatology / Soil (GMAO Land)"
-        else:
-            cat = "Surface Meteorology (GMAO GEOS)"
-
-        rows.append({
-            "code": code,
-            "primary_alias": meta["aliases"][0] if meta["aliases"] else code.lower(),
-            "category": cat,
-            "typical_latency": meta.get("typical_latency_days", "3 to 5 days"),
-            "units": meta["units"],
-            "description": meta["description"],
-        })
-    return pd.DataFrame(rows)
-
-
 def get_latest_available_dates(
     lat: float = -0.398,
     lon: float = 36.958,
-    variables: Optional[List[str]] = None,
+    variables: Optional[Union[str, Sequence[str]]] = None,
     resolution: str = "daily",
     community: str = "RE",
     lookback_days: Optional[int] = None,
+    frequency: Optional[str] = None,
 ) -> pd.DataFrame:
     """
-    Probe the live NASA POWER API to discover the exact latest date populated
-    with valid (non-fill) data for each requested variable at the given coordinate.
-
-    Important Science Latency Note:
-    -------------------------------
-    - Surface Meteorology (temp, wind, rain, rh, pressure):
-      Derived from NASA GMAO GEOS FP-IT assimilation model.
-      Latency: ~3 to 4 days behind real-time (both daily and hourly).
-    - Daily Solar Irradiance (daily ghi, dni, dhi, kt):
-      Supported by GMAO GEOS fast radiation estimates in NRT mode.
-      Latency: ~5 to 7 days behind real-time.
-    - Hourly Solar Irradiance (hourly ghi, dni, dhi, kt, cloud_amt):
-      Derived from the NASA CERES SYN1deg multi-satellite product
-      (Terra + Aqua + 5 geostationary satellites).
-      Latency: ~2 to 3 months (~60 to 90 days) behind real-time due to
-      standard cross-satellite calibration and monthly batch releases.
+    Probe the live NASA POWER API to discover the latest date populated with valid
+    (non-fill) data for each requested variable at the given coordinate.
 
     Parameters
     ----------
     lat, lon : float
-        Target latitude and longitude. Defaults to DeKUT Nyeri (-0.398, 36.958).
-    variables : list of str, optional
-        Variables to probe. Defaults to core weather and solar variables.
+        Target latitude and longitude. Defaults to Nyeri (-0.398, 36.958).
+    variables : str or sequence of str, optional
+        Variables to probe (or ``'all'``). Defaults to core weather and solar variables.
     resolution : str, default 'daily'
         'daily' or 'hourly'.
     community : str, default 'RE'
         'RE', 'AG', or 'SB'.
     lookback_days : int, optional
         Days to probe backwards from today's UTC timestamp.
-        Defaults to 21 days for daily, 90 days for hourly.
+    frequency : str, optional
+        Alias for ``resolution``. Takes precedence over ``resolution`` when provided.
 
     Returns
     -------
     pd.DataFrame
-        Table with 'variable', 'code', 'latest_available_date', 'latency_days', 'units', and 'latest_value'.
+        Table with shape (V, 6) and columns ['variable', 'code', 'latest_available_date',
+        'latency_days', 'latest_value', 'units'].
     """
-    res_clean = resolution.lower().strip()
+    effective_res = frequency if (frequency is not None and str(frequency).strip()) else resolution
+    res_clean = str(effective_res).lower().strip()
     if lookback_days is None:
         lookback_days = 90 if res_clean == "hourly" else 21
 
-    vars_requested = variables or (
-        ["temp", "tmax", "tmin", "rain", "wind", "rh", "ghi"]
-        if res_clean == "daily"
-        else ["temp", "wind", "rain", "rh", "pressure", "ghi", "dni", "dhi"]
-    )
+    norm_vars = BasePointAPIWrapper._normalize_variables(variables)
+    if norm_vars and any(v.lower() == "all" for v in norm_vars):
+        vars_requested = _expand_all_parameters(res_clean)
+    else:
+        vars_requested = norm_vars or (
+            ["temp", "tmax", "tmin", "rain", "wind", "rh", "ghi"]
+            if res_clean == "daily"
+            else ["temp", "wind", "rain", "rh", "pressure", "ghi", "dni", "dhi"]
+        )
 
-    # Map to NASA codes
     nasa_params: List[str] = []
     param_to_alias: Dict[str, str] = {}
     for v in vars_requested:
@@ -381,25 +339,31 @@ def get_latest_available_dates(
         if res_clean == "hourly"
         else "https://power.larc.nasa.gov/api/temporal/daily/point"
     )
-    query_params = {
-        "parameters": ",".join(nasa_params),
-        "community": community.upper(),
-        "longitude": f"{lon:.4f}",
-        "latitude": f"{lat:.4f}",
-        "start": start_str,
-        "end": end_str,
-        "format": "JSON",
-    }
-    if res_clean == "hourly":
-        query_params["time-standard"] = "UTC"
+    max_chunk = MAX_PARAMS_PER_QUERY.get(res_clean, 15)
+    param_chunks = [
+        nasa_params[i : i + max_chunk] for i in range(0, len(nasa_params), max_chunk)
+    ]
 
-    url = f"{base_endpoint}?{urllib.parse.urlencode(query_params)}"
+    param_dict: Dict[str, Dict[str, Any]] = {}
+    for chunk in param_chunks:
+        query_params: Dict[str, Any] = {
+            "parameters": ",".join(chunk),
+            "community": community.upper(),
+            "longitude": f"{lon:.4f}",
+            "latitude": f"{lat:.4f}",
+            "start": start_str,
+            "end": end_str,
+            "format": "JSON",
+        }
+        if res_clean == "hourly":
+            query_params["time-standard"] = "UTC"
 
-    raw_bytes = _safe_request(url)
-    data = json.loads(raw_bytes.decode("utf-8"))
-    param_dict = data.get("properties", {}).get("parameter", {})
+        url = f"{base_endpoint}?{urllib.parse.urlencode(query_params)}"
+        raw_bytes = http_get_bytes(url)
+        data = json.loads(raw_bytes.decode("utf-8"))
+        param_dict.update(data.get("properties", {}).get("parameter", {}))
 
-    rows = []
+    rows: List[Dict[str, Any]] = []
     for code, ts_dict in param_dict.items():
         valid = {dt: val for dt, val in ts_dict.items() if val is not None and float(val) != -999.0}
         alias = param_to_alias.get(code, code.lower())
@@ -408,10 +372,10 @@ def get_latest_available_dates(
 
         if valid:
             latest_str = sorted(valid.keys())[-1]
-            if len(latest_str) == 10:  # Hourly: YYYYMMDDHH
+            if len(latest_str) == 10:
                 latest_dt = datetime.strptime(latest_str, "%Y%m%d%H").replace(tzinfo=timezone.utc)
                 latest_fmt = f"{latest_str[:4]}-{latest_str[4:6]}-{latest_str[6:8]} {latest_str[8:]}:00 UTC"
-            else:  # Daily: YYYYMMDD
+            else:
                 latest_dt = datetime.strptime(latest_str, "%Y%m%d").replace(tzinfo=timezone.utc)
                 latest_fmt = f"{latest_str[:4]}-{latest_str[4:6]}-{latest_str[6:]}"
 
@@ -437,14 +401,37 @@ def get_latest_available_dates(
     return pd.DataFrame(rows)
 
 
-class NASAPower(_BaseDatasetWrapper):
+def _parse_power_timestamp(t_str: str) -> Optional[pd.Timestamp]:
+    """Parse a NASA POWER time key into a tz-naive UTC Timestamp, or None to skip summary keys."""
+    s = str(t_str).strip()
+    if len(s) == 10 and s.isdigit():
+        return pd.Timestamp(f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:00:00")
+    if len(s) == 8 and s.isdigit():
+        return pd.Timestamp(f"{s[:4]}-{s[4:6]}-{s[6:8]} 00:00:00")
+    if len(s) == 6 and s.isdigit():
+        if s[4:6] == "13":
+            return None
+        return pd.Timestamp(f"{s[:4]}-{s[4:6]}-01 00:00:00")
+    upper = s.upper()
+    if upper == "ANN":
+        return None
+    if upper in _CLIMATOLOGY_MONTHS:
+        return pd.Timestamp(year=2000, month=_CLIMATOLOGY_MONTHS[upper], day=1)
+    try:
+        return parse_utc_naive(s)
+    except ValueError:
+        return None
+
+
+@register_source(SourceRegistry.get("nasa_power"), overwrite=True)
+class NASAPower(BasePointAPIWrapper):
     """
     Client for querying NASA POWER solar and meteorological telemetry.
     No API key required (public domain data).
 
     Supported resolutions:
-    - 'hourly': Hourly solar radiation & weather
-    - 'daily': Daily aggregated metrics (default)
+    - 'hourly': Hourly solar radiation and weather
+    - 'daily': Daily aggregated metrics
     - 'monthly': Monthly averages
     - 'climatology': Multi-year climatological normals
 
@@ -454,7 +441,9 @@ class NASAPower(_BaseDatasetWrapper):
     - 'SB': Sustainable Buildings
     """
 
-    BASE_URLS = {
+    extractor_name: str = "nasa_power"
+
+    BASE_URLS: Dict[str, str] = {
         "hourly": "https://power.larc.nasa.gov/api/temporal/hourly/point",
         "daily": "https://power.larc.nasa.gov/api/temporal/daily/point",
         "monthly": "https://power.larc.nasa.gov/api/temporal/monthly/point",
@@ -463,25 +452,25 @@ class NASAPower(_BaseDatasetWrapper):
 
     def __init__(
         self,
-        cache_dir: str = DEFAULT_CACHE_DIR,
+        cache_dir: Optional[Union[str, Path]] = None,
+        output_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
         rate_limit_delay: float = 0.2,
         max_workers: int = 4,
     ) -> None:
+        effective_cache = (
+            cache_dir
+            if cache_dir is not None
+            else (Path(output_dir) / "cache" if output_dir is not None else None)
+        )
         super().__init__(
-            cache_dir=cache_dir,
+            cache_dir=effective_cache,
+            cache_ttl_hours=cache_ttl_hours,
             rate_limit_delay=rate_limit_delay,
             max_workers=max_workers,
+            source_name="nasa_power",
         )
-
-    def probe_latest_date(
-        self,
-        lat: float,
-        lon: float,
-        variables: Optional[List[str]] = None,
-        community: str = "RE",
-    ) -> pd.DataFrame:
-        """Probe the live NASA POWER API for latest available dates."""
-        return get_latest_available_dates(lat=lat, lon=lon, variables=variables, community=community)
+        self.output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
 
     def fetch_point(
         self,
@@ -489,28 +478,36 @@ class NASAPower(_BaseDatasetWrapper):
         lon: float,
         start_date: str,
         end_date: str,
-        variables: Optional[List[str]] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
         resolution: str = "hourly",
         community: str = "RE",
         location_name: Optional[str] = None,
+        frequency: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Fetch time series for a single (lat, lon) point.
         Automatically chunks parameters into batches if the list exceeds NASA API limits.
+        When ``variables='all'`` is requested at ``hourly`` resolution, daily-only
+        parameters in ``DAILY_ONLY_PARAMETERS`` are excluded to prevent HTTP 422 errors.
+
+        Mathematical docstring:
+        Input: scalar (lat, lon), date range [start_date, end_date], V requested variables.
+        Output: List of (T * V_valid) record dicts with tz-naive UTC 'time' timestamps.
         """
-        res_key = resolution.lower().strip()
+        effective_res = frequency if (frequency is not None and str(frequency).strip()) else resolution
+        res_key = str(effective_res).lower().strip()
         if res_key not in self.BASE_URLS:
             raise ValueError(
-                f"Unknown resolution '{resolution}'. Supported: {list(self.BASE_URLS.keys())}"
+                f"Unknown resolution '{effective_res}'. Supported: {list(self.BASE_URLS.keys())}"
             )
 
         loc_label = location_name or f"{lat:.3f}_{lon:.3f}"
-        if variables == "all" or (isinstance(variables, (list, tuple)) and "all" in variables):
-            vars_requested = list(NASA_POWER_CATALOG.keys())
+        norm_vars = self._normalize_variables(variables)
+        if norm_vars and any(v.lower() == "all" for v in norm_vars):
+            vars_requested = _expand_all_parameters(res_key)
         else:
-            vars_requested = variables or DEFAULT_POWER_VARS
+            vars_requested = norm_vars if norm_vars else list(DEFAULT_POWER_VARS)
 
-        # Resolve canonical NASA parameter names
         nasa_params: List[str] = []
         param_to_canonical: Dict[str, str] = {}
         for v in vars_requested:
@@ -521,26 +518,29 @@ class NASAPower(_BaseDatasetWrapper):
 
         nasa_params = sorted(list(set(nasa_params)))
 
-        # Check local cache
-        cache_key = {
+        cache_key: Dict[str, Any] = {
             "source": "nasa_power",
             "res": res_key,
             "community": community.upper(),
-            "lat": round(lat, 4),
-            "lon": round(lon, 4),
+            "lat": round(float(lat), 4),
+            "lon": round(float(lon), 4),
             "start": start_date,
             "end": end_date,
             "params": nasa_params,
         }
-        cache_file = self._get_cache_path("power", cache_key)
+        cache_file = self._get_cache_path(
+            "power",
+            cache_key,
+            location_name=loc_label,
+            variables=vars_requested,
+        )
         if self._is_cache_valid(cache_file):
             try:
-                cached_df = pd.read_parquet(cache_file)
+                cached_df = self._read_cache_parquet(cache_file)
                 return cached_df.to_dict(orient="records")
             except Exception:
                 pass
 
-        # Split into chunks if parameters exceed maximum per request
         max_chunk = MAX_PARAMS_PER_QUERY.get(res_key, 15)
         param_chunks = [
             nasa_params[i : i + max_chunk] for i in range(0, len(nasa_params), max_chunk)
@@ -549,7 +549,6 @@ class NASAPower(_BaseDatasetWrapper):
         records: List[Dict[str, Any]] = []
         base_url = self.BASE_URLS[res_key]
 
-        # Format dates depending on temporal resolution
         s_clean = start_date.replace("-", "")
         e_clean = end_date.replace("-", "")
         if res_key in ("monthly", "climatology"):
@@ -560,7 +559,7 @@ class NASAPower(_BaseDatasetWrapper):
             e_param = e_clean[:8]
 
         for chunk in param_chunks:
-            query_dict = {
+            query_dict: Dict[str, Any] = {
                 "parameters": ",".join(chunk),
                 "community": community.upper(),
                 "longitude": f"{lon:.4f}",
@@ -575,8 +574,9 @@ class NASAPower(_BaseDatasetWrapper):
 
             url = f"{base_url}?{urllib.parse.urlencode(query_dict)}"
 
-            time.sleep(self.rate_limit_delay)
-            raw_bytes = _safe_request(url)
+            if self.rate_limit_delay > 0:
+                time.sleep(self.rate_limit_delay)
+            raw_bytes = http_get_bytes(url)
             data = json.loads(raw_bytes.decode("utf-8"))
 
             param_dict = data.get("properties", {}).get("parameter", {})
@@ -587,62 +587,75 @@ class NASAPower(_BaseDatasetWrapper):
                     if val is None or float(val) == -999.0:
                         continue
 
-                    # Parse timestamp by string length
-                    if len(t_str) == 10:  # Hourly: YYYYMMDDHH
-                        dt = pd.Timestamp(
-                            f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]} {t_str[8:10]}:00", tz="UTC"
-                        )
-                    elif len(t_str) == 8:  # Daily: YYYYMMDD
-                        dt = pd.Timestamp(
-                            f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]} 00:00:00", tz="UTC"
-                        )
-                    elif len(t_str) == 6:  # Monthly: YYYYMM
-                        # Key 13 represents the annual average; skip for monthly time series
-                        if t_str[4:6] == "13":
-                            continue
-                        dt = pd.Timestamp(
-                            f"{t_str[:4]}-{t_str[4:6]}-01 00:00:00", tz="UTC"
-                        )
-                    else:
-                        dt = pd.Timestamp(f"2000-01-01 00:00:00", tz="UTC")
+                    dt = _parse_power_timestamp(t_str)
+                    if dt is None:
+                        continue
 
                     records.append({
                         "time": dt,
                         "location": loc_label,
-                        "lat": lat,
-                        "lon": lon,
+                        "lat": float(lat),
+                        "lon": float(lon),
                         "variable": canon_var,
                         "value": float(val),
                     })
 
         if records:
-            try:
-                pd.DataFrame(records).to_parquet(cache_file, index=False)
-            except Exception:
-                pass
+            self._write_cache_parquet(pd.DataFrame(records), cache_file)
 
         return records
 
-    def query(
+    def extract(
         self,
-        locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+        locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         region: Optional[str] = None,
-        variables: Optional[List[str]] = None,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         resolution: str = "hourly",
         community: str = "RE",
         format: str = "wide",
-    ) -> pd.DataFrame:
+        output_dir: Optional[Union[str, Path]] = None,
+        save_parquet: bool = False,
+        frequency: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Union[pd.DataFrame, Path]:
         """
-        Query NASA POWER data across one or more locations.
-        Defaults to Kenya/Africa priority when no location is given.
+        Extract NASA POWER solar and meteorological time series across one or more locations.
+
+        ``frequency`` is accepted as an alias for ``resolution`` and takes precedence when
+        explicitly provided.
+
+        Mathematical docstring:
+        Input:
+            locations / bbox: N target coordinates (defaults to bbox centroid or Kenya centroid).
+            start_date, end_date: inclusive UTC-naive temporal interval [T_start, T_end].
+            variables: C requested variable names or aliases (single string, sequence, or 'all').
+        Output shape:
+            - Wide format: DataFrame of shape (T_timestamps, N * C) or (T_timestamps, C)
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If save_parquet=True: Path to atomically written Parquet file.
         """
-        locs = _normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
-        s_date = _parse_date(start_date, "2024-01-01")
-        e_date = _parse_date(end_date, "2024-01-07")
+        effective_resolution = (
+            frequency if (frequency is not None and str(frequency).strip()) else resolution
+        )
+        locs = resolve_point_locations(
+            locations=locations,
+            lat=lat,
+            lon=lon,
+            region=region,
+            bbox=bbox,
+        )
+        s_date, e_date, s_ts, e_ts = resolve_date_window(
+            start_date=start_date,
+            end_date=end_date,
+            default_start="2024-01-01",
+            default_end="2024-01-07",
+        )
 
         all_records: List[Dict[str, Any]] = []
 
@@ -654,12 +667,12 @@ class NASAPower(_BaseDatasetWrapper):
                 start_date=s_date,
                 end_date=e_date,
                 variables=variables,
-                resolution=resolution,
+                resolution=effective_resolution,
                 community=community,
                 location_name=loc["name"],
             )
         else:
-            with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(locs))) as executor:
                 futures = [
                     executor.submit(
                         self.fetch_point,
@@ -668,56 +681,30 @@ class NASAPower(_BaseDatasetWrapper):
                         start_date=s_date,
                         end_date=e_date,
                         variables=variables,
-                        resolution=resolution,
+                        resolution=effective_resolution,
                         community=community,
                         location_name=loc["name"],
                     )
                     for loc in locs
                 ]
-                for f in as_completed(futures):
-                    try:
-                        all_records.extend(f.result())
-                    except Exception as e:
-                        logger.warning(f"NASA POWER point query failed: {e}")
+                for fut in as_completed(futures):
+                    all_records.extend(fut.result())
 
-        return self._reshape_output(all_records, format=format)
-
-
-def query_nasa_power(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
-    lat: Optional[float] = None,
-    lon: Optional[float] = None,
-    region: Optional[str] = None,
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    resolution: str = "hourly",
-    community: str = "RE",
-    format: str = "wide",
-    cache_dir: str = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Convenience function to query NASA POWER solar irradiance and meteorology in 1-2 lines.
-    Zero API key required.
-    """
-    client = NASAPower(cache_dir=cache_dir)
-    return client.query(
-        locations=locations,
-        lat=lat,
-        lon=lon,
-        region=region,
-        variables=variables,
-        start_date=start_date,
-        end_date=end_date,
-        resolution=resolution,
-        community=community,
-        format=format,
-    )
+        df = self._reshape_output(all_records, format=format)
+        if save_parquet:
+            target_dir = output_dir if output_dir is not None else (self.output_dir or self.cache_dir)
+            return write_output_parquet(df, target_dir, self.extractor_name, s_ts, e_ts)
+        return df
 
 
-# Aliases
-NasaPower = NASAPower
-NasaPowerWrapper = NASAPower
-NASAPowerWrapper = NASAPower
-get_nasa_power_data = query_nasa_power
-NASA_POWER_PARAMETERS = NASA_POWER_CATALOG
+__all__ = [
+    "DAILY_ONLY_PARAMETERS",
+    "DEFAULT_POWER_VARS",
+    "MAX_PARAMS_PER_QUERY",
+    "NASA_POWER_CATALOG",
+    "NASA_POWER_LEXICON",
+    "NASA_POWER_PARAMETERS",
+    "NASAPower",
+    "get_latest_available_dates",
+    "list_parameters",
+]

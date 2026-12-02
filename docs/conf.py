@@ -1,15 +1,43 @@
+from importlib import metadata as importlib_metadata
 import os
+import re
 import sys
 
 # Ensure repository root is on sys.path for autodoc
 sys.path.insert(0, os.path.abspath(".."))
 
+
+def _get_package_version() -> str:
+    """Resolve package version from installed metadata, falling back to source."""
+    try:
+        return importlib_metadata.version("masharikiweather")
+    except importlib_metadata.PackageNotFoundError:
+        base_dir = (
+            os.path.dirname(os.path.abspath(__file__))
+            if "__file__" in globals()
+            else os.path.abspath("docs")
+        )
+        init_path = os.path.join(base_dir, "..", "masharikiweather", "__init__.py")
+        try:
+            with open(init_path, "r", encoding="utf-8") as fh:
+                match = re.search(
+                    r'^__version__\s*=\s*["\']([^"\']+)["\']',
+                    fh.read(),
+                    re.MULTILINE,
+                )
+            if match:
+                return match.group(1)
+        except OSError:
+            pass
+        return "0.0.0"
+
+
 # Project information
 project = "MasharikiWeather"
 copyright = "2026, Centre for Data Science and Artificial Intelligence (DSAIL), Dedan Kimathi University of Technology"
 author = "Teofilo Ligawa, Samuel Mbugua, James Muiru, Hilda Muthoni, and Ciira wa Maina"
-version = "0.2.0"
-release = "0.2.0"
+release = _get_package_version()
+version = release
 
 # General configuration
 extensions = [

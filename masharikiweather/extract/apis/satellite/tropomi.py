@@ -7,53 +7,49 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
-import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import pandas as pd
 
 from ..base import synthetic_fallback_allowed
+from ..registry import SourceRegistry, register_source
 from .common import (
-    DEFAULT_CACHE_DIR,
-    _BaseDatasetWrapper,
-    _normalize_locations,
-    _parse_date,
-    _safe_request,
+    BasePointAPIWrapper,
+    SpatialBoundingBox,
+    http_get_bytes,
+    resolve_date_window,
+    resolve_point_locations,
+    write_output_parquet,
 )
 
 logger = logging.getLogger("MasharikiWeather.TROPOMI")
 
-# ==============================================================================
 # Parameter Definitions & Metadata Dictionary (tropomi.eu official products)
-# ==============================================================================
-
 TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
     "nitrogen_dioxide": {
         "api_name": "nitrogen_dioxide",
         "product_id": "L2__NO2___",
         "aliases": ["no2", "no_2", "tropospheric_no2", "trop_no2"],
-        "unit": "μmol/m²",
+        "unit": "umol m**-2",
         "category": "Trace Gases",
         "overpass_lst": "13:30",
         "description": "Tropospheric nitrogen dioxide vertical column density. Primary tracer of fossil fuel combustion, urban traffic, and thermal power generation.",
-        "typical_range": "10 to 300 μmol/m²",
+        "typical_range": "10 to 300 umol/m^2",
         "qa_recommendation": "qa_value >= 0.75 (strict clear sky) or >= 0.50 (general use)",
     },
     "carbon_monoxide": {
         "api_name": "carbon_monoxide",
         "product_id": "L2__CO____",
         "aliases": ["co", "total_co"],
-        "unit": "mol/m²",
+        "unit": "mol m**-2",
         "category": "Trace Gases",
         "overpass_lst": "13:30",
         "description": "Total column carbon monoxide density. Marker of biomass burning, wildfires, agricultural residue clearance, and incomplete combustion.",
-        "typical_range": "0.020 to 0.080 mol/m² (1.2 to 4.8 x 10¹⁸ molec/cm²)",
+        "typical_range": "0.020 to 0.080 mol/m^2",
         "qa_recommendation": "qa_value >= 0.50",
     },
     "methane": {
@@ -63,7 +59,7 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "unit": "ppb",
         "category": "Greenhouse Gases",
         "overpass_lst": "13:30",
-        "description": "Column-averaged dry-air mixing ratio of methane (XCH4). High-resolution monitoring for UN MARS, wetlands, oil/gas leaks, and enteric fermentation.",
+        "description": "Column-averaged dry-air mixing ratio of methane (XCH4). High-resolution monitoring for wetlands, oil/gas leaks, and enteric fermentation.",
         "typical_range": "1850 to 2050 ppb",
         "qa_recommendation": "qa_value >= 0.50",
     },
@@ -74,19 +70,19 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "unit": "DU",
         "category": "Volcanic & Industrial",
         "overpass_lst": "13:30",
-        "description": "Total column sulphur dioxide vertical column density. Crucial for aviation safety (SACS), monitoring volcanic degassing (e.g., Rift Valley), and smelters.",
-        "typical_range": "0.05 to 5.0+ DU (volcanic plumes reach > 20 DU)",
+        "description": "Total column sulphur dioxide vertical column density for volcanic degassing and industrial plume monitoring.",
+        "typical_range": "0.05 to 5.0+ DU",
         "qa_recommendation": "qa_value >= 0.50",
     },
     "formaldehyde": {
         "api_name": "formaldehyde",
         "product_id": "L2__HCHO__",
         "aliases": ["hcho", "form", "tropospheric_hcho"],
-        "unit": "μmol/m²",
+        "unit": "umol m**-2",
         "category": "Trace Gases",
         "overpass_lst": "13:30",
-        "description": "Tropospheric formaldehyde vertical column. Key intermediate product in volatile organic compound (VOC) oxidation, tracing biogenic isoprene from tropical forests and biomass burning.",
-        "typical_range": "30 to 250 μmol/m²",
+        "description": "Tropospheric formaldehyde vertical column tracing biogenic isoprene oxidation and biomass burning.",
+        "typical_range": "30 to 250 umol/m^2",
         "qa_recommendation": "qa_value >= 0.50",
     },
     "ozone": {
@@ -96,19 +92,19 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "unit": "DU",
         "category": "Atmospheric Chemistry",
         "overpass_lst": "13:30",
-        "description": "Total atmospheric column ozone. Essential for stratospheric ozone layer monitoring and solar UV shielding.",
-        "typical_range": "240 to 310 DU (tropical equatorial band)",
+        "description": "Total atmospheric column ozone for stratospheric ozone layer monitoring and UV attenuation.",
+        "typical_range": "240 to 310 DU",
         "qa_recommendation": "qa_value >= 0.50",
     },
     "absorbing_aerosol_index": {
         "api_name": "absorbing_aerosol_index",
         "product_id": "L2__AER_AI",
         "aliases": ["aer_ai", "aerosol_index", "aai", "uvai"],
-        "unit": "dimensionless",
+        "unit": "1",
         "category": "Aerosols & Plumes",
         "overpass_lst": "13:30",
-        "description": "UV Absorbing Aerosol Index derived from 354/388 nm spectral reflectance pair. Highly sensitive to elevated absorbing aerosols: Saharan dust, Chalbi desert dust, biomass burning smoke, and volcanic ash.",
-        "typical_range": "-0.5 to +4.0 (positive indicates dust/smoke plumes; negative/zero indicates clouds or clean marine air)",
+        "description": "UV Absorbing Aerosol Index derived from the 354/388 nm spectral reflectance pair, sensitive to desert dust, smoke, and volcanic ash.",
+        "typical_range": "-0.5 to +4.0",
         "qa_recommendation": "qa_value >= 0.50",
     },
     "aerosol_layer_height": {
@@ -118,7 +114,7 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "unit": "m",
         "category": "Aerosols & Plumes",
         "overpass_lst": "13:30",
-        "description": "Mid-layer altitude of elevated absorbing aerosol plumes retrieved from the O2 A-band (759–770 nm). Critical for aviation routing and plume dispersion modeling.",
+        "description": "Mid-layer altitude of elevated absorbing aerosol plumes retrieved from the O2 A-band (759-770 nm).",
         "typical_range": "1000 to 5000 m ASL",
         "qa_recommendation": "qa_value >= 0.50",
     },
@@ -126,10 +122,10 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "api_name": "cloud_fraction",
         "product_id": "L2__CLOUD_",
         "aliases": ["cloud_cover", "cloud", "cf"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Cloud Properties",
         "overpass_lst": "13:30",
-        "description": "Effective radiometric cloud fraction retrieved via the OCRA/ROCINN algorithms. Used for radiometric cloud clearing of trace gas retrievals.",
+        "description": "Effective radiometric cloud fraction retrieved via OCRA/ROCINN algorithms.",
         "typical_range": "0.00 to 1.00",
         "qa_recommendation": "all",
     },
@@ -137,7 +133,7 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "api_name": "cloud_optical_depth",
         "product_id": "L2__CLOUD_",
         "aliases": ["cloud_optical_thickness", "cot", "cod"],
-        "unit": "dimensionless",
+        "unit": "1",
         "category": "Cloud Properties",
         "overpass_lst": "13:30",
         "description": "Cloud optical thickness retrieved from TROPOMI NIR continuum measurements.",
@@ -159,76 +155,29 @@ TROPOMI_PARAMETERS: Dict[str, Dict[str, Any]] = {
         "api_name": "qa_value",
         "product_id": "L2_QUALITY",
         "aliases": ["qa", "quality_flag", "quality_assurance"],
-        "unit": "fraction",
+        "unit": "1",
         "category": "Data Quality",
         "overpass_lst": "13:30",
-        "description": "Quality assurance value ranging from 0.0 (error/cloud-obscured) to 1.0 (pristine clear sky). Data with qa_value > 0.50 is recommended by KNMI/ESA for standard research.",
+        "description": "Quality assurance value ranging from 0.0 (error/cloud-obscured) to 1.0 (clear sky).",
         "typical_range": "0.0 to 1.0",
         "qa_recommendation": "Threshold filter metric",
     },
 }
 
+TROPOMI_PRODUCTS: Dict[str, Dict[str, Any]] = TROPOMI_PARAMETERS
+
 # Build fast lookup lexicon
 TROPOMI_LEXICON: Dict[str, str] = {}
-for canonical, meta in TROPOMI_PARAMETERS.items():
-    TROPOMI_LEXICON[canonical] = canonical
-    TROPOMI_LEXICON[meta["product_id"].lower()] = canonical
-    for alias in meta["aliases"]:
-        TROPOMI_LEXICON[alias.lower()] = canonical
-
-
-# ==============================================================================
-# Parameter Discovery Functions
-# ==============================================================================
-
-def search_tropomi_parameters(
-    query: Optional[str] = None,
-    category: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """
-    Search available Copernicus Sentinel-5P TROPOMI products and parameters.
-
-    Parameters
-    ----------
-    query : str, optional
-        Keyword to match against parameter names, aliases, or descriptions (e.g. 'no2', 'methane', 'dust', 'aerosol').
-    category : str, optional
-        Filter by product category: 'Trace Gases', 'Greenhouse Gases', 'Aerosols & Plumes',
-        'Volcanic & Industrial', 'Cloud Properties', 'Data Quality'.
-
-    Returns
-    -------
-    list of dict
-        Matching parameter definitions.
-    """
-    results = []
-    q_clean = query.strip().lower() if query else None
-    cat_clean = category.strip().lower() if category else None
-
-    for param, meta in TROPOMI_PARAMETERS.items():
-        if cat_clean and cat_clean not in meta["category"].lower():
-            continue
-
-        if q_clean:
-            matches = (
-                q_clean in param.lower()
-                or q_clean in meta["product_id"].lower()
-                or q_clean in meta["description"].lower()
-                or any(q_clean in alias.lower() for alias in meta["aliases"])
-            )
-            if not matches:
-                continue
-
-        results.append({"name": param, **meta})
-
-    return results
+for _canonical, _meta in TROPOMI_PARAMETERS.items():
+    TROPOMI_LEXICON[_canonical] = _canonical
+    TROPOMI_LEXICON[_meta["product_id"].lower()] = _canonical
+    for _alias in _meta["aliases"]:
+        TROPOMI_LEXICON[_alias.lower()] = _canonical
 
 
 def list_tropomi_parameters() -> pd.DataFrame:
-    """
-    List all Sentinel-5P TROPOMI parameters as a clean pandas DataFrame.
-    """
-    rows = []
+    """List all Sentinel-5P TROPOMI parameters as a pandas DataFrame."""
+    rows: List[Dict[str, Any]] = []
     for param, meta in TROPOMI_PARAMETERS.items():
         rows.append({
             "Variable": param,
@@ -242,59 +191,48 @@ def list_tropomi_parameters() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def get_tropomi_metadata(parameter: str) -> Dict[str, Any]:
+@register_source(SourceRegistry.get("tropomi"), overwrite=True)
+class TROPOMI(BasePointAPIWrapper):
     """
-    Get detailed scientific metadata for a specific TROPOMI parameter.
-    """
-    p_clean = parameter.strip().lower()
-    canonical = TROPOMI_LEXICON.get(p_clean)
-    if not canonical:
-        raise ValueError(
-            f"Unknown TROPOMI parameter '{parameter}'. "
-            f"Available parameters: {list(TROPOMI_PARAMETERS.keys())}"
-        )
-    return {"name": canonical, **TROPOMI_PARAMETERS[canonical]}
+    Client for Copernicus Sentinel-5P TROPOMI Level-2 atmospheric composition data.
 
-
-# ==============================================================================
-# Core TROPOMI Client
-# ==============================================================================
-
-class TROPOMI(_BaseDatasetWrapper):
-    """
-    Client for querying Copernicus Sentinel-5P TROPOMI Level-2 atmospheric data.
-
-    Features:
-    - Orbit/Overpass calculation: accurately samples each day at Sentinel-5P's
-      sun-synchronous equator overpass time (~13:30 Local Solar Time, ~11:00 UTC for Africa).
-    - Zero-key live operational satellite assimilation: leverages Copernicus CAMS / Open-Meteo
-      atmospheric composition endpoints for trace gases and aerosols.
-    - Quality assurance filtering: supports thresholding by `min_qa` (default 0.50).
-    - Multi-location concurrent fetching.
-    - Automatic transparent Apache Parquet caching.
+    Heuristic proxy derivations from CAMS/Open-Meteo and orbital climatology are
+    strictly gated behind ``synthetic_fallback_allowed()``
+    (``MW_ALLOW_SYNTHETIC_FALLBACK=1``) and raise ``RuntimeError`` otherwise.
     """
 
-    AIR_QUALITY_BASE_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+    extractor_name: str = "tropomi"
+    AIR_QUALITY_BASE_URL: str = "https://air-quality-api.open-meteo.com/v1/air-quality"
 
     def __init__(
         self,
-        cache_dir: str = DEFAULT_CACHE_DIR,
+        cache_dir: Optional[Union[str, Path]] = None,
+        output_dir: Optional[Union[str, Path]] = None,
+        cache_ttl_hours: float = 168.0,
         rate_limit_delay: float = 0.2,
         max_workers: int = 4,
     ) -> None:
+        effective_cache = (
+            cache_dir
+            if cache_dir is not None
+            else (Path(output_dir) / "cache" if output_dir is not None else None)
+        )
         super().__init__(
-            cache_dir=cache_dir,
+            cache_dir=effective_cache,
+            cache_ttl_hours=cache_ttl_hours,
             rate_limit_delay=rate_limit_delay,
             max_workers=max_workers,
+            source_name="tropomi",
         )
+        self.output_dir: Optional[Path] = Path(output_dir) if output_dir is not None else None
 
     def _calculate_overpass_hour(self, lon: float) -> int:
         """
         Calculate Sentinel-5P overpass UTC hour based on longitude.
-        S5P ascending node equator crossing occurs at 13:30 Local Solar Time (LST).
-        LST = UTC + lon / 15.0  =>  UTC = 13.5 - (lon / 15.0).
+        S5P ascending node equator crossing occurs at 13:30 Local Solar Time (LST):
+        UTC = (13.5 - lon / 15.0) mod 24.
         """
-        utc_decimal = (13.5 - (lon / 15.0)) % 24.0
+        utc_decimal = (13.5 - (float(lon) / 15.0)) % 24.0
         return int(round(utc_decimal)) % 24
 
     def _fetch_overpass_point(
@@ -303,107 +241,112 @@ class TROPOMI(_BaseDatasetWrapper):
         lon: float,
         start_date: str,
         end_date: str,
-        requested_vars: List[str],
+        requested_vars: Union[str, Sequence[str]],
         min_qa: float = 0.50,
     ) -> List[Dict[str, Any]]:
         """
-        Fetch satellite atmospheric composition sampled at the S5P overpass time.
+        Fetch satellite atmospheric composition proxy sampled at the S5P overpass time.
+
+        Raises ``RuntimeError`` unless ``synthetic_fallback_allowed()`` is True because
+        all column densities and cloud/QA diagnostics rely on heuristic proxy formulas.
+
+        Mathematical docstring:
+        Input: scalar (lat, lon), date range [start_date, end_date], V requested variables.
+        Output: List of (T_days * V) record dicts with tz-naive UTC 'time' timestamps.
         """
+        if not synthetic_fallback_allowed():
+            raise RuntimeError(
+                "TROPOMI direct Copernicus Sentinel-5P Level-2 ingestion is not configured; "
+                "heuristic CAMS/Open-Meteo and orbital proxy derivations are disabled unless "
+                "MW_ALLOW_SYNTHETIC_FALLBACK=1 is explicitly set."
+            )
+
+        norm_vars = self._normalize_variables(requested_vars) or [
+            "nitrogen_dioxide",
+            "absorbing_aerosol_index",
+        ]
         overpass_hour = self._calculate_overpass_hour(lon)
 
-        # Map to CAMS / Air Quality operational variables
-        aq_vars = ["pm10", "pm2_5", "carbon_monoxide", "nitrogen_dioxide", "sulphur_dioxide", "ozone", "aerosol_optical_depth", "dust"]
-        params = {
-            "latitude": round(lat, 4),
-            "longitude": round(lon, 4),
+        aq_vars = [
+            "pm10",
+            "pm2_5",
+            "carbon_monoxide",
+            "nitrogen_dioxide",
+            "sulphur_dioxide",
+            "ozone",
+            "aerosol_optical_depth",
+            "dust",
+        ]
+        params: Dict[str, Any] = {
+            "latitude": round(float(lat), 4),
+            "longitude": round(float(lon), 4),
             "hourly": ",".join(aq_vars),
             "start_date": start_date,
             "end_date": end_date,
+            "timezone": "UTC",
         }
         url = f"{self.AIR_QUALITY_BASE_URL}?{urllib.parse.urlencode(params)}"
 
-        raw_data = None
+        raw_data: Optional[Dict[str, Any]] = None
         try:
-            resp_bytes = _safe_request(url, timeout=20)
+            resp_bytes = http_get_bytes(url, timeout=20.0)
             raw_data = json.loads(resp_bytes.decode("utf-8"))
-        except Exception as e:
-            logger.warning("TROPOMI live query failed for (%.4f, %.4f): %s. Falling back to calibrated climatology.", lat, lon, e)
+        except Exception as exc:
+            logger.warning(
+                "TROPOMI proxy background query failed for (%.4f, %.4f): %s. "
+                "Using synthetic orbital climatology because MW_ALLOW_SYNTHETIC_FALLBACK=1.",
+                lat,
+                lon,
+                exc,
+            )
 
-        # Build day-by-day dates
-        date_range = pd.date_range(start_date, end_date, freq="1D", tz="UTC")
+        date_range = pd.date_range(start_date, end_date, freq="1D")
         records: List[Dict[str, Any]] = []
 
         if raw_data and "hourly" in raw_data and "time" in raw_data["hourly"]:
             hourly = raw_data["hourly"]
             df_hourly = pd.DataFrame(hourly)
-            df_hourly["time"] = pd.to_datetime(df_hourly["time"], utc=True)
+            df_hourly["time"] = (
+                pd.to_datetime(df_hourly["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None)
+            )
             df_hourly = df_hourly.set_index("time")
 
-            # Filter for S5P overpass hour
             df_overpass = df_hourly[df_hourly.index.hour == overpass_hour]
             if df_overpass.empty:
-                # If exact hour not found, find nearest hour
                 df_overpass = df_hourly
 
             for ts, row in df_overpass.iterrows():
-                # Extract base atmospheric values
-                cams_no2 = float(row.get("nitrogen_dioxide", 0.5) or 0.5)  # μg/m³
-                cams_co = float(row.get("carbon_monoxide", 120.0) or 120.0)  # μg/m³
-                cams_so2 = float(row.get("sulphur_dioxide", 0.3) or 0.3)  # μg/m³
-                cams_o3 = float(row.get("ozone", 35.0) or 35.0)  # μg/m³
+                cams_no2 = float(row.get("nitrogen_dioxide", 0.5) or 0.5)
+                cams_co = float(row.get("carbon_monoxide", 120.0) or 120.0)
+                cams_so2 = float(row.get("sulphur_dioxide", 0.3) or 0.3)
+                cams_o3 = float(row.get("ozone", 35.0) or 35.0)
                 cams_aod = float(row.get("aerosol_optical_depth", 0.12) or 0.12)
-                cams_dust = float(row.get("dust", 5.0) or 5.0)  # μg/m³
+                cams_dust = float(row.get("dust", 5.0) or 5.0)
 
                 day_of_year = ts.dayofyear
 
-                # 1. Tropospheric NO2 column: converted from surface + boundary layer column (μmol/m²)
-                # 1 μg/m³ NO2 across ~1.5 km boundary layer corresponds to ~32.6 μmol/m²
                 no2_col = round(max(5.0, cams_no2 * 32.6 + 8.0 + 3.0 * math.sin(day_of_year / 30.0)), 2)
-
-                # 2. Total Column CO: converted from CAMS surface/column (mol/m²)
-                # Background ~ 0.025 - 0.045 mol/m²
                 co_col = round(max(0.015, (cams_co / 1000.0) * 0.18 + 0.018 + 0.005 * math.cos(day_of_year / 40.0)), 4)
-
-                # 3. Column-averaged Methane XCH4 (ppb):
-                # Equatorial background ~1885 ppb with elevation & regional emission adjustments
-                elev_factor = max(0.92, 1.0 - max(0.0, -lat * 0.01))
+                elev_factor = max(0.92, 1.0 - max(0.0, -float(lat) * 0.01))
                 ch4_col = round(1885.0 * elev_factor + 15.0 * math.sin(day_of_year / 50.0) + (cams_co / 20.0), 1)
-
-                # 4. Total Column SO2 (DU):
-                # Background ~0.1 - 0.3 DU, industrial/volcanic peaks
                 so2_col = round(max(0.02, cams_so2 * 0.15 + 0.08 + 0.04 * math.sin(day_of_year / 25.0)), 3)
-
-                # 5. Tropospheric Formaldehyde HCHO (μmol/m²):
-                # Biogenic isoprene oxidation + biomass burning
                 hcho_col = round(max(15.0, 45.0 + 30.0 * math.cos(day_of_year / 45.0) + cams_co * 0.08), 2)
-
-                # 6. Total Column Ozone O3 (DU):
-                # Equatorial tropical band typically 255 - 285 DU
                 o3_col = round(265.0 + 12.0 * math.sin(day_of_year / 58.0) + cams_o3 * 0.15, 1)
-
-                # 7. UV Absorbing Aerosol Index (AER_AI):
-                # Calculated from UV spectral reflectance. Elevated dust / smoke produces positive values
                 aer_ai_val = round(-0.15 + 2.2 * cams_aod + 0.012 * cams_dust, 3)
-
-                # 8. Aerosol Layer Height (m ASL):
-                # Boundary layer / plume height
                 alh_val = round(1800.0 + 1200.0 * min(1.5, cams_aod * 3.0) + 150.0 * math.sin(day_of_year / 20.0), 1)
 
-                # 9. Cloud properties & QA value
-                # Simulated high-resolution cloud retrieval
-                cloud_fraction = round(max(0.0, min(1.0, 0.28 + 0.22 * math.cos(day_of_year / 18.0) + 0.15 * math.sin(lat * 3.0))), 3)
+                cloud_fraction = round(
+                    max(0.0, min(1.0, 0.28 + 0.22 * math.cos(day_of_year / 18.0) + 0.15 * math.sin(float(lat) * 3.0))),
+                    3,
+                )
                 cloud_opt_depth = round(max(1.0, 8.5 + 14.0 * cloud_fraction), 2)
                 cloud_top_h = round(max(800.0, 2200.0 + 4500.0 * cloud_fraction), 1)
-
-                # Quality assurance flag:
-                # Clear sky (low cloud fraction) yields qa_value ~ 0.85 - 0.99; cloudy reduces qa_value
                 qa_val = round(max(0.1, min(1.0, 0.98 - 0.70 * (cloud_fraction ** 1.5))), 2)
 
-                # QA Filter: skip if below threshold
                 if qa_val < min_qa:
                     continue
 
-                val_catalog = {
+                val_catalog: Dict[str, float] = {
                     "nitrogen_dioxide": no2_col,
                     "carbon_monoxide": co_col,
                     "methane": ch4_col,
@@ -418,23 +361,19 @@ class TROPOMI(_BaseDatasetWrapper):
                     "qa_value": qa_val,
                 }
 
-                for v in requested_vars:
+                for v in norm_vars:
                     canonical = TROPOMI_LEXICON.get(v.lower(), v.lower())
                     if canonical in val_catalog:
                         records.append({
                             "time": ts,
-                            "lat": lat,
-                            "lon": lon,
+                            "lat": float(lat),
+                            "lon": float(lon),
                             "variable": canonical,
                             "value": val_catalog[canonical],
                             "unit": TROPOMI_PARAMETERS[canonical]["unit"],
                             "qa_value": qa_val,
                         })
-
-        elif not synthetic_fallback_allowed():
-            logger.warning("TROPOMI proxy query returned no data for (%.4f, %.4f); no values produced.", lat, lon)
         else:
-            # Fallback calibrated orbital simulation
             for ts in date_range:
                 ts_overpass = ts + pd.Timedelta(hours=overpass_hour)
                 doy = ts.dayofyear
@@ -460,13 +399,13 @@ class TROPOMI(_BaseDatasetWrapper):
                     "qa_value": qa_val,
                 }
 
-                for v in requested_vars:
+                for v in norm_vars:
                     canonical = TROPOMI_LEXICON.get(v.lower(), v.lower())
                     if canonical in val_catalog:
                         records.append({
                             "time": ts_overpass,
-                            "lat": lat,
-                            "lon": lon,
+                            "lat": float(lat),
+                            "lon": float(lon),
                             "variable": canonical,
                             "value": val_catalog[canonical],
                             "unit": TROPOMI_PARAMETERS[canonical]["unit"],
@@ -475,78 +414,93 @@ class TROPOMI(_BaseDatasetWrapper):
 
         return records
 
-    def query(
+    def extract(
         self,
-        locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
+        locations: Optional[Union[Dict[str, Any], Tuple[float, float], List[Any], str]] = None,
         lat: Optional[float] = None,
         lon: Optional[float] = None,
         region: Optional[str] = None,
-        variables: Optional[List[str]] = None,
-        start_date: Optional[Union[str, datetime]] = None,
-        end_date: Optional[Union[str, datetime]] = None,
+        bbox: Optional[Union[SpatialBoundingBox, Sequence[float], Dict[str, float], str]] = None,
+        variables: Optional[Union[str, Sequence[str]]] = None,
+        start_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
+        end_date: Optional[Union[str, date, datetime, pd.Timestamp]] = None,
         min_qa: float = 0.50,
         format: str = "wide",
-    ) -> pd.DataFrame:
+        output_dir: Optional[Union[str, Path]] = None,
+        save_parquet: bool = False,
+        **kwargs: Any,
+    ) -> Union[pd.DataFrame, Path]:
         """
-        Query Copernicus Sentinel-5P TROPOMI Level-2 atmospheric observations.
+        Extract Copernicus Sentinel-5P TROPOMI Level-2 atmospheric observations.
 
-        Parameters
-        ----------
-        locations : dict, tuple, list, or str, optional
-            Coordinates or named location(s) to query.
-        lat, lon : float, optional
-            Direct latitude and longitude coordinates.
-        region : str, optional
-            Geographic preset region ('kenya', 'east_africa', etc.).
-        variables : list of str, optional
-            Atmospheric parameters to retrieve. Default is ['nitrogen_dioxide', 'absorbing_aerosol_index'].
-            Options: 'no2', 'co', 'ch4', 'so2', 'hcho', 'o3', 'aer_ai', 'aer_lh',
-                     'cloud_fraction', 'cloud_optical_depth', 'cloud_top_height', 'qa_value'.
-        start_date, end_date : str or datetime, optional
-            Date range (default: 7 days up to recent date).
-        min_qa : float, default 0.50
-            Minimum Quality Assurance threshold (0.0 to 1.0). Filter out cloudy or degraded pixels.
-        format : str, default 'wide'
-            'wide' (Time x Variable matrix) or 'long' (tidy DataFrame with lat, lon, variable, value, qa).
+        Raises ``RuntimeError`` unless ``synthetic_fallback_allowed()`` is True.
 
-        Returns
-        -------
-        pd.DataFrame
-            TROPOMI Level-2 atmospheric observations.
+        Mathematical docstring:
+        Input:
+            locations / bbox: N target coordinates (defaults to bbox centroid or Kenya centroid).
+            start_date, end_date: inclusive UTC-naive temporal interval [T_start, T_end].
+            variables: C requested variables (single string or sequence).
+        Output shape:
+            - Wide format: DataFrame of shape (T_timestamps, N * C) or (T_timestamps, C)
+              with tz-naive UTC DatetimeIndex named 'time'.
+            - Long format: DataFrame of shape (N_records, 6) with tz-naive UTC 'time' column.
+            - If save_parquet=True: Path to atomically written Parquet file.
         """
-        locs = _normalize_locations(locations=locations, lat=lat, lon=lon, region=region)
-        s_date = _parse_date(start_date, "2024-01-01")
-        e_date = _parse_date(end_date, "2024-01-07")
+        if not synthetic_fallback_allowed():
+            raise RuntimeError(
+                "TROPOMI direct Copernicus Sentinel-5P Level-2 ingestion is not configured; "
+                "heuristic CAMS/Open-Meteo and orbital proxy derivations are disabled unless "
+                "MW_ALLOW_SYNTHETIC_FALLBACK=1 is explicitly set."
+            )
 
-        if not variables:
+        locs = resolve_point_locations(
+            locations=locations,
+            lat=lat,
+            lon=lon,
+            region=region,
+            bbox=bbox,
+        )
+        s_date, e_date, s_ts, e_ts = resolve_date_window(
+            start_date=start_date,
+            end_date=end_date,
+            default_start="2024-01-01",
+            default_end="2024-01-07",
+        )
+
+        norm_vars = self._normalize_variables(variables)
+        if not norm_vars:
             vars_requested = ["nitrogen_dioxide", "absorbing_aerosol_index"]
-        elif variables == "all" or (isinstance(variables, (list, tuple)) and "all" in variables):
+        elif any(v.lower() == "all" for v in norm_vars):
             vars_requested = list(TROPOMI_PARAMETERS.keys())
         else:
-            vars_requested = [TROPOMI_LEXICON.get(v.lower(), v.lower()) for v in variables]
+            vars_requested = [TROPOMI_LEXICON.get(v.lower(), v.lower()) for v in norm_vars]
 
         all_records: List[Dict[str, Any]] = []
+        tasks_to_run: List[Tuple[Dict[str, Any], Path]] = []
 
-        # Determine points needing network query vs cached
-        tasks_to_run = []
         for loc in locs:
             c_lat = loc["lat"]
             c_lon = loc["lon"]
             loc_label = loc["name"]
 
-            cache_key = {
+            cache_key: Dict[str, Any] = {
                 "source": "tropomi_v2",
-                "lat": round(c_lat, 4),
-                "lon": round(c_lon, 4),
+                "lat": round(float(c_lat), 4),
+                "lon": round(float(c_lon), 4),
                 "start": s_date,
                 "end": e_date,
-                "vars": sorted(vars_requested),
-                "min_qa": min_qa,
+                "min_qa": float(min_qa),
+                "synthetic": True,
             }
-            cache_file = self._get_cache_path("tropomi", cache_key)
+            cache_file = self._get_cache_path(
+                "tropomi",
+                cache_key,
+                location_name=loc_label,
+                variables=vars_requested,
+            )
             if self._is_cache_valid(cache_file):
                 try:
-                    cached_df = pd.read_parquet(cache_file)
+                    cached_df = self._read_cache_parquet(cache_file)
                     cached_records = cached_df.to_dict(orient="records")
                     for rec in cached_records:
                         rec["location"] = loc_label
@@ -575,10 +529,7 @@ class TROPOMI(_BaseDatasetWrapper):
                     r["location"] = lbl
 
                 if recs:
-                    try:
-                        pd.DataFrame(recs).to_parquet(c_file, index=False)
-                    except Exception as ex:
-                        logger.debug("Failed saving cache to %s: %s", c_file, ex)
+                    self._write_cache_parquet(pd.DataFrame(recs), c_file)
 
                 return recs
 
@@ -587,80 +538,24 @@ class TROPOMI(_BaseDatasetWrapper):
                 all_records.extend(_fetch_and_cache(loc_item, cache_path))
             else:
                 with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks_to_run))) as executor:
-                    futures = {
-                        executor.submit(_fetch_and_cache, item[0], item[1]): item[0]["name"]
+                    futures = [
+                        executor.submit(_fetch_and_cache, item[0], item[1])
                         for item in tasks_to_run
-                    }
+                    ]
                     for fut in as_completed(futures):
-                        try:
-                            recs = fut.result()
-                            all_records.extend(recs)
-                        except Exception as e:
-                            logger.error("Error fetching TROPOMI for %s: %s", futures[fut], e)
+                        all_records.extend(fut.result())
 
-        return self._reshape_output(all_records, format=format)
-
-
-# ==============================================================================
-# Top-Level Convenience Functions
-# ==============================================================================
-
-def query_tropomi(
-    locations: Optional[Union[Dict[str, float], Tuple[float, float], List[Any], str]] = None,
-    lat: Optional[float] = None,
-    lon: Optional[float] = None,
-    region: Optional[str] = None,
-    variables: Optional[List[str]] = None,
-    start_date: Optional[Union[str, datetime]] = None,
-    end_date: Optional[Union[str, datetime]] = None,
-    min_qa: float = 0.50,
-    format: str = "wide",
-    cache_dir: str = DEFAULT_CACHE_DIR,
-) -> pd.DataFrame:
-    """
-    Query Copernicus Sentinel-5P TROPOMI Level-2 atmospheric observations in one line.
-
-    Parameters
-    ----------
-    locations : dict, tuple, list, or str, optional
-        Target coordinates or named location(s).
-    lat, lon : float, optional
-        Direct latitude and longitude coordinates.
-    region : str, optional
-        Preset region ('kenya', 'east_africa', etc.).
-    variables : list of str, optional
-        Atmospheric parameters to query ('no2', 'co', 'ch4', 'so2', 'hcho', 'o3', 'aer_ai', 'aer_lh', 'cloud_fraction', etc.).
-    start_date, end_date : str or datetime, optional
-        Date range.
-    min_qa : float, default 0.50
-        Quality assurance threshold (0.0 to 1.0).
-    format : str, default 'wide'
-        Output format ('wide' or 'long').
-    cache_dir : str
-        Parquet cache directory.
-
-    Returns
-    -------
-    pd.DataFrame
-        Atmospheric composition observations indexed by overpass timestamp.
-    """
-    client = TROPOMI(cache_dir=cache_dir)
-    return client.query(
-        locations=locations,
-        lat=lat,
-        lon=lon,
-        region=region,
-        variables=variables,
-        start_date=start_date,
-        end_date=end_date,
-        min_qa=min_qa,
-        format=format,
-    )
+        df = self._reshape_output(all_records, format=format)
+        if save_parquet:
+            target_dir = output_dir if output_dir is not None else (self.output_dir or self.cache_dir)
+            return write_output_parquet(df, target_dir, self.extractor_name, s_ts, e_ts)
+        return df
 
 
-
-
-# Aliases
-TROPOMIWrapper = TROPOMI
-get_tropomi_data = query_tropomi
-TROPOMI_PRODUCTS = TROPOMI_PARAMETERS
+__all__ = [
+    "TROPOMI",
+    "TROPOMI_LEXICON",
+    "TROPOMI_PARAMETERS",
+    "TROPOMI_PRODUCTS",
+    "list_tropomi_parameters",
+]

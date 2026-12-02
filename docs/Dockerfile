@@ -47,18 +47,24 @@ ENV UV_SYSTEM_PYTHON=1
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 ENV PATH="/root/.local/bin:${PATH}"
 
-# 6. Core Geospatial C-Bindings
-RUN uv pip install --no-build-isolation --no-cache \
-    "numpy<2" \
+# 6. Core Geospatial C-Bindings (Python 3.11 + NumPy >= 2 ABI)
+RUN uv pip install --no-cache \
+    "numpy>=2.0.0" \
+    "setuptools" \
+    "wheel" && \
+    uv pip install --no-build-isolation --no-cache \
     "gdal==$(gdal-config --version)"
 
 # 7. Core Data Pipelines, Orchestration, & APIs (Zero ML Bloat)
-# Added dagster for orchestration
+# Keep NumPy >= 2 ABI aligned across GDAL, Zarr v3, and MasharikiWeather
 RUN uv pip install --no-cache \
-    "xarray" "netCDF4" "h5netcdf" "zarr" "dask[complete]" "cfgrib" \
-    "pandas" "geopandas" "pyarrow" \
-    "cdsapi" "earthaccess" "python-dotenv" \
-    "dagster" "masharikiweather"
+    "numpy>=2.0.0" \
+    "xarray>=2024.10.0" "netCDF4" "h5netcdf" "zarr>=3.0.0" \
+    "dask[complete]" "cfgrib" \
+    "pandas>=2.1.0" "geopandas" "pyarrow>=15.0.0" \
+    "cdsapi>=0.7.0" "earthaccess>=0.9.0" "python-dotenv>=1.0.0" \
+    "obstore>=0.10.0" "gcsfs>=2025.3.0" "rioxarray>=0.15.0" \
+    "dagster>=1.8.0" "masharikiweather"
 
 WORKDIR /workspace
 CMD ["/bin/bash"]
