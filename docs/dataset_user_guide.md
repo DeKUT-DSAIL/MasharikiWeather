@@ -198,8 +198,12 @@ print("Cropped Topography Slice:", east_africa_topo)
 During dataset initialization, `interpolate_topography()` samples the continental terrain fields directly onto station coordinates:
 * Continuous fields (`dem`, `Slope`, `TPI`, `STD`, directional derivatives) are interpolated via bilinear interpolation.
 * Categorical fields (`LandCover`) are sampled using nearest-neighbor interpolation.
-* Aspect angles are decomposed into sine and cosine pairs:
-  $$\text{aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \text{aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)$$
+* Aspect angles are decomposed into sine and cosine pairs (`aspect_sin`, `aspect_cos`):
+
+  $$
+  \mathrm{aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \mathrm{aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)
+  $$
+
 * These attributes are stored directly in `stations_table` and `installation`, and saved to `{root_dir}/metadata/stations.parquet` and `{root_dir}/metadata/installation.parquet`.
 
 ```python
@@ -341,17 +345,32 @@ dataset_3h = dataset.resample(freq="3h")
 
 * **Flux Quantities (Precipitation, Solar Radiation):**
   Accumulated fluxes are summed over each interval $\Delta t$:
-  $$Y_{\text{flux}}[t] = \sum_{k \in \Delta t} X_{\text{flux}}[k]$$
+
+  $$
+  Y_{\text{flux}}[t] = \sum_{k \in \Delta t} X_{\text{flux}}[k]
+  $$
+
   with `min_count=1` to prevent false zero totals when measurements are missing.
 * **State Variables (Temperature, Pressure, Relative Humidity, Wind Speed):**
   State variables are averaged using arithmetic means:
-  $$Y_{\text{state}}[t] = \frac{1}{|\Delta t|} \sum_{k \in \Delta t} X_{\text{state}}[k]$$
+
+  $$
+  Y_{\text{state}}[t] = \frac{1}{|\Delta t|} \sum_{k \in \Delta t} X_{\text{state}}[k]
+  $$
+
 * **Extreme Gust Variables (Wind Speed of Gust):**
   Peak values take the maximum over the interval:
-  $$Y_{\text{gust}}[t] = \max_{k \in \Delta t} X_{\text{gust}}[k]$$
+
+  $$
+  Y_{\text{gust}}[t] = \max_{k \in \Delta t} X_{\text{gust}}[k]
+  $$
+
 * **Quality Masks:**
   Quality masks are combined using logical OR:
-  $$M_{\text{out}}[t] = \bigvee_{k \in \Delta t} M_{\text{in}}[k]$$
+
+  $$
+  M_{\text{out}}[t] = \bigvee_{k \in \Delta t} M_{\text{in}}[k]
+  $$
 
 ---
 
