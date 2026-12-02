@@ -1606,15 +1606,14 @@ class TestIMERGExtractor:
 
             with caplog.at_level("INFO"):
                 extractor.extract(
-                    start_date="2025-10-15",
-                    end_date="2025-11-15",
+                    start_date="2025-09-15",
+                    end_date="2025-10-15",
                     bbox=KENYA_BBOX,
                     convert_to_zarr=False,
                 )
 
             short_names = [s["short_name"] for s in executed_searches]
-            assert "GPM_3IMERGHH" in short_names
-            assert IMERG_LATE_RUN_NAME in short_names
+            assert short_names == ["GPM_3IMERGHH", IMERG_LATE_RUN_NAME]
             assert any("exceeds IMERG Final Run cutoff" in r.message for r in caplog.records)
 
     def test_imerg_variable_harmonization(self):

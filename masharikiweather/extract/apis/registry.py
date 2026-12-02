@@ -1680,7 +1680,7 @@ def _build_builtin_specs() -> Tuple[SourceSpec, ...]:
             credential_service="tahmo",
             concurrency_key="tahmo_api",
             max_concurrency=2,
-            max_workers_cap=4,
+            max_workers_cap=16,
             storage_format="parquet",
             storage_subpath="obs/tahmo",
             dagster_asset_key=("obs", "tahmo"),
