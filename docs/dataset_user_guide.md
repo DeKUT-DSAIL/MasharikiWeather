@@ -104,53 +104,11 @@ print(params_df[["standard_name", "units", "resampling_method"]].head())
 
 ---
 
-## 3. Complete 33-Variable TAHMO Parameter Catalog
-
-MasharikiWeather supports the complete 33-parameter catalog for the TAHMO network (plus integrated `surface_solar_radiation_downwards` in `J m**-2`). All variables are mapped to CF-compliant standard names with canonical physical units (`degC` for temperature, `mm` for accumulated precipitation, `Pa` for pressure, `%` for relative humidity — converting TAHMO native `kPa` pressures and fractional `[0, 1]` relative humidity when `harmonize=True`) and default aggregation methods:
-
-| Parameter Name | Canonical Name | Code | CF Standard Name | Units | Physical Type | Aggregation |
-|---|---|---|---|---|---|---|
-| Atmospheric Pressure | `surface_pressure` | `ap` | `surface_air_pressure` | `Pa` | PHYSICAL | `mean` |
-| Convective Precipitation | `convective_precipitation` | `cp` | `convective_precipitation_amount` | `mm` | PRECIPITATION | `sum` |
-| Water Depth | `water_depth` | `dw` | `depth` | `m` | HYDROLOGICAL | `mean` |
-| Soil Electrical Conductivity | `soil_electrical_conductivity` | `ec` | `soil_electrical_conductivity` | `mS cm**-1` | ELECTRICAL | `mean` |
-| Water Electrical Conductivity | `water_electrical_conductivity` | `ew` | `sea_water_electrical_conductivity` | `mS cm**-1` | ELECTRICAL | `mean` |
-| Humidity Sensor Temp | `relative_humidity_sensor_temperature` | `ht` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
-| Logger Battery Voltage | `logger_battery_voltage` | `lb` | `battery_voltage` | `V` | DIAGNOSTIC | `mean` |
-| Lightning Distance | `lightning_average_distance` | `ld` | `lightning_distance` | `km` | PHYSICAL | `mean` |
-| Lightning Strike Count | `lightning_strike_count` | `le` | `number_of_lightning_discharges` | `count` | DIAGNOSTIC | `sum` |
-| Logger Pressure | `logger_internal_pressure` | `lp` | `air_pressure` | `Pa` | DIAGNOSTIC | `mean` |
-| Logger Temperature | `logger_internal_temperature` | `lt` | `temperature` | `degC` | DIAGNOSTIC | `mean` |
-| Soil Matric Potential | `soil_matric_potential` | `mp` | `soil_water_potential` | `kPa` | HYDROLOGICAL | `mean` |
-| Precipitation Drop Count | `precipitation_drop_count` | `pd` | `number_of_precipitation_drops` | `count` | PRECIPITATION | `sum` |
-| Total Precipitation | `total_precipitation` | `pr` | `precipitation_amount` | `mm` | PRECIPITATION | `sum` |
-| Tipping Bucket Tips | `tipping_bucket_tip_count` | `pt` | `number_of_rain_gauge_tips` | `count` | PRECIPITATION | `sum` |
-| Pore Water Permittivity | `permittivity_pore_water` | `pw` | `relative_permittivity` | `1` | ELECTRICAL | `mean` |
-| Relative Humidity | `relative_humidity` | `rh` | `relative_humidity` | `%` | PHYSICAL | `mean` |
-| Precipitation Rate | `precipitation_rate` | `rn` | `rainfall_rate` | `mm h-1` | PRECIPITATION | `mean` |
-| Sunshine Duration | `sunshine_duration` | `sd` | `duration_of_sunshine` | `s` | RADIATION | `sum` |
-| Soil Moisture | `soil_moisture` | `sm` | `volume_fraction_of_water_in_soil` | `m**3 m**-3` | HYDROLOGICAL | `mean` |
-| Downwelling Shortwave Flux | `surface_downwelling_shortwave_flux` | `ra` / `sr` | `surface_downwelling_shortwave_flux_in_air` | `W m**-2` | RADIATION | `mean` |
-| Canopy Temperature | `canopy_temperature` | `tc` | `surface_temperature` | `degC` | PHYSICAL | `mean` |
-| 2m Dewpoint Temperature | `2m_dewpoint_temperature` | `td` | `dew_point_temperature` | `degC` | PHYSICAL | `mean` |
-| 2m Temperature | `2m_temperature` | `te` | `air_temperature` | `degC` | PHYSICAL | `mean` |
-| Temperature Probe | `temperature_probe` | `tp` | `temperature` | `degC` | PHYSICAL | `mean` |
-| Ultraviolet Index | `uv_index` | `uv` | `ultraviolet_index` | `1` | RADIATION | `mean` |
-| Vapor Pressure | `vapor_pressure` | `vp` | `water_vapor_partial_pressure_in_air` | `Pa` | PHYSICAL | `mean` |
-| Wind Direction | `wind_direction` | `wd` | `wind_from_direction` | `degrees` | PHYSICAL | `circular_mean` |
-| Wind Gust Speed | `wind_speed_of_gust` | `wg` | `wind_speed_of_gust` | `m s**-1` | PHYSICAL | `max` |
-| Water Level | `water_level` | `wl` | `water_surface_height_above_reference_datum` | `m` | HYDROLOGICAL | `mean` |
-| River Water Discharge | `water_volume_transport_in_river` | `wq` | `water_volume_transport_in_river_channel` | `m**3 s**-1` | HYDROLOGICAL | `mean` |
-| Wind Speed | `wind_speed` | `ws` | `wind_speed` | `m s**-1` | PHYSICAL | `mean` |
-| Water Velocity | `water_velocity` | `wv` | `water_velocity` | `m s**-1` | HYDROLOGICAL | `mean` |
-
----
-
-## 4. Multi-Scale Topography Streaming & Persistence
+## 3. Multi-Scale Topography Streaming & Persistence
 
 Topography strongly modulates convective precipitation, diurnal thermal cycles, and wind flow regimes across East Africa. MasharikiWeather integrates a 17-channel continental African topography dataset:
 
-### 4.1 Topography Channels
+### 3.1 Topography Channels
 
 | Channel Identifier | Physical Description | Units / Scale |
 |---|---|---|
@@ -172,7 +130,7 @@ Topography strongly modulates convective precipitation, diurnal thermal cycles, 
 | `TPI_2000M` | Topographic Position Index (ridge/valley) at 2 km radius | Metres |
 | `TPI_10000M` | Topographic Position Index (ridge/valley) at 10 km radius | Metres |
 
-### 4.2 Object-Oriented Interface
+### 3.2 Object-Oriented Interface
 
 ```python
 # Query available static topographic variables
@@ -193,7 +151,7 @@ east_africa_topo = dataset.get_topography_data(
 print("Cropped Topography Slice:", east_africa_topo)
 ```
 
-### 4.3 Automatic Station Topography Interpolation
+### 3.3 Automatic Station Topography Interpolation
 
 During dataset initialization, `interpolate_topography()` samples the continental terrain fields directly onto station coordinates:
 * Continuous fields (`dem`, `Slope`, `TPI`, `STD`, directional derivatives) use bilinear interpolation.
@@ -214,11 +172,11 @@ print(stations_df[["dem", "Slope", "Aspect_sin", "Aspect_cos", "TPI_2000M", "TPI
 
 ---
 
-## 5. Station Observations
+## 4. Station Observations
 
 Observation methods return pandas DataFrames indexed by `time` with columns formatted as a two-level MultiIndex `(station_id, parameter)`. When `return_mask=True` is passed, the companion `mask_df` uses unified boolean validity semantics: **`True=valid`, `False=missing`**. Train, validation, and test partitioning is left to user code via explicit `first_date`/`last_date` slicing and `stations` filtering (there are no built-in dataset split parameters).
 
-### 5.1 Generic Source Accessor (`get_source_observations`)
+### 4.1 Generic Source Accessor (`get_source_observations`)
 
 `get_source_observations(source=..., ...)` works identically for any built-in network (`"tahmo"`, `"ghcn"`, `"cds_insitu"`) as well as any third-party station plugin registered in `SourceRegistry`:
 
@@ -233,7 +191,7 @@ obs_df, mask_df = dataset.get_source_observations(
 )
 ```
 
-### 5.2 TAHMO Network
+### 4.2 TAHMO Network
 
 By default, `MasharikiWeatherDataset` loads quality-controlled TAHMO observations (`tahmo_dataset="controlled"`). Pass `tahmo_dataset="raw"` to load unmasked raw observations extracted with `dataset="raw"`:
 
@@ -268,7 +226,7 @@ time
 2023-01-01 01:00:00              20.8                 0.2                 19.7                 0.0
 ```
 
-### 5.3 Copernicus In-Situ Network
+### 4.3 Copernicus In-Situ Network
 
 ```python
 df_cds = dataset.get_cds_insitu_observations(
@@ -280,7 +238,7 @@ df_cds = dataset.get_cds_insitu_observations(
 print(df_cds.head())
 ```
 
-### 5.4 NOAA GHCN Network (Daily & Hourly)
+### 4.4 NOAA GHCN Network (Daily & Hourly)
 
 ```python
 df_ghcn = dataset.get_ghcn_observations(
@@ -292,7 +250,7 @@ df_ghcn = dataset.get_ghcn_observations(
 print(df_ghcn.head())
 ```
 
-### 5.5 Combined Observations & Multi-Source Alignment
+### 4.5 Combined Observations & Multi-Source Alignment
 
 `get_observations()` extracts data across all active networks:
 
@@ -316,14 +274,14 @@ aligned_df = MasharikiWeatherDataset.align_observations(tables, how="outer")
 print("Aligned MultiIndex Columns:", aligned_df.columns.names)
 ```
 
-### 5.6 Collocated Sensor Preservation
+### 4.6 Collocated Sensor Preservation
 
 When multiple sensors measure the same physical parameter at a single station (e.g. redundant relative humidity probes `rh_S001402` and `rh_S001403`):
 * Each sensor stream is preserved in an independent column named `<variable>_<sensor_id>`.
 * Quality-flagged values (flag $\neq 1$) are masked to `NaN`.
 * Requesting canonical `relative_humidity` extracts and aligns both channels without destructive averaging.
 
-### 5.7 NumPy Tensor Export
+### 4.7 NumPy Tensor Export
 
 Setting `as_numpy=True` exports observations as 3D NumPy arrays:
 
@@ -342,7 +300,7 @@ print("Mask Tensor Shape:", mask_tensor.shape)
 
 ---
 
-## 6. Conservative Temporal Resampling
+## 5. Conservative Temporal Resampling
 
 When converting observation time series between temporal resolutions (for example, 5-minute sampling to 1-hour or daily averages), MasharikiWeather applies physically conservative aggregation rules:
 
@@ -371,9 +329,9 @@ dataset_3h = dataset.resample(freq="3h")
 
 ---
 
-## 7. Gridded Reanalysis Fusion
+## 6. Gridded Reanalysis Fusion
 
-### 7.1 Loading Gridded Fields
+### 6.1 Loading Gridded Fields
 
 Gridded reanalysis fields (such as ERA5) can be loaded into memory or lazily accessed as `xarray.Dataset` objects:
 
@@ -384,7 +342,7 @@ era5_ds = gridded_dict["era5"]
 print("Loaded ERA5 Fields:", list(era5_ds.data_vars))
 ```
 
-### 7.2 Station-Level Gridded Extraction
+### 6.2 Station-Level Gridded Extraction
 
 `get_gridded_for_stations()` interpolates gridded reanalysis fields directly onto station coordinates in canonical physical units (`degC`, `mm`, `Pa`) and returns a matched boolean validity mask `mask_df` where **`True=valid` and `False=missing`**:
 
