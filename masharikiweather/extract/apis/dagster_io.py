@@ -17,11 +17,13 @@ Provides production-grade, framework-agnostic Dagster storage primitives:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -34,6 +36,7 @@ from .resilience import atomic_write_file, atomic_write_parquet, atomic_write_za
 from .storage import (
     MetadataCatalogWriter,
     PathResolver,
+    _normalize_dataset_tier,
     canonicalize_source_key,
     canonicalize_station_columns,
     resolve_data_root,
@@ -154,6 +157,98 @@ def _resolve_source_key_from_context(
     return canonicalize_source_key(raw_tail)
 
 
+def _resolve_dataset_tier(
+    context: Union[dg.OutputContext, dg.InputContext],
+    source_key: str,
+    obj: Any = None,
+) -> Optional[str]:
+    """
+    Resolve an optional dataset tier (e.g. ``'controlled'`` or ``'raw'``) from
+    payload attrs, Dagster op config, or asset definition metadata.
+    """
+    if isinstance(obj, pd.DataFrame):
+        attr_tier = obj.attrs.get("mw_dataset")
+        if isinstance(attr_tier, str) and attr_tier.strip():
+            return _normalize_dataset_tier(attr_tier)
+
+    candidates: List[Any] = []
+    for ctx in (context, getattr(context, "upstream_output", None)):
+        if ctx is None:
+            continue
+        try:
+            op_exec = getattr(ctx, "op_execution_context", None)
+            op_cfg = getattr(op_exec, "op_config", None) if op_exec is not None else None
+            if isinstance(op_cfg, dict):
+                candidates.append(op_cfg.get("dataset"))
+        except Exception:
+            pass
+        try:
+            direct_cfg = getattr(ctx, "op_config", None)
+            if isinstance(direct_cfg, dict):
+                candidates.append(direct_cfg.get("dataset"))
+        except Exception:
+            pass
+        try:
+            def_meta = getattr(ctx, "definition_metadata", None)
+            if isinstance(def_meta, dict):
+                candidates.append(def_meta.get("dataset"))
+        except Exception:
+            pass
+
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            return _normalize_dataset_tier(cand)
+
+    if source_key == "tahmo":
+        return "controlled"
+    return None
+
+
+def _update_tiered_parquet_manifest(
+    dest_path: Path,
+    *,
+    source_key: str,
+    dataset_tier: str,
+    partition_key: str,
+    include_quality_flags: bool = False,
+) -> None:
+    """Atomically record a Dagster-written partition artifact in ``{dest_path.parent}/manifest.json``."""
+    manifest_path = dest_path.parent / "manifest.json"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    existing: Dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+
+    artifacts: Dict[str, Any] = {}
+    if isinstance(existing.get("artifacts"), dict):
+        artifacts.update(existing["artifacts"])
+
+    qc_applied = dataset_tier == "controlled"
+    artifacts[str(partition_key)] = {
+        "filename": dest_path.name,
+        "format": "parquet",
+        "dataset": dataset_tier,
+        "quality_control_applied": qc_applied,
+        "include_quality_flags": bool(include_quality_flags),
+        "updated_at": now_iso,
+    }
+    doc: Dict[str, Any] = {
+        "schema_version": 1,
+        "source": source_key,
+        "dataset": dataset_tier,
+        "quality_control_applied": qc_applied,
+        "include_quality_flags": bool(include_quality_flags),
+        "updated_at": now_iso,
+        "artifacts": artifacts,
+    }
+    atomic_write_file(json.dumps(doc, indent=2, sort_keys=True), manifest_path)
+
+
 def _get_output_partition_key(context: dg.OutputContext) -> str:
     """Return the partition key for an output write, or ``'all'`` when unpartitioned."""
     if getattr(context, "has_partition_key", False):
@@ -235,6 +330,21 @@ def _normalize_station_df_for_write(df: pd.DataFrame) -> Tuple[pd.DataFrame, boo
     return out, preserve_index
 
 
+def _circular_mean_deg(series: pd.Series) -> float:
+    """Compute circular mean in ``[0, 360)`` degrees, ignoring NaNs."""
+    vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=np.float64)
+    if vals.size == 0:
+        return float("nan")
+    rad = np.deg2rad(vals % 360.0)
+    return float(np.rad2deg(np.arctan2(np.mean(np.sin(rad)), np.mean(np.cos(rad)))) % 360.0)
+
+
+def _is_wind_direction_var(col: str) -> bool:
+    """Return True when column represents angular wind direction."""
+    low = str(col).strip().lower()
+    return low in {"wd", "wind_dir", "wind_direction", "wind_from_direction", "wdir"}
+
+
 def _pivot_flat_station_frame_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:
     """
     Convert a flat long/semi-wide station DataFrame into a canonical tz-naive UTC
@@ -278,8 +388,11 @@ def _pivot_flat_station_frame_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:
     if work.duplicated(subset=["time", "station_id"]).any():
         agg_map: Dict[str, Any] = {}
         for col in candidate_vars:
-            method = get_aggregation_method(str(col), default="mean")
-            if method == "sum":
+            col_str = str(col)
+            method = get_aggregation_method(col_str, default="mean")
+            if _is_wind_direction_var(col_str) or method == "circular_mean":
+                agg_map[col] = _circular_mean_deg
+            elif method == "sum":
                 agg_map[col] = lambda s: s.sum(min_count=1)
             elif method in ("min", "max", "mean", "last"):
                 agg_map[col] = method
@@ -379,6 +492,7 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
         self,
         context: Union[dg.OutputContext, dg.InputContext],
         partition_key: Optional[str] = None,
+        dataset_tier: Optional[str] = None,
     ) -> Path:
         """
         Resolve canonical Parquet file path for an asset partition via ``PathResolver``.
@@ -389,11 +503,13 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
             Dagster execution context.
         partition_key : Optional[str], default None
             Explicit partition key override; derived from ``context`` when ``None``.
+        dataset_tier : Optional[str], default None
+            Optional dataset tier (e.g. ``'controlled'`` or ``'raw'``).
 
         Returns
         -------
         Path
-            Canonical Parquet file path ``{root}/obs/{canonical_source}/{partition}.parquet``.
+            Canonical Parquet file path ``{root}/obs/{canonical_source}[/{tier}]/{partition}.parquet``.
         """
         resolver = self._get_resolver()
         source_key = _resolve_source_key_from_context(context)
@@ -402,20 +518,25 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
                 partition_key = _get_output_partition_key(context)
             else:
                 partition_key = _get_input_partition_keys(context)[0]
-        return resolver.obs_partition_path(source_key, partition_key)
+        return resolver.obs_partition_path(source_key, partition_key, dataset_tier=dataset_tier)
 
     def _resolve_existing_partition_path(
         self,
         source_key: str,
         partition_key: str,
+        dataset_tier: Optional[str] = None,
     ) -> Optional[Path]:
-        """Locate an existing Parquet partition in canonical or legacy observation directories."""
+        """Locate an existing Parquet partition in tiered, canonical, or legacy observation directories."""
         resolver = self._get_resolver()
-        canonical_path = resolver.obs_partition_path(source_key, partition_key)
+        canonical_path = resolver.obs_partition_path(
+            source_key, partition_key, dataset_tier=dataset_tier
+        )
         if canonical_path.is_file():
             return canonical_path
 
-        for obs_dir in resolver.find_obs_dirs(source_key, warn_legacy=True):
+        for obs_dir in resolver.find_obs_dirs(
+            source_key, dataset_tier=dataset_tier, warn_legacy=True
+        ):
             candidate = obs_dir / f"{partition_key}.parquet"
             if candidate.is_file():
                 return candidate
@@ -429,23 +550,44 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
         """
         Atomically persist tabular station observations to Apache Parquet.
 
-        Uses ``atomic_write_parquet`` for DataFrames and ``atomic_write_file`` +
+        Uses ``atomic_write_parquet`` (or PyArrow schema metadata stamping when a
+        dataset tier applies) for DataFrames and ``atomic_write_file`` +
         ``pyarrow.parquet.read_metadata`` for path inputs so row payloads are never
         loaded into RAM purely for metadata extraction.
         """
+        source_key = _resolve_source_key_from_context(context)
+        tier = _resolve_dataset_tier(context, source_key, obj=obj)
         partition_key = _get_output_partition_key(context)
-        dest_path = self._get_path(context, partition_key=partition_key)
+        dest_path = self._get_path(context, partition_key=partition_key, dataset_tier=tier)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        include_qf = bool(obj.attrs.get("mw_include_quality_flags", False)) if isinstance(obj, pd.DataFrame) else False
 
         if isinstance(obj, pd.DataFrame):
             clean_df, preserve_index = _normalize_station_df_for_write(obj)
-            atomic_write_parquet(
-                clean_df,
-                dest_path,
-                engine="pyarrow",
-                compression=self.compression,
-                index=preserve_index,
-            )
+            if tier is not None:
+                import pyarrow as pa
+                import pyarrow.parquet as pq
+
+                tbl = pa.Table.from_pandas(clean_df, preserve_index=preserve_index)
+                existing_meta = tbl.schema.metadata or {}
+                merged_meta = {
+                    **existing_meta,
+                    b"mw_dataset": tier.encode("utf-8"),
+                    b"mw_include_quality_flags": str(include_qf).encode("utf-8"),
+                }
+                tbl = tbl.replace_schema_metadata(merged_meta)
+                atomic_write_file(
+                    lambda tmp: pq.write_table(tbl, tmp, compression=self.compression),
+                    dest_path,
+                )
+            else:
+                atomic_write_parquet(
+                    clean_df,
+                    dest_path,
+                    engine="pyarrow",
+                    compression=self.compression,
+                    index=preserve_index,
+                )
             row_count = int(len(clean_df))
             col_names = [str(c) for c in clean_df.columns]
         elif isinstance(obj, (str, Path)):
@@ -460,19 +602,29 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
                 f"ParquetStationIOManager expected pd.DataFrame or Path/str, received {type(obj).__name__}"
             )
 
+        if source_key == "tahmo" and tier is not None:
+            _update_tiered_parquet_manifest(
+                dest_path,
+                source_key=source_key,
+                dataset_tier=tier,
+                partition_key=partition_key,
+                include_quality_flags=include_qf,
+            )
+
         file_size_bytes = dest_path.stat().st_size if dest_path.exists() else 0
         file_size_mb = round(file_size_bytes / (1024 * 1024), 3)
 
-        context.add_output_metadata(
-            {
-                "path": str(dest_path),
-                "row_count": row_count,
-                "columns": col_names[:25],
-                "num_columns": len(col_names),
-                "size_bytes": file_size_bytes,
-                "size_mb": file_size_mb,
-            }
-        )
+        out_meta: Dict[str, Any] = {
+            "path": str(dest_path),
+            "row_count": row_count,
+            "columns": col_names[:25],
+            "num_columns": len(col_names),
+            "size_bytes": file_size_bytes,
+            "size_mb": file_size_mb,
+        }
+        if tier is not None:
+            out_meta["dataset"] = tier
+        context.add_output_metadata(out_meta)
         logger.info(
             "Persisted station asset '%s' partition '%s' to %s (%d rows, %.3f MB)",
             context.asset_key.to_user_string(),
@@ -491,25 +643,26 @@ class ParquetStationIOManager(dg.ConfigurableIOManager):
         when ``pivot_to_multiindex`` is enabled and input frames contain ``station_id``.
         """
         source_key = _resolve_source_key_from_context(context)
+        tier = _resolve_dataset_tier(context, source_key)
         partition_keys = _get_input_partition_keys(context)
 
         existing_paths: List[Path] = []
         missing_keys: List[str] = []
         for pk in partition_keys:
-            found = self._resolve_existing_partition_path(source_key, pk)
+            found = self._resolve_existing_partition_path(source_key, pk, dataset_tier=tier)
             if found is not None:
                 existing_paths.append(found)
             else:
                 missing_keys.append(pk)
 
         if not existing_paths:
-            expected = self._get_path(context, partition_key=partition_keys[0])
+            expected = self._get_path(context, partition_key=partition_keys[0], dataset_tier=tier)
             raise FileNotFoundError(
                 f"Parquet station file does not exist for asset '{context.asset_key.to_user_string()}' "
                 f"partition(s) {partition_keys}: expected at {expected}"
             )
         if len(partition_keys) == 1 and missing_keys:
-            expected = self._get_path(context, partition_key=missing_keys[0])
+            expected = self._get_path(context, partition_key=missing_keys[0], dataset_tier=tier)
             raise FileNotFoundError(
                 f"Parquet station file does not exist at expected location: {expected}"
             )
@@ -719,9 +872,31 @@ class ZarrGriddedIOManager(dg.ConfigurableIOManager):
         if len(datasets) == 1:
             return datasets[0]
 
-        combined = xr.concat(datasets, dim="time", coords="minimal", compat="override")
+        combined = xr.concat(
+            datasets,
+            dim="time",
+            data_vars="minimal",
+            coords="minimal",
+            compat="override",
+        )
         if "time" in combined.coords:
             combined = combined.sortby("time")
+
+        prev_close = getattr(combined, "_close", None)
+
+        def _close_partitions() -> None:
+            try:
+                if callable(prev_close):
+                    prev_close()
+            finally:
+                for ds_part in datasets:
+                    try:
+                        ds_part.close()
+                    except Exception:
+                        pass
+
+        if hasattr(combined, "set_close"):
+            combined.set_close(_close_partitions)
         return combined
 
 

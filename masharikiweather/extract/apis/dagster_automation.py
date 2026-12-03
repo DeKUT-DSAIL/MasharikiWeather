@@ -1,7 +1,7 @@
 """
 Declarative Automation Conditions, Trailing-Window Telemetry Sensors, and Freshness Checks.
 
-Provides operational Dagster automation primitives for MasharikiWeather (`MW-60`):
+Provides operational Dagster automation primitives for MasharikiWeather:
 1. ``INGESTION_CRON_CONDITION(cron_expr)``: Cron-driven declarative automation
    condition for upstream weather/satellite extraction assets.
 2. ``DOWNSTREAM_SAFE_EAGER_CONDITION``: Eager automation condition gated strictly

@@ -660,7 +660,7 @@ def configure_http_session_timeout(
 ) -> Any:
     """
     Wrap ``session.request`` so calls without an explicit ``timeout`` keyword
-    always enforce ``timeout`` seconds (`MW-19`).
+    always enforce ``timeout`` seconds.
 
     Parameters
     ----------
@@ -699,7 +699,7 @@ def earthaccess_timeout_scope(
 ) -> Iterator[None]:
     """
     Thread-safe context manager enforcing an explicit HTTP timeout across
-    ``requests.Session`` and active ``earthaccess`` sessions (`MW-19`).
+    ``requests.Session`` and active ``earthaccess`` sessions.
 
     Uses a lock-protected global refcount with a per-thread timeout stack so
     concurrent or nested scopes with different timeouts remain isolated and
@@ -840,7 +840,7 @@ def earthaccess_timeout_scope(
 
 
 # =====================================================================
-# Atomic I/O Writers & Safe ZIP Unpacking (MW-37, MW-41, MW-55)
+# Atomic I/O Writers & Safe ZIP Unpacking
 # =====================================================================
 
 
@@ -1051,7 +1051,7 @@ def unpack_if_zip(
 
 
 # =====================================================================
-# Manifest Checkpointing & Strict Cache (MW-01, MW-20, MW-30, MW-53)
+# Manifest Checkpointing & Strict Cache
 # =====================================================================
 
 
@@ -1115,17 +1115,36 @@ _STRICT_PEER_KEYS: Tuple[str, ...] = (
     "version",
     "harmonize",
     "dataset",
+    "include_quality_flags",
+    "integrate_radiation",
     "data_format",
     "stream",
     "chunking",
     "save_zarr",
+    "save_parquet",
+    "parquet_name",
+    "zarr_name",
     "cds_arco_url",
+    "arco_url",
+    "regrid_wave",
+    "allow_legacy",
+    "time_interval",
     "resolution",
     "format",
     "apply_qc",
     "parquet_layout",
     "dataset_name",
     "region",
+    "country_codes",
+    "countries",
+    "max_days_per_request",
+    "max_years",
+    "chunk_days",
+    "auto_switch",
+    "transition_date",
+    "data_levels",
+    "pressure_levels",
+    "merge_pressure_single",
 )
 
 
@@ -1133,7 +1152,7 @@ def compute_parameter_hash(params: Dict[str, Any], *, length: int = 12) -> str:
     """
     Compute a deterministic hexadecimal SHA-256 prefix for request parameters.
 
-    Suitable for embedding into output and chunk filenames (MW-30) so requests
+    Suitable for embedding into output and chunk filenames so requests
     with different ``bbox``, ``stations``, ``variables``, ``levels``, ``format``,
     or ``dataset`` never collide on disk.
 
@@ -1272,6 +1291,9 @@ class ExtractionCache:
                 "updated_at": time.time(),
                 "partitions": {},
             }
+            ds_tier = canonical_params.get("dataset")
+            if isinstance(ds_tier, str) and ds_tier.strip():
+                manifest["dataset"] = ds_tier.strip()
             self._write_manifest_locked(manifest)
             return manifest
 
@@ -2108,8 +2130,9 @@ def stream_merge_parquet(
         raise
 
     if delete_inputs:
+        out_resolved = out_path.resolve()
         for p in valid_paths:
-            if p != out_path and p.exists():
+            if p.resolve() != out_resolved and p.exists():
                 p.unlink(missing_ok=True)
 
     return out_path
@@ -2119,9 +2142,9 @@ def _open_zarr_v3_first(zarr_path: Union[str, Path], **kwargs: Any) -> xr.Datase
     """
     Lazily open a Zarr store trying Zarr v3 cleanly before Zarr v2 fallback.
 
-    Always defaults ``chunks={}`` to avoid eager loading into RAM (MW-38) and
+    Always defaults ``chunks={}`` to avoid eager loading into RAM and
     passes ``consolidated=False`` for Zarr v3 stores to suppress consolidated
-    metadata warnings (MW-55).
+    metadata warnings.
     """
     zp = Path(zarr_path)
     open_kwargs = dict(kwargs)
@@ -2189,7 +2212,7 @@ def append_to_zarr(
 
 
 # =====================================================================
-# Sub-Daily Zarr Coverage & Internal Gap Detection (MW-26, MW-55)
+# Sub-Daily Zarr Coverage & Internal Gap Detection
 # =====================================================================
 
 
@@ -2396,7 +2419,7 @@ def compute_missing_zarr_windows(
     tail) for an existing Zarr store relative to ``[req_start, req_end]``.
 
     Preserves exact tz-naive UTC ``pd.Timestamp`` bounds without truncating to
-    whole days (MW-26). Supports both the legacy 4-argument form
+    whole days. Supports both the legacy 4-argument form
     ``(req_start, req_end, ex_min, ex_max)`` and rich coverage inputs
     (``ZarrCoverage``, ``existing_timestamps``, and/or ``freq``).
 
