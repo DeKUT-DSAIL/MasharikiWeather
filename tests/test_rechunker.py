@@ -1,7 +1,7 @@
 """
 Unit Tests for Zarr Rechunker Atomicity, Path Normalization, Handle Closure, and Spatial Caps.
 
-Verifies MW-07, MW-38, MW-41, and MW-55 requirements on masharikiweather.rechunker.
+Verifies chunking, memory safety, atomic writes, and Zarr v3 compatibility on masharikiweather.rechunker.
 """
 
 from __future__ import annotations

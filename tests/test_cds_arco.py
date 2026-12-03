@@ -13,7 +13,9 @@ Validates:
 
 from __future__ import annotations
 
+import importlib.util
 import sys
+import types
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +24,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from masharikiweather.dataset import extract_gridded, pull_gridded_data
+from masharikiweather.extract.pipelines import extract_gridded, pull_gridded_data
 from masharikiweather.extract.apis.base import (
     AFRICA_BBOX,
     SpatialBoundingBox,
@@ -244,8 +246,20 @@ def test_routing_matrix_manual_chunking_override() -> None:
 # ==============================================================================
 
 
+def _ensure_obstore_mockable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install lightweight stub modules when obstore is absent so mock.patch works."""
+    if importlib.util.find_spec("obstore") is None:
+        fake_obstore = types.ModuleType("obstore")
+        fake_store = types.ModuleType("obstore.store")
+        fake_store.HTTPStore = object  # type: ignore[attr-defined]
+        fake_obstore.store = fake_store  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "obstore", fake_obstore)
+        monkeypatch.setitem(sys.modules, "obstore.store", fake_store)
+
+
 def test_extract_cds_arco_slice_obstore_headers(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify CDS ARCO backend passes Authorization Bearer header, timeout, and chunks={}."""
+    _ensure_obstore_mockable(monkeypatch)
     monkeypatch.setenv("CDSAPI_KEY", "cds-test-secret-bearer-key")
 
     mock_ds = xr.Dataset(
@@ -304,6 +318,7 @@ def test_cds_arco_unknown_variable_raises_instead_of_full_download(
     when zero requested variables match ds.data_vars (instead of downloading all vars),
     and warns when variables are only partially missing.
     """
+    _ensure_obstore_mockable(monkeypatch)
     monkeypatch.setenv("CDSAPI_KEY", "cds-test-secret-key")
     mock_ds = xr.Dataset(
         data_vars={
@@ -345,7 +360,7 @@ def test_cds_arco_unknown_variable_raises_instead_of_full_download(
         data_vars_only = [v for v in partial.data_vars if v != "spatial_ref"]
         assert data_vars_only == ["2m_temperature"]
         assert "total_precipitation" not in partial.data_vars
-        assert "spatial_ref" in partial.data_vars
+        assert "spatial_ref" in partial
 
 
 def test_mixed_wave_surface_merge_and_extra_dims_transpose(
@@ -357,6 +372,7 @@ def test_mixed_wave_surface_merge_and_extra_dims_transpose(
     1. Mixed-resolution wav (0.5 deg) + sfc (0.25 deg) merges are rejected unless regrid_wave=True.
     2. Extra dimensions (number, expver) in ARCO datasets transpose cleanly without KeyError/ValueError.
     """
+    _ensure_obstore_mockable(monkeypatch)
     monkeypatch.setenv("CDSAPI_KEY", "cds-test-secret-key")
     times = pd.date_range("2023-01-01 00:00:00", periods=2, freq="1h")
 
@@ -456,6 +472,7 @@ def test_cds_arco_retries_transient_remote_open_failure(
     tmp_path: Path,
 ) -> None:
     """Verify CDS ARCO remote store reads retry transient errors via retry_with_backoff."""
+    _ensure_obstore_mockable(monkeypatch)
     monkeypatch.setenv("CDSAPI_KEY", "cds-test-secret-key")
     mock_ds = xr.Dataset(
         data_vars={"t2m": (("time", "latitude", "longitude"), np.ones((2, 2, 2), dtype=np.float32) * 295.0)},
@@ -569,7 +586,7 @@ def test_extract_gridded_cds_arco_routing(monkeypatch: pytest.MonkeyPatch, tmp_p
 
 def test_pull_gridded_data_cds_arco_forwarding(tmp_path: Path) -> None:
     """Verify pull_gridded_data forwards use_cds_arco and chunking to extract_gridded."""
-    with patch("masharikiweather.dataset.extract_gridded", return_value=xr.Dataset()) as mock_extract:
+    with patch("masharikiweather.extract.pipelines.extract_gridded", return_value=xr.Dataset()) as mock_extract:
         pull_gridded_data(
             source="era5",
             start_date="2023-01-01",

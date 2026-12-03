@@ -593,8 +593,8 @@ def test_imerg_subdaily_zarr_resume_and_save_zarr_cache_key(tmp_path: Path) -> N
 def test_imerg_zarr_cross_batch_deduplication_and_multiyear_handle_closure(tmp_path: Path) -> None:
     """
     Verify:
-    1. Duplicate granule timestamps spanning across Zarr compilation batches are deduplicated globally (MW-33).
-    2. open_imerg_zarr closes all constituent yearly Zarr handles when combined.close() is called (MW-38).
+    1. Duplicate granule timestamps spanning across Zarr compilation batches are deduplicated globally.
+    2. open_imerg_zarr closes all constituent yearly Zarr handles when combined.close() is called.
     """
     bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
     raw_dir = tmp_path / "raw" / "GPM_3IMERGHH" / "2023" / "08"

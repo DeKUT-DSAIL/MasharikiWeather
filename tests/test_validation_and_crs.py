@@ -128,6 +128,26 @@ class TestCRSCompliance:
         # Data variable attribute mapping
         assert ds_cf["total_precipitation"].attrs["grid_mapping"] == "spatial_ref"
 
+    def test_enforce_wgs84_crs_custom_grid_mapping_name_preserves_epsg_code(self, tmp_path: Path) -> None:
+        """Verify custom grid_mapping_name, epsg_code, and Zarr round-trip survive rioxarray.write_crs."""
+        ds_raw = xr.Dataset(
+            data_vars={"2m_temperature": (("lat", "lon"), np.zeros((2, 2), dtype=np.float32))},
+            coords={"lat": np.array([-1.0, 0.0]), "lon": np.array([36.0, 37.0])},
+        )
+        ds_cf = enforce_wgs84_crs(ds_raw, grid_mapping_name="crs")
+        assert "crs" in ds_cf.variables
+        assert "spatial_ref" not in ds_cf.variables
+        assert ds_cf["crs"].attrs["epsg_code"] == "EPSG:4326"
+        assert ds_cf["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+        assert ds_cf["2m_temperature"].attrs["grid_mapping"] == "crs"
+        assert "grid_mapping" not in ds_cf["2m_temperature"].encoding
+
+        out_zarr = tmp_path / "crs_roundtrip.zarr"
+        ds_cf.to_zarr(out_zarr, mode="w", zarr_format=3, consolidated=False)
+        with xr.open_zarr(out_zarr, consolidated=False) as reopened:
+            assert "crs" in reopened.variables
+            assert reopened["crs"].attrs["epsg_code"] == "EPSG:4326"
+
     def test_enforce_wgs84_crs_longitude_wrapping(self):
         """Test wrapping longitudes from [0, 360) to [-180, 180] and maintaining monotonicity."""
         # Unwrapped longitudes crossing prime meridian
@@ -438,7 +458,7 @@ class TestBaseExtractorIntegration:
 
 
 # =====================================================================
-# 6. Phase 1 Core Contract, CRS, Lon-Wrap, Temporal & Wrapper Tests
+# 6. Core Contract, CRS, Lon-Wrap, Temporal & Wrapper Tests
 # =====================================================================
 
 
@@ -446,7 +466,7 @@ def test_wgs84_crs_yx_coords_and_oob_station_masking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    Verify Phase 1 spatial/CRS/cache contracts:
+    Verify spatial, CRS, and cache contracts:
     1. enforce_wgs84_crs handles (y, x) dims, descending latitudes, and [0, 360) -> [-180, 180]
        longitude wrapping with ascending coordinate sorting and WGS84 CF metadata.
     2. slice_bbox_lon_aware slices West Africa negative longitudes across [0, 360) prime
@@ -546,7 +566,7 @@ def test_unified_variable_registry_across_all_sources() -> None:
     assert imerg_entry["aliases"]["precipitation"] == "total_precipitation"
     assert imerg_entry["aliases"]["precipitationcal"] == "total_precipitation"
 
-    # validate_variables integrates seamlessly with SourceRegistry for all sources & aliases (MW-32)
+    # validate_variables integrates seamlessly with SourceRegistry for all sources & aliases
     ghcn_res = validate_variables(["2m_temperature", "mdpr", "wt03"], extractor_name="ghcn", strict=True)
     assert ghcn_res.is_valid
     om_res = validate_variables(["temperature_2m"], extractor_name="open_meteo", strict=True)
@@ -670,7 +690,7 @@ class TestTemporalPrimitivesAndPointWrapper:
 
 
 # =====================================================================
-# 7. Declarative Source Plugin Registry & SourceSpec Tests (MW-32, MW-60)
+# 7. Declarative Source Plugin Registry & SourceSpec Tests
 # =====================================================================
 
 
@@ -1091,7 +1111,7 @@ class TestSourceRegistryAndSpecs:
 
 
 # =====================================================================
-# 8. PathResolver, Storage Contract & MetadataCatalogWriter Tests (MW-09, MW-55, MW-60)
+# 8. PathResolver, Storage Contract & MetadataCatalogWriter Tests
 # =====================================================================
 
 

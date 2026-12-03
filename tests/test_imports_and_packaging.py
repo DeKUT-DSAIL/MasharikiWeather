@@ -1,7 +1,7 @@
 """
 Packaging, Lazy Import Isolation, Optional Dependency Guards, and Repo Hygiene Tests.
 
-Verifies Phase 0 remediation requirements (MW-23, MW-24, MW-44, MW-45, MW-54, MW-55, MW-58):
+Verifies packaging, lazy import isolation, default data formats, optional guards, and repo hygiene:
 - Bare top-level imports never eagerly load dagster, scipy, requests, dask, xarray, or pandas.
 - Public symbols on masharikiweather, masharikiweather.extract, and masharikiweather.extract.apis
   resolve lazily via PEP 562 __getattr__ and advertise exports via __dir__.
@@ -138,7 +138,7 @@ def test_default_data_format_netcdf4_and_optional_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify netcdf4 defaults, docs/Dockerfile reference, typing.Set, and optional guards."""
-    from masharikiweather.dataset import extract_gridded, pull_gridded_data
+    from masharikiweather.extract.pipelines import extract_gridded, pull_gridded_data
     from masharikiweather.extract.apis import imerg, resilience
     from masharikiweather.extract.apis.era5 import ERA5Extractor
     from masharikiweather.extract.apis.reanalysis.cams import CAMS
@@ -196,7 +196,7 @@ def test_default_data_format_netcdf4_and_optional_guards(
             variables=["2m_temperature"],
         )
 
-    # 6. CAMS.fetch_solar_point pruned per MW-59; verify optional cdsapi guard in CDSInSituExtractor
+    # 6. CAMS.fetch_solar_point is absent; verify optional cdsapi guard in CDSInSituExtractor
     assert not hasattr(CAMS, "fetch_solar_point")
     monkeypatch.setitem(sys.modules, "cdsapi", None)
     from masharikiweather.extract.apis.cds_insitu import CDSInSituExtractor
@@ -317,12 +317,9 @@ def test_no_premature_masharikiweather_citations() -> None:
 
 @pytest.mark.parametrize("zarr_format", [3, 2])
 def test_open_zipped_zarr_uses_windows_safe_uri(tmp_path: Path, zarr_format: int) -> None:
-    """Verify _open_zipped_zarr constructs Windows-safe Path.as_uri() URIs and reads zipped Zarr."""
+    """Verify _open_zipped_zarr opens local zipped Zarr via native zarr.storage.ZipStore without fsspec."""
+    import zarr.storage
     from masharikiweather.dataset import MasharikiWeatherDataset
-
-    # Confirm PureWindowsPath.as_uri() produces RFC 8089 file:///C:/... URIs
-    win_uri = PureWindowsPath("C:/data/gridded/era5/2023.zarr.zip").as_uri()
-    assert win_uri == "file:///C:/data/gridded/era5/2023.zarr.zip"
 
     # Build a real tiny zipped Zarr store
     src_ds = xr.Dataset(
@@ -358,23 +355,119 @@ def test_open_zipped_zarr_uses_windows_safe_uri(tmp_path: Path, zarr_format: int
     ds_obj.use_hf = False
     ds_obj.fs = None
 
-    captured_uris: List[str] = []
-    real_get_mapper = fsspec.get_mapper
+    opened_paths: List[str] = []
+    real_zip_store = zarr.storage.ZipStore
 
-    def _recording_get_mapper(url: str = "", *args: Any, **kwargs: Any) -> Any:
-        captured_uris.append(url)
-        return real_get_mapper(url, *args, **kwargs)
+    def _recording_zip_store(path: str, *args: Any, **kwargs: Any) -> Any:
+        opened_paths.append(path)
+        return real_zip_store(path, *args, **kwargs)
 
-    with patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=_recording_get_mapper):
+    with patch("zarr.storage.ZipStore", side_effect=_recording_zip_store), \
+         patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=AssertionError("fsspec not used for local zip")):
         opened = ds_obj._open_zipped_zarr(f"data/{rel_zip}", lazy=True)
 
     assert opened is not None
     try:
-        expected_uri = f"zip://::{zip_path.resolve().as_uri()}"
-        assert captured_uris == [expected_uri]
-        assert captured_uris[0].startswith("zip://::file:///")
+        assert opened_paths == [str(zip_path)]
         assert "2m_temperature" in opened.data_vars
         assert tuple(opened["2m_temperature"].shape) == (1, 2, 2)
         np.testing.assert_allclose(opened["2m_temperature"].values, src_ds["2m_temperature"].values)
     finally:
         opened.close()
+
+
+def test_pyproject_bundles_non_ml_dependencies_and_excludes_ml() -> None:
+    """Verify pip install masharikiweather bundles all non-ML runtime groups and excludes ML packages."""
+    with open(REPO_ROOT / "pyproject.toml", "rb") as fh:
+        pyproject_data = tomllib.load(fh)
+
+    project = pyproject_data["project"]
+    core_deps: List[str] = list(project["dependencies"])
+    core_dep_set = set(core_deps)
+    optional_deps: dict[str, List[str]] = project["optional-dependencies"]
+
+    # Every non-ML runtime group must remain separated in optional-dependencies AND be bundled in dependencies
+    for group in ("extract", "arco", "orchestration", "rechunk"):
+        assert group in optional_deps, f"Expected '{group}' group in [project.optional-dependencies]"
+        for req in optional_deps[group]:
+            assert req in core_dep_set, (
+                f"Runtime requirement {req!r} from '{group}' missing from [project.dependencies]"
+            )
+
+    # ML packages must be excluded from both core dependencies and optional-dependencies
+    assert "ml" not in optional_deps, "'ml' extra must be removed from [project.optional-dependencies]"
+    all_declared_reqs = list(core_deps) + [
+        req for reqs in optional_deps.values() for req in reqs
+    ]
+    for req in all_declared_reqs:
+        req_lower = req.lower()
+        assert not req_lower.startswith("torch"), f"ML dependency {req!r} must be excluded"
+        assert "masharikiweather[ml]" not in req_lower
+        assert ",ml" not in req_lower and "[ml]" not in req_lower
+
+    # requirements.txt must mirror [project.dependencies] exactly (ignoring comments and blanks)
+    req_txt_lines = [
+        line.strip()
+        for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert req_txt_lines == core_deps
+
+    # README.md must advertise a single pip install masharikiweather command without runtime extras
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "pip install masharikiweather" in readme_text
+    for removed_extra in (
+        "masharikiweather[extract]",
+        "masharikiweather[arco]",
+        "masharikiweather[orchestration]",
+        "masharikiweather[ml]",
+    ):
+        assert removed_extra not in readme_text, f"Stale install extra {removed_extra!r} found in README.md"
+
+
+def test_no_internal_decision_or_ticket_references() -> None:
+    """Scan git-tracked public files to verify internal decision, ticket, and audit references are absent."""
+    proc = subprocess.run(
+        ["git", "ls-files"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    internal_dir_prefix = "internal" + "_docs/"
+    tracked_files = [
+        REPO_ROOT / rel
+        for rel in proc.stdout.splitlines()
+        if not rel.startswith((internal_dir_prefix, ".agents/"))
+        and rel not in ("AGENTS.md", ".gitignore")
+        and rel.endswith((".py", ".md", ".ipynb", ".toml", ".txt", ".sh"))
+    ]
+    assert tracked_files, "Expected git-tracked files to scan"
+
+    # Build patterns dynamically so this test file contains zero literal forbidden strings
+    forbidden_patterns = (
+        r"\b" + "DEC" + r"-\d+\b",
+        r"\b" + "MW" + r"-\d+\b",
+        r"\b" + "Agent" + r"\s+\d+\b",
+        "decision" + "_ledger",
+        "internal" + "_docs",
+        "PIPELINE" + "_AUDIT",
+        "REMEDIAT" + "ION_PLAN",
+        "remediat" + "ion",
+    )
+    pattern = re.compile("|".join(forbidden_patterns), re.IGNORECASE)
+
+    violations: List[str] = []
+    for path in tracked_files:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            match = pattern.search(line)
+            if match:
+                violations.append(f"{rel}:{lineno}: matched {match.group(0)!r}")
+
+    assert not violations, "Internal decision/ticket/audit references detected:\n" + "\n".join(violations)
+
+

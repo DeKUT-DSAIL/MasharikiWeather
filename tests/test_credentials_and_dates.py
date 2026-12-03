@@ -5,6 +5,7 @@ and ECMWF ERA5 GRIB Ingestion in MasharikiWeather.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import sys
 import types
@@ -257,7 +258,16 @@ class TestGRIBHandlingAndVariables:
 
         assert len(ERA5_INSTANTANEOUS_VARIABLES.intersection(ERA5_ACCUMULATED_VARIABLES)) == 0
 
-    def test_open_era5_grib_merging_instant_and_accum(self, tmp_path: Path) -> None:
+    def test_open_era5_grib_merging_instant_and_accum(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        if importlib.util.find_spec("cfgrib") is None:
+            monkeypatch.setitem(sys.modules, "cfgrib", types.ModuleType("cfgrib"))
+        if importlib.util.find_spec("eccodes") is None:
+            monkeypatch.setitem(sys.modules, "eccodes", types.ModuleType("eccodes"))
+
         times = pd.date_range("2024-02-28 00:00", periods=4, freq="1h", name="time")
         lats = np.array([0.0, 1.0], dtype=np.float32)
         lons = np.array([36.0, 37.0], dtype=np.float32)
@@ -374,12 +384,12 @@ class TestArbitraryVariableRequests:
 
 
 # ==============================================================================
-# Phase 1 Remediation Verification Tests (MW-25, MW-27, MW-42, MW-52)
+# Date Bounds, Timezone Normalization, and Credential Discovery Tests
 # ==============================================================================
 
 
 def test_inclusive_date_only_end_bounds_and_train_split() -> None:
-    """Verify MW-25 inclusive date-only end bounds, single-day queries, and leak-free train split."""
+    """Verify inclusive date-only end bounds, single-day queries, and leak-free train split."""
     # Date-only string expands end_date to 23:59:59.999999
     s_str, e_str = parse_date_range("2024-01-01", "2024-01-15")
     assert s_str == pd.Timestamp("2024-01-01 00:00:00")
@@ -419,7 +429,7 @@ def test_inclusive_date_only_end_bounds_and_train_split() -> None:
 
 
 def test_non_utc_offset_converts_to_utc_naive() -> None:
-    """Verify MW-27 converts non-UTC timezone offsets to UTC before dropping tzinfo."""
+    """Verify non-UTC timezone offsets convert to UTC before dropping tzinfo."""
     # East Africa Time (+03:00) midnight converts to previous day 21:00 UTC-naive
     ts_eat = parse_date("2024-01-01T00:00:00+03:00")
     assert ts_eat == pd.Timestamp("2023-12-31 21:00:00")
@@ -452,7 +462,7 @@ def test_cds_earthdata_hf_credential_precedence_and_status(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify MW-42 / MW-52 credential aliases, file discovery, local-before-Colab, and inspect_status."""
+    """Verify credential aliases, file discovery, local-before-Colab, and inspect_status."""
     _clear_credential_env(monkeypatch, tmp_path)
 
     # 1. Missing credentials -> inspect_status reports available=False for every service
@@ -582,7 +592,7 @@ def test_env_file_precedence_paired_secrets_and_no_ke_default(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Verify MW-52 dotenv parsing, explicit env_file precedence, paired secrets, and no hardcoded paths."""
+    """Verify dotenv parsing, explicit env_file precedence, paired secrets, and no hardcoded paths."""
     _clear_credential_env(monkeypatch, tmp_path)
 
     # 1. dotenv_values parsing handles export prefix, quotes, and inline # comments

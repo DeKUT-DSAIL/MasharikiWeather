@@ -23,6 +23,8 @@ from masharikiweather.dataset import (
     ObservationDataFrame,
     SpatialBoundingBox,
     canonicalize_variable_name,
+)
+from masharikiweather.extract.pipelines import (
     extract_gridded,
     extract_stations,
     pull_weather_data,
@@ -319,8 +321,8 @@ def test_doc_credentials_and_pull_weather_data(doc_data_root: Path) -> None:
         assert creds_env["key"] == "env-key"
 
     africa_box = SpatialBoundingBox(lat_min=-35.0, lat_max=38.0, lon_min=-20.0, lon_max=55.0)
-    with patch("masharikiweather.dataset.extract_stations") as mock_st, \
-         patch("masharikiweather.dataset.extract_gridded") as mock_gr:
+    with patch("masharikiweather.extract.pipelines.extract_stations") as mock_st, \
+         patch("masharikiweather.extract.pipelines.extract_gridded") as mock_gr:
         mock_st.return_value = ["/path/st.parquet"]
         mock_gr.return_value = "/path/gr.zarr"
 

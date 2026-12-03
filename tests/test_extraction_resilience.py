@@ -22,7 +22,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from masharikiweather.dataset import extract_gridded, extract_stations, pull_weather_data
+from masharikiweather.extract.pipelines import extract_gridded, extract_stations, pull_weather_data
 from masharikiweather.extract.apis.base import BaseExtractor, SpatialBoundingBox
 from masharikiweather.extract.apis.era5 import ERA5Extractor
 from masharikiweather.extract.apis.ghcnd import GHCNExtractor
@@ -630,9 +630,10 @@ class TestExtractorIntegration:
         assert "TA00001" in res1 and "TA00002" in res1
         assert "TA00003" not in res1
 
-        manifests = list((tmp_path / ".extract_cache" / "tahmo").glob("*/manifest.json"))
+        manifests = list((ext.output_dir / ".extract_cache" / "tahmo").glob("*/manifest.json"))
         assert len(manifests) == 1
         manifest_data = json.loads(manifests[0].read_text(encoding="utf-8"))
+        assert manifest_data["dataset"] == "controlled"
         assert manifest_data["partitions"]["TA00001"]["status"] == "completed"
         assert manifest_data["partitions"]["TA00002"]["status"] == "completed"
         assert manifest_data["partitions"]["TA00003"]["status"] == "failed"
@@ -664,7 +665,7 @@ class TestExtractorIntegration:
 
         assert called_run2 == ["TA00003"]
         assert set(res2.keys()) == {"TA00001", "TA00002", "TA00003"}
-        assert list((tmp_path / ".extract_cache" / "tahmo").glob("*/manifest.json")) == []
+        assert list((ext.output_dir / ".extract_cache" / "tahmo").glob("*/manifest.json")) == []
 
     def test_extractors_dry_run_no_network(
         self,
@@ -1039,8 +1040,8 @@ def test_pull_weather_data_extracts_only_requested_sources(
         raise AssertionError("Live network access is forbidden in unit tests")
 
     monkeypatch.setattr(socket, "create_connection", _no_network)
-    monkeypatch.setattr("masharikiweather.dataset.extract_stations", _fake_station)
-    monkeypatch.setattr("masharikiweather.dataset.extract_gridded", _fake_gridded)
+    monkeypatch.setattr("masharikiweather.extract.pipelines.extract_stations", _fake_station)
+    monkeypatch.setattr("masharikiweather.extract.pipelines.extract_gridded", _fake_gridded)
 
     with pytest.raises(ValueError, match="station_source"):
         pull_weather_data("2023-01-01", "2023-01-02", output_dir=tmp_path)
@@ -1092,7 +1093,7 @@ def test_extraction_cache_cross_hash_reuse_and_ttl_lifecycle(tmp_path: Path) -> 
     loaded = c_compat.load_parquet("TA00001_20230101_20230630")
     assert float(loaded["te"].iloc[0]) == 22.5
 
-    # Different bbox or station list -> MUST NOT reuse under schema_version=2 (MW-01)
+    # Different bbox or station list -> MUST NOT reuse under schema_version=2
     c2 = ExtractionCache(
         tmp_path,
         source="tahmo",
@@ -1150,7 +1151,7 @@ def test_extraction_cache_cross_hash_reuse_and_ttl_lifecycle(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
-# 8. Phase 1 Remediation Verification Tests (MW-01, MW-20, MW-26, MW-30, MW-37, MW-41, MW-53)
+# 8. Cache Schema, Error Handling, Atomic I/O, and HTTP Timeout Verification Tests
 # ---------------------------------------------------------------------------
 
 
@@ -1158,7 +1159,7 @@ def test_cache_rejects_cross_bbox_and_param_mismatch(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Verify schema_version=2 enforcement, pre-v2 rejection, and strict parameter equality (MW-01)."""
+    """Verify schema_version=2 enforcement, pre-v2 rejection, and strict parameter equality."""
     import logging
 
     base_params: Dict[str, Any] = {
@@ -1253,7 +1254,7 @@ def test_transient_errors_mark_failed_not_empty(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify transient errors mark failed (not empty) and retry_with_backoff fails fast on deterministic errors (MW-20, MW-40)."""
+    """Verify transient errors mark failed (not empty) and retry_with_backoff fails fast on deterministic errors."""
     import ssl
     import urllib.error
 
@@ -1333,7 +1334,7 @@ def test_transient_errors_mark_failed_not_empty(
 
 
 def test_subdaily_zarr_coverage_and_internal_gap_detection(tmp_path: Path) -> None:
-    """Verify exact sub-daily UTC-naive Zarr coverage and head/internal/tail gap detection (MW-26, MW-55)."""
+    """Verify exact sub-daily UTC-naive Zarr coverage and head/internal/tail gap detection."""
     # 1. Hourly store with an internal gap: 06:00..09:00 and 13:00..16:00 (missing 10:00..12:00)
     t_part1 = pd.date_range("2023-01-01 06:00:00", periods=4, freq="1h")
     t_part2 = pd.date_range("2023-01-01 13:00:00", periods=4, freq="1h")
@@ -1411,7 +1412,7 @@ def test_atomic_writers_preserve_existing_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify atomic_write_file, atomic_write_parquet, atomic_write_zarr, and unpack_if_zip (MW-37, MW-41, MW-55)."""
+    """Verify atomic_write_file, atomic_write_parquet, atomic_write_zarr, and unpack_if_zip."""
     import warnings
     import zipfile
 
@@ -1518,7 +1519,7 @@ def test_http_client_utc_retry_after_and_locked_prune(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify http_get_bytes, UTC HTTP-date Retry-After parsing, locked prune_expired, pyarrow guard, and OS memory (MW-53)."""
+    """Verify http_get_bytes, UTC HTTP-date Retry-After parsing, locked prune_expired, pyarrow guard, and OS memory."""
     import time as time_mod
     from datetime import datetime, timezone
     from email.utils import format_datetime
@@ -1659,7 +1660,7 @@ def test_http_client_utc_retry_after_and_locked_prune(
 
 
 def test_deterministic_filename_hashing_and_per_station_resume(tmp_path: Path) -> None:
-    """Verify deterministic parameter hashing (MW-30) and per-station resume isolation."""
+    """Verify deterministic parameter hashing and per-station resume isolation."""
     bbox_ke = SpatialBoundingBox(lat_min=-4.7, lat_max=5.5, lon_min=33.8, lon_max=41.9)
     bbox_ea = SpatialBoundingBox(lat_min=-18.0, lat_max=19.0, lon_min=17.0, lon_max=52.0)
 
@@ -1719,7 +1720,7 @@ def test_deterministic_filename_hashing_and_per_station_resume(tmp_path: Path) -
 def test_http_session_timeout_and_earthaccess_timeout_scope(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-19 shared HTTP timeout helpers inject timeouts and restore cleanly."""
+    """Verify shared HTTP timeout helpers inject timeouts and restore cleanly."""
     import sys
     import threading
     import types

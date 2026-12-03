@@ -1,6 +1,6 @@
 """
 Unit tests for cross-strand physical unit harmonization, temporal conservation,
-and physical bounds / sentinel validation gates (MW-02, MW-32).
+and physical bounds / sentinel validation gates.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from masharikiweather.extract.apis.units import (
 
 def test_cross_strand_canonical_units_and_resampling_conservation() -> None:
     """
-    End-to-end verification of MW-02 cross-strand physical unit harmonization:
+    End-to-end verification of cross-strand physical unit harmonization:
     - K -> degC (ERA5 / CDS In-Situ temperature & dewpoint)
     - m -> mm (ERA5 / CDS In-Situ total precipitation)
     - hPa / kPa -> Pa (TAHMO / NASA POWER surface pressure)
@@ -239,7 +239,7 @@ def test_relative_humidity_fraction_and_percent_conversion() -> None:
 
 
 def test_alias_and_sensor_suffix_resolution_and_aggregation() -> None:
-    """Verify alias resolution, sensor-qualified names, and uv_index safety (MW-32)."""
+    """Verify alias resolution, sensor-qualified names, and uv_index safety."""
     assert canonicalize_variable_name("t2m") == "2m_temperature"
     assert canonicalize_variable_name("air_temperature") == "2m_temperature"
     assert canonicalize_variable_name("tp") == "total_precipitation"

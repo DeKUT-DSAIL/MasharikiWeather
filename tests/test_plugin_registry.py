@@ -1,5 +1,5 @@
 """
-Unit and end-to-end tests for the declarative SourceRegistry plugin architecture (`MW-60`).
+Unit and end-to-end tests for the declarative SourceRegistry plugin architecture.
 
 Verifies:
 1. Third-party gridded (`BaseGriddedExtractor`) and station (`BaseStationExtractor`)
@@ -11,7 +11,7 @@ Verifies:
    `importlib.metadata.entry_points` plugins in group `"masharikiweather.sources"`
    lazily while isolating malformed/failing entry points.
 3. `SourceRegistry.list_sources()` and `SourceRegistry.get("era5")` preserve bare
-   import isolation (`MW-24`) without importing optional dependencies.
+   import isolation without importing optional dependencies.
 """
 
 from __future__ import annotations
@@ -28,11 +28,8 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from masharikiweather.dataset import (
-    MasharikiWeatherDataset,
-    extract_gridded,
-    extract_stations,
-)
+from masharikiweather.dataset import MasharikiWeatherDataset
+from masharikiweather.extract.pipelines import extract_gridded, extract_stations
 from masharikiweather.extract.apis.base import (
     BaseGriddedExtractor,
     BaseStationExtractor,
@@ -606,7 +603,7 @@ def test_discover_entry_point_plugins_lazy_and_resilient(
 def test_registry_list_and_get_do_not_import_optional_dependencies() -> None:
     """
     Verify in an isolated subprocess that SourceRegistry.list_sources() and
-    SourceRegistry.get('era5') do NOT import optional dependencies (`MW-24`).
+    SourceRegistry.get('era5') do NOT import optional dependencies.
     """
     probe_code = """
 import json

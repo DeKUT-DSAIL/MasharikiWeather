@@ -1,11 +1,11 @@
 """
-Unit tests for GHCN-Daily, GHCN-Hourly, and GHCNExtractor remediation.
+Unit tests for GHCN-Daily, GHCN-Hourly, and GHCNExtractor.
 
 Covers API trimming, SourceRegistry registration, bounding-box and explicit-station
 intersection, inventory coercion and vectorization, QC ordering before derived
 variables, GHCNh quality-code filtering, PyArrow predicate pushdown and batching,
 HTTP error propagation vs empty-cache poisoning, canonical MultiIndex wide output,
-hashed atomic Parquet writes, cache isolation, and Phase 2 catalog roundtrip.
+hashed atomic Parquet writes, cache isolation, and station/parameter catalog roundtrip.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def _make_hourly_metadata(stations: List[Dict[str, Any]]) -> pd.DataFrame:
 
 
 # ==============================================================================
-# MW-59 & MW-60: API Trimming & Plugin Registration
+# API Surface & Plugin Registration
 # ==============================================================================
 
 
@@ -109,7 +109,7 @@ def test_ghcn_trimmed_dead_api_and_registry_contract() -> None:
 
 
 # ==============================================================================
-# MW-06: Stations and Bounds Intersection
+# Stations and Bounds Intersection
 # ==============================================================================
 
 
@@ -191,12 +191,12 @@ def test_ghcn_stations_and_bounds_intersection(tmp_path: Path, monkeypatch: Any)
 
 
 # ==============================================================================
-# MW-22 & MW-51: Coverage Summary, Coercion, Vectorization, Warnings, Cache Cleanup
+# Coverage Summary, Coercion, Vectorization, Warnings, Cache Cleanup
 # ==============================================================================
 
 
 def test_ghcn_get_coverage_summary_returns_dataframe(tmp_path: Path, monkeypatch: Any) -> None:
-    """Verify GHCNDaily.get_coverage_summary returns a populated DataFrame (MW-22)."""
+    """Verify GHCNDaily.get_coverage_summary returns a populated DataFrame."""
     cache_dir = tmp_path / "ghcn_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     meta = _make_daily_metadata([
@@ -230,7 +230,7 @@ def test_ghcn_get_coverage_summary_returns_dataframe(tmp_path: Path, monkeypatch
 
 
 def test_ghcn_inventory_coercion_vectorization_and_cache_cleanup(tmp_path: Path, monkeypatch: Any) -> None:
-    """Verify inventory coercion, DTR late-start check, hourly filter/warning, and cache cleanup (MW-51)."""
+    """Verify inventory coercion, DTR late-start check, hourly filter/warning, and cache cleanup."""
     cache_dir = tmp_path / "inv_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -333,7 +333,7 @@ def test_ghcn_inventory_coercion_vectorization_and_cache_cleanup(tmp_path: Path,
 
 
 # ==============================================================================
-# MW-35, MW-33, MW-32: QC Before Derived Vars, Row-wise t2m Backfill, Quality Codes
+# QC Before Derived Vars, Row-wise t2m Backfill, Quality Codes
 # ==============================================================================
 
 
@@ -341,7 +341,7 @@ def test_ghcn_qc_runs_before_derived_vars_and_rowwise_t2m_backfill(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     """Verify QC runs before t2m/dtr derivation, t2m backfills row-wise, and multiday regexes work."""
-    # 1. Multiday QC regex checks (MW-35)
+    # 1. Multiday QC regex checks
     qc_df = pd.DataFrame({
         "variable": ["multiday_rain", "multiday_rain", "multiday_days", "multiday_days"],
         "observation": [200.0, 2000.0, 5.0, 500.0],
@@ -349,7 +349,7 @@ def test_ghcn_qc_runs_before_derived_vars_and_rowwise_t2m_backfill(
     cleaned = clean_daily_dataframe(qc_df, apply_qc=True)
     assert cleaned["observation"].tolist() == [200.0, 5.0]
 
-    # 2. DEFAULT_GHCN_PARAMETERS aligned with GHCNDailyLexicon & SourceSpec (MW-32)
+    # 2. DEFAULT_GHCN_PARAMETERS aligned with GHCNDailyLexicon & SourceSpec
     assert "t2m_mean" in GHCNDailyLexicon
     assert resolve_daily_variable("t2m_mean")[0] == "TAVG"
     param_ids = {p["parameter_id"] for p in DEFAULT_GHCN_PARAMETERS}
@@ -412,7 +412,7 @@ def test_ghcn_qc_runs_before_derived_vars_and_rowwise_t2m_backfill(
 def test_ghcn_hourly_quality_code_filtering_and_utc_normalization(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify GHCNHourly._fetch filters *_Quality_Code before derived vars and emits tz-naive UTC (MW-33)."""
+    """Verify GHCNHourly._fetch filters *_Quality_Code before derived vars and emits tz-naive UTC."""
     hourly_meta = _make_hourly_metadata([
         {"ID": "KEI0000HKJK", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "HKJK", "ICAO": "HKJK"}
     ])
@@ -460,14 +460,14 @@ def test_ghcn_hourly_quality_code_filtering_and_utc_normalization(
 
 
 # ==============================================================================
-# MW-21: PyArrow Predicate Pushdown & Post-Resolution Batching
+# PyArrow Predicate Pushdown & Post-Resolution Batching
 # ==============================================================================
 
 
 def test_ghcn_large_station_list_batches_and_filters_memory_safely(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify by_year PyArrow predicate pushdown and batching when stations=None (MW-21)."""
+    """Verify by_year PyArrow predicate pushdown and batching when stations=None."""
     # 1. PyArrow predicate pushdown on by_year Parquet bytes
     tbl = pa.table({
         "ID": ["KE000000001", "US000000001", "KE000000002", "BR000000001"],
@@ -538,12 +538,12 @@ def test_ghcn_large_station_list_batches_and_filters_memory_safely(
 
 
 # ==============================================================================
-# MW-20: HTTP 429/5xx Error Propagation vs Empty Cache Poisoning
+# HTTP 429/5xx Error Propagation vs Empty Cache Poisoning
 # ==============================================================================
 
 
 def test_ghcn_transient_errors_mark_failed_not_empty(tmp_path: Path, monkeypatch: Any) -> None:
-    """Verify HTTP 429/503 propagates into cache.mark_failed() rather than empty-cache poisoning (MW-20)."""
+    """Verify HTTP 429/503 propagates into cache.mark_failed() rather than empty-cache poisoning."""
     resp_503 = requests.Response()
     resp_503.status_code = 503
     resp_503.reason = "Service Unavailable"
@@ -602,7 +602,7 @@ def test_ghcn_transient_errors_mark_failed_not_empty(tmp_path: Path, monkeypatch
 
 
 # ==============================================================================
-# MW-12, MW-30, MW-41: Wide MultiIndex, Hashed Atomic Parquet, Dataset Roundtrip
+# Wide MultiIndex, Hashed Atomic Parquet, Dataset Roundtrip
 # ==============================================================================
 
 
@@ -630,7 +630,7 @@ def test_ghcn_to_wide_multiindex_and_hashed_atomic_parquet(tmp_path: Path, monke
     assert isinstance(empty_wide.columns, pd.MultiIndex)
     assert empty_wide.columns.names == ["station_id", "parameter"]
 
-    # 2. Hashed filenames differentiate parameter sets & bboxes (MW-30)
+    # 2. Hashed filenames differentiate parameter sets & bboxes
     meta = _make_daily_metadata([
         {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"},
         {"ID": "KE000063612", "LAT": 3.12, "LON": 35.62, "ELEV": 515.0, "NAME": "LODWAR"},
@@ -675,7 +675,7 @@ def test_ghcn_to_wide_multiindex_and_hashed_atomic_parquet(tmp_path: Path, monke
 def test_ghcn_extractor_writes_canonical_semi_wide_parquet_and_catalogs(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify GHCNExtractor writes canonical Phase 2 semi-wide Parquet and metadata catalogs with per-station IDs (MW-12)."""
+    """Verify GHCNExtractor writes canonical semi-wide Parquet and metadata catalogs with per-station IDs."""
     root = tmp_path / "mw_root"
     ghcn_dir = root / "obs" / "ghcn"
     ghcn_dir.mkdir(parents=True, exist_ok=True)
@@ -731,7 +731,7 @@ def test_ghcn_extractor_writes_canonical_semi_wide_parquet_and_catalogs(
 
 
 # ==============================================================================
-# Phase 2 Compliance: Hourly ICAO, Units, Canonicalization, Error & Cache Safety
+# Hourly ICAO, Units, Canonicalization, Error & Cache Safety
 # ==============================================================================
 
 
@@ -1072,7 +1072,7 @@ def test_ghcn_extractor_dry_run(tmp_path: Path, monkeypatch: Any) -> None:
 
 
 def test_ghcn_daily_qc_preserves_wind_direction_and_bounds_rh() -> None:
-    """Verify wind_direction/wind_from_direction use [0, 360] deg bounds and RH uses [0, 100] % (MW-35)."""
+    """Verify wind_direction/wind_from_direction use [0, 360] deg bounds and RH uses [0, 100] %."""
     df = pd.DataFrame({
         "variable": [
             "wind_direction",
@@ -1103,7 +1103,7 @@ def test_ghcn_daily_qc_preserves_wind_direction_and_bounds_rh() -> None:
 def test_ghcn_daily_ncei_fallback_does_not_double_s3_precipitation(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify NCEI fallback replaces prior S3 extensive observations rather than doubling PRCP (MW-20/MW-33)."""
+    """Verify NCEI fallback replaces prior S3 extensive observations rather than doubling PRCP."""
     meta = _make_daily_metadata([
         {"ID": "KE000063740", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA"},
     ])
@@ -1153,7 +1153,7 @@ def test_ghcn_daily_ncei_fallback_does_not_double_s3_precipitation(
 def test_ghcn_hourly_por_fallback_does_not_double_s3_precipitation(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Verify POR fallback replaces prior per-year S3 frames rather than doubling overlapping-year precip (MW-20/MW-33)."""
+    """Verify POR fallback replaces prior per-year S3 frames rather than doubling overlapping-year precip."""
     meta = _make_hourly_metadata([
         {"ID": "KEI0000HKJK", "LAT": -1.32, "LON": 36.92, "ELEV": 1624.0, "NAME": "JKIA", "ICAO": "HKJK"},
     ])
@@ -1212,7 +1212,7 @@ def test_ghcn_parquet_roundtrip_preserves_station_ids_in_dataset(
     monkeypatch: Any,
 ) -> None:
     """
-    Verify MW-12 round-trip: GHCN Parquet outputs (both canonical semi-wide
+    Verify round-trip: GHCN Parquet outputs (both canonical semi-wide
     and legacy flattened '{station_id}_{var}' files) preserve individual GHCN
     station IDs in MasharikiWeatherDataset without collapsing them into a
     synthetic 'ghcn' station.
@@ -1307,7 +1307,7 @@ def test_ghcn_real_csv_and_parquet_bytes_fetch_to_wide_and_coverage(
     """
     Verify real-format binary CSV, Parquet, and pipe-separated PSV payloads through
     GHCNDaily._fetch_ncei_station, GHCNHourly._fetch_station_year, _fetch, to_wide,
-    and get_coverage_summary (`MW-56`).
+    and get_coverage_summary.
     """
     # 1. GHCNDaily: real CSV bytes via NCEI fallback + real Parquet cache -> _fetch -> to_wide -> get_coverage_summary
     daily_cache = tmp_path / "daily_real_fmt"

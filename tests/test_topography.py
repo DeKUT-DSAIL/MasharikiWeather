@@ -259,7 +259,7 @@ class TestTopographyOOPInterface:
         assert "SLOPE_10000M_SIGRATIO1" in ds_all.topography.data_vars
 
 
-class TestTopographyRemediationContracts:
+class TestTopographyContracts:
     """Verification of topography CRS, priority, unit, sentinel, NaN elevation, and rechunk fallback rules."""
 
     def test_load_topography_respects_custom_filename_priority(
@@ -717,7 +717,7 @@ class TestTopographyRemediationContracts:
         tmp_path: Path,
     ) -> None:
         """
-        Verify MW-56 offline unit contract for load_topography(use_hf=True):
+        Verify offline unit contract for load_topography(use_hf=True):
         1. Mocked HF Zarr streaming opens lazily with chunks={} and applies cyclical aspect encoding.
         2. When HF Zarr is unavailable, falls back to HF NetCDF via atomic sibling .tmp download.
         """
@@ -806,12 +806,11 @@ class TestTopographyRemediationContracts:
 
     def test_open_zipped_zarr_uses_windows_safe_as_uri(self, tmp_path: Path) -> None:
         """
-        Verify MW-55: _open_zipped_zarr builds cross-platform RFC 8089 URIs using
+        Verify _open_zipped_zarr builds cross-platform RFC 8089 URIs using
         Path.resolve().as_uri() (safe for spaces and Windows drive letters).
         """
         import zipfile
-        from pathlib import PureWindowsPath
-        import fsspec
+        import zarr.storage
 
         zip_dir = tmp_path / "gridded" / "era5"
         raw_zarr = zip_dir / "2023.zarr"
@@ -831,28 +830,22 @@ class TestTopographyRemediationContracts:
                 if item.is_file():
                     zf.write(item, arcname=str(item.relative_to(raw_zarr)))
 
-        seen_uris: List[str] = []
-        orig_get_mapper = fsspec.get_mapper
+        seen_paths: List[str] = []
+        orig_zip_store = zarr.storage.ZipStore
 
-        def _spy_get_mapper(url: str, *args: Any, **kwargs: Any) -> Any:
-            seen_uris.append(url)
-            return orig_get_mapper(url, *args, **kwargs)
+        def _spy_zip_store(path: str, *args: Any, **kwargs: Any) -> Any:
+            seen_paths.append(path)
+            return orig_zip_store(path, *args, **kwargs)
 
         ds_obj = MasharikiWeatherDataset(root=tmp_path, years=[2023], source_obs=[], use_hf=False)
-        with patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=_spy_get_mapper):
+        with patch("zarr.storage.ZipStore", side_effect=_spy_zip_store), \
+             patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=AssertionError("fsspec not used for local zip")):
             opened = ds_obj._open_zipped_zarr(str(zip_path), lazy=True)
             assert opened is not None
+            assert "2m_temperature" in opened.data_vars
             opened.close()
 
-        expected_uri = f"zip://::{zip_path.resolve().as_uri()}"
-        assert seen_uris == [expected_uri]
-        assert seen_uris[0].startswith("zip://::file:///")
-        assert "\\" not in seen_uris[0]
-
-        # Confirm PureWindowsPath.as_uri() produces RFC 8089 Windows-safe zip URI format
-        win_path = PureWindowsPath("C:/DSAIL/data/2023.zarr.zip")
-        win_uri = f"zip://::{win_path.as_uri()}"
-        assert win_uri == "zip://::file:///C:/DSAIL/data/2023.zarr.zip"
+        assert seen_paths == [str(zip_path)]
 
 
 class TestRemoteHuggingFaceTopographyStreaming:
