@@ -34,7 +34,7 @@ If credentials are provided via environment variables, function arguments, or `.
 | **Copernicus CDS In-Situ** | Surface station observations | `CDSAPI_KEY` | `~/.cdsapirc` | [Copernicus CDS User Guide](https://cds.climate.copernicus.eu/user-guide) |
 | **NASA Earthdata** | IMERG precipitation, MERRA-2 reanalysis | `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` | `~/.netrc` | [NASA Earthdata Login](https://urs.earthdata.nasa.gov/) |
 | **Google Cloud ARCO** | ERA5 Analysis-Ready Cloud Zarr | None (Public open-access bucket) | None | None |
-| **NOAA GHCNd** | Daily station records | None (Public open access) | None | None |
+| **NOAA GHCN (Daily & Hourly)** | Daily and hourly station records | None (Public open access) | None | None |
 | **Open-Meteo** | Numerical weather reanalysis | None (Public open access) | None | None |
 
 ---
@@ -96,7 +96,7 @@ from masharikiweather.extract.apis.era5 import ERA5Extractor
 
 # Initialize dataset with direct Hugging Face token
 dataset = MasharikiWeatherDataset(
-    root="./mashariki_data",
+    root="./mashariki-data",
     source_obs=["tahmo"],
     use_hf=True,
     token="hf_your_personal_access_token",

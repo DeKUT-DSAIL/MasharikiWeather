@@ -24,7 +24,7 @@ MasharikiWeather follows an offline-first, pipeline-oriented lifecycle. New user
 | **Step 2** | [**Data Extraction Pipelines**](extraction.md) | Download in-situ stations (`extract_stations`), ERA5 (`data_format="netcdf4"` cascade), satellites (`extract_gridded`), and point reanalysis into local storage (`DATA_DIR`). **Must be completed before Step 3.** |
 | **Step 3** | [**Dataset Ingestion & Data Interface**](dataset_user_guide.md) | Instantiate `MasharikiWeatherDataset(root_dir=DATA_DIR)`, inject topography into station metadata, query `get_source_observations(...)` with boolean `mask_df` (`True=valid`, `False=missing`), and slice `(station_id, parameter)` MultiIndex tables. |
 | **Step 4** | [**System Architecture & Physical Standards**](architecture.md) | Review physical conservation laws, canonical physical units (`degC`, `mm`, `Pa`), CF metadata standards, and coordinate systems. |
-| **Step 5** | [**Adding a New Extractor and Dagster Composition**](extensibility_and_dagster.md) | Register third-party extractors in `SourceRegistry` and compose operational Dagster pipelines (`pip install "masharikiweather[orchestration]"`). |
+| **Step 5** | [**Adding a New Extractor and Dagster Composition**](extensibility_and_dagster.md) | Register third-party extractors in `SourceRegistry` and compose operational Dagster pipelines. |
 
 ---
 
@@ -42,7 +42,7 @@ EARTHDATA_PASSWORD="your-earthdata-password"
 ```
 
 ### Step 2: Extract Weather Data (In-Situ & Gridded)
-Data extraction runs first, populating the local target directory (`./mashariki_data`):
+Data extraction runs first, populating the local target directory (`./mashariki-data` by default):
 ```python
 from masharikiweather import extract_gridded, extract_stations
 from masharikiweather.extract.apis.base import SpatialBoundingBox
@@ -55,7 +55,7 @@ extract_stations(
     start_date="2023-01-01",
     end_date="2023-12-31",
     bbox=ea_bbox,
-    output_dir="./mashariki_data/obs/tahmo",
+    output_dir="./mashariki-data/obs/tahmo",
 )
 
 # 2. Extract gridded atmospheric reanalysis (ERA5 cascade, default data_format="netcdf4")
@@ -66,7 +66,7 @@ ds_era5 = extract_gridded(
     bbox=[-5.0, 33.0, 5.0, 42.0],  # Canonical [lat_min, lon_min, lat_max, lon_max]
     variables=["2m_temperature", "total_precipitation"],
     data_format="netcdf4",
-    output_dir="./mashariki_data/gridded/era5",
+    output_dir="./mashariki-data/gridded/era5",
     save_zarr=True,
 )
 ```
@@ -78,7 +78,7 @@ from masharikiweather.dataset import MasharikiWeatherDataset
 
 # Instantiate dataset (automatically enriches station tables with topography from .zarr)
 ds = MasharikiWeatherDataset(
-    root="./mashariki_data",
+    root="./mashariki-data",
     years=[2023],
     source_obs=["tahmo"],
     freq="h",
@@ -88,9 +88,9 @@ ds = MasharikiWeatherDataset(
 print("Parameters:", len(ds.parameters_table))
 print(ds.parameters_table.head())
 
-# Inspect station inventory (with topography, operational dates, and sensor counts)
+# Inspect station inventory (with topography and operational start dates)
 print("Stations:", len(ds.stations_table))
-print(ds.stations_table[["station_name", "latitude", "longitude", "dem", "Slope", "Aspect"]].head())
+print(ds.stations_table[["name", "latitude", "longitude", "elevation", "dem", "Slope", "Aspect"]].head())
 
 # Load observations with two-level MultiIndex slicing: (station_id, parameter)
 obs_df, mask_df = ds.get_source_observations(

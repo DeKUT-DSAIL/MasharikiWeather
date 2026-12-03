@@ -9,7 +9,7 @@ The core user interface of MasharikiWeather is the `MasharikiWeatherDataset` cla
 > 4. **Step 4: System Architecture & Physical Standards** ([architecture.md](architecture.md))
 > 5. **Step 5: Adding a New Extractor and Dagster Composition** ([extensibility_and_dagster.md](extensibility_and_dagster.md))
 >
-> **Prerequisites:** This guide assumes that you have already configured credentials (Step 1) and extracted weather station observations and/or gridded reanalyses into your local root directory (`root="./mashariki_data"`) via Step 2 (or enabled Hugging Face streaming via `use_hf=True`).
+> **Prerequisites:** This guide assumes that you have already configured credentials (Step 1) and extracted weather station observations and/or gridded reanalyses into your local root directory (`root="./mashariki-data"`) via Step 2 (or enabled Hugging Face streaming via `use_hf=True`).
 
 The interface provides framework-agnostic exports for PyTorch, NumPy, and JAX.
 
@@ -24,7 +24,7 @@ By default, `MasharikiWeatherDataset` operates in an offline-first mode. When da
 from masharikiweather.dataset import MasharikiWeatherDataset
 
 dataset = MasharikiWeatherDataset(
-    root="./mashariki_data",
+    root="./mashariki-data",
     years=[2022, 2023],
     freq="h",
     source_obs=["tahmo"],
@@ -38,7 +38,7 @@ If observations or continental topography are not present on local disk, `Mashar
 ```python
 # Enable online streaming by passing use_hf=True or setting HF_TOKEN in the environment
 dataset = MasharikiWeatherDataset(
-    root="./mashariki_data",
+    root="./mashariki-data",
     years=[2023],
     source_obs=["tahmo"],
     use_hf=True,
@@ -51,14 +51,16 @@ Authentication is resolved automatically from the `HF_TOKEN` or `HUGGINGFACE_HUB
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `root` (or `root_dir`) | `str` or `Path` | `"./mashariki_data"` | Local directory containing `obs/`, `gridded/`, `metadata/`, and `topography/` |
+| `root` (or `root_dir`) | `str` or `Path` | `"./mashariki-data"` | Local directory (`MASHARIKI_DATA_DIR` or `./mashariki-data` fallback) containing `obs/`, `gridded/`, `metadata/`, and `topography/` |
 | `years` | `Sequence[int]` | `[2018..2024]` | Calendar years loaded into the dataset |
 | `source_obs` | `str` or `List[str]` | `["tahmo"]` | Observational source networks (`'tahmo'`, `'cds_insitu'`, `'ghcn'`) |
 | `freq` | `Optional[str]` | `None` | Target temporal frequency (e.g., `'h'`, `'3h'`, `'D'`, or `None` for native sampling) |
 | `parameters` | `Optional[Sequence[str]]` | `None` | Subset of physical parameters to load |
+| `imputation_method` | `Optional[Union[str, Callable]]` | `None` | Window-scoped imputation (`'locf'`, `'temporal_linear'`, `'diurnal_climatology'`, `'zero'`, or callable fit over loaded observations) |
 | `extended_topo_vars` | `Union[str, Sequence[str], None]` | `None` | Topographic variables to load (`'all'`, sequence of names, or `None`) |
 | `aggregation_methods` | `Optional[Dict[str, str]]` | `None` | Variable-specific temporal aggregation overrides (`'sum'`, `'mean'`, `'max'`) |
 | `prefer_zarr` (or `use_zarr`) | `bool` | `False` | Prioritize local or online Zarr store reading for station observations |
+| `tahmo_dataset` | `Literal["controlled", "raw"]` | `"controlled"` | TAHMO quality tier to load (`'controlled'` or `'raw'`) from `obs/tahmo/{tier}/` or tagged Parquet/Zarr metadata |
 | `use_hf` | `bool` | `False` | Opt-in to online Hugging Face Hub streaming |
 | `token` | `Optional[str]` | `None` | Optional Hugging Face access token |
 
@@ -81,32 +83,30 @@ print(f"Active Station Count: {len(dataset.stations)}")
 print("Sample Stations:", dataset.stations[:5])
 ```
 
-### Source-Scoped Metadata Registries
+### Station and Parameter Metadata Tables
 
-Station and parameter tables are scoped to the observational sources configured in `source_obs`:
+Station and parameter metadata are scoped to the sources configured in `source_obs`:
 
 ```python
-# Inspect station installation catalog (scoped to requested source_obs)
+# Inspect station catalog (indexed by station_id)
 stations_df = dataset.installation
-print(stations_df[["station_name", "latitude", "longitude", "elevation", "start_date", "end_date", "sensor_count"]].head())
+print(stations_df[["name", "latitude", "longitude", "elevation", "start_date"]].head())
 
-# Inspect parameter catalog (scoped to requested source_obs)
+# Inspect parameter catalog (indexed by parameter)
 params_df = dataset.parameters_table
-print(params_df[["canonical_name", "standard_name", "units", "resampling_method"]].head())
+print(params_df[["standard_name", "units", "resampling_method"]].head())
 ```
 
-### Dynamic Station Lifecycles & Sensor Counts
+### Station Lifecycles & Naming
 
-To ensure high data quality and avoid invalid `NaN` bounds in metadata:
-* **Non-NaN Operational Bounds:** The system inspects valid non-null observation timestamps for each station to determine the actual operational window ($\min(t)$ and $\max(t)$). If observations are not yet loaded, it falls back to station installation records (`installationdate`, `created`).
-* **Dynamic Sensor Counts:** The `sensor_count` column reflects the true count of distinct active sensor channels and measurement parameters associated with each station, rather than assuming a static value of 1.
-* **Descriptive Station Naming:** Station name resolution prioritizes human-readable location attributes (`location.name`, `location.city`, `label`, `name`) over raw numeric identifiers, ensuring meaningful names across all metadata tables.
+* **Operational Start Dates:** The dataset inspects valid non-null observation timestamps per station to resolve operational `start_date` bounds, falling back to installation records when needed.
+* **Station Names:** Station names resolve cleanly from physical metadata (`location.name`, `location.city`, `label`, `name`) so stations have readable names alongside their `station_id`.
 
 ---
 
 ## 3. Complete 33-Variable TAHMO Parameter Catalog
 
-MasharikiWeather supports the complete 33-parameter catalog for the TAHMO network (plus integrated `surface_solar_radiation_downwards` in `J m**-2`). All variables are mapped to CF-compliant standard names with canonical physical units (`degC` for temperature, `mm` for accumulated precipitation, `Pa` for pressure) and default aggregation methods:
+MasharikiWeather supports the complete 33-parameter catalog for the TAHMO network (plus integrated `surface_solar_radiation_downwards` in `J m**-2`). All variables are mapped to CF-compliant standard names with canonical physical units (`degC` for temperature, `mm` for accumulated precipitation, `Pa` for pressure, `%` for relative humidity — converting TAHMO native `kPa` pressures and fractional `[0, 1]` relative humidity when `harmonize=True`) and default aggregation methods:
 
 | Parameter Name | Canonical Name | Code | CF Standard Name | Units | Physical Type | Aggregation |
 |---|---|---|---|---|---|---|
@@ -130,14 +130,14 @@ MasharikiWeather supports the complete 33-parameter catalog for the TAHMO networ
 | Precipitation Rate | `precipitation_rate` | `rn` | `rainfall_rate` | `mm h-1` | PRECIPITATION | `mean` |
 | Sunshine Duration | `sunshine_duration` | `sd` | `duration_of_sunshine` | `s` | RADIATION | `sum` |
 | Soil Moisture | `soil_moisture` | `sm` | `volume_fraction_of_water_in_soil` | `m**3 m**-3` | HYDROLOGICAL | `mean` |
-| Downwelling Shortwave Flux | `surface_downwelling_shortwave_flux` | `sr` | `surface_downwelling_shortwave_flux_in_air` | `W m**-2` | RADIATION | `mean` |
+| Downwelling Shortwave Flux | `surface_downwelling_shortwave_flux` | `ra` / `sr` | `surface_downwelling_shortwave_flux_in_air` | `W m**-2` | RADIATION | `mean` |
 | Canopy Temperature | `canopy_temperature` | `tc` | `surface_temperature` | `degC` | PHYSICAL | `mean` |
 | 2m Dewpoint Temperature | `2m_dewpoint_temperature` | `td` | `dew_point_temperature` | `degC` | PHYSICAL | `mean` |
 | 2m Temperature | `2m_temperature` | `te` | `air_temperature` | `degC` | PHYSICAL | `mean` |
 | Temperature Probe | `temperature_probe` | `tp` | `temperature` | `degC` | PHYSICAL | `mean` |
 | Ultraviolet Index | `uv_index` | `uv` | `ultraviolet_index` | `1` | RADIATION | `mean` |
 | Vapor Pressure | `vapor_pressure` | `vp` | `water_vapor_partial_pressure_in_air` | `Pa` | PHYSICAL | `mean` |
-| Wind Direction | `wind_direction` | `wd` | `wind_from_direction` | `degrees` | PHYSICAL | `mean` |
+| Wind Direction | `wind_direction` | `wd` | `wind_from_direction` | `degrees` | PHYSICAL | `circular_mean` |
 | Wind Gust Speed | `wind_speed_of_gust` | `wg` | `wind_speed_of_gust` | `m s**-1` | PHYSICAL | `max` |
 | Water Level | `water_level` | `wl` | `water_surface_height_above_reference_datum` | `m` | HYDROLOGICAL | `mean` |
 | River Water Discharge | `water_volume_transport_in_river` | `wq` | `water_volume_transport_in_river_channel` | `m**3 s**-1` | HYDROLOGICAL | `mean` |
@@ -193,30 +193,30 @@ east_africa_topo = dataset.get_topography_data(
 print("Cropped Topography Slice:", east_africa_topo)
 ```
 
-### 4.3 Instantiation-Time Topography Injection onto Stations
+### 4.3 Automatic Station Topography Interpolation
 
 During dataset initialization, `interpolate_topography()` samples the continental terrain fields directly onto station coordinates:
-* Continuous fields (`dem`, `Slope`, `TPI`, `STD`, directional derivatives) are interpolated via bilinear interpolation.
-* Categorical fields (`LandCover`) are sampled using nearest-neighbor interpolation.
-* Aspect angles are decomposed into sine and cosine pairs (`aspect_sin`, `aspect_cos`):
+* Continuous fields (`dem`, `Slope`, `TPI`, `STD`, directional derivatives) use bilinear interpolation.
+* Categorical fields (`LandCover`) use nearest-neighbor interpolation.
+* Aspect angles are decomposed into continuous sine and cosine columns (`Aspect_sin`, `Aspect_cos`):
 
   $$
-  \mathrm{aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \mathrm{aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)
+  \mathrm{Aspect\_sin} = \sin\left(\theta \cdot \frac{\pi}{180}\right), \quad \mathrm{Aspect\_cos} = \cos\left(\theta \cdot \frac{\pi}{180}\right)
   $$
 
-* These attributes are stored directly in `stations_table` and `installation`, and saved to `{root_dir}/metadata/stations.parquet` and `{root_dir}/metadata/installation.parquet`.
+* These attributes are added to `stations_table` and `installation`, and saved to `{root_dir}/metadata/stations.parquet` and `{root_dir}/metadata/installation.parquet`.
 
 ```python
-# Inspect station installation catalog with injected topographic priors
+# Inspect station installation catalog with interpolated topographic attributes
 stations_df = dataset.installation
-print(stations_df[["dem", "Slope", "aspect_sin", "aspect_cos", "TPI_2000M", "TPI_10000M"]].head())
+print(stations_df[["dem", "Slope", "Aspect_sin", "Aspect_cos", "TPI_2000M", "TPI_10000M"]].head())
 ```
 
 ---
 
 ## 5. Station Observations
 
-Observation methods return pandas DataFrames indexed by `time` with columns formatted as a two-level MultiIndex `(station_id, parameter)`. When `return_mask=True` is passed, the companion `mask_df` uses unified boolean validity semantics: **`True=valid`, `False=missing`**.
+Observation methods return pandas DataFrames indexed by `time` with columns formatted as a two-level MultiIndex `(station_id, parameter)`. When `return_mask=True` is passed, the companion `mask_df` uses unified boolean validity semantics: **`True=valid`, `False=missing`**. Train, validation, and test partitioning is left to user code via explicit `first_date`/`last_date` slicing and `stations` filtering (there are no built-in dataset split parameters).
 
 ### 5.1 Generic Source Accessor (`get_source_observations`)
 
@@ -235,6 +235,8 @@ obs_df, mask_df = dataset.get_source_observations(
 
 ### 5.2 TAHMO Network
 
+By default, `MasharikiWeatherDataset` loads quality-controlled TAHMO observations (`tahmo_dataset="controlled"`). Pass `tahmo_dataset="raw"` to load unmasked raw observations extracted with `dataset="raw"`:
+
 ```python
 # Retrieve temperature and precipitation for specific TAHMO stations
 df_tahmo, mask_tahmo = dataset.get_tahmo_observations(
@@ -243,6 +245,14 @@ df_tahmo, mask_tahmo = dataset.get_tahmo_observations(
     first_date="2023-01-01 00:00",
     last_date="2023-01-07 23:00",
     return_mask=True,
+)
+
+# Load raw (unmasked) TAHMO tier when extracted alongside controlled data
+raw_dataset = MasharikiWeatherDataset(
+    root="./mashariki-data",
+    years=[2023],
+    source_obs=["tahmo"],
+    tahmo_dataset="raw",
 )
 
 print(df_tahmo.head())
@@ -270,7 +280,7 @@ df_cds = dataset.get_cds_insitu_observations(
 print(df_cds.head())
 ```
 
-### 5.4 NOAA GHCNd Network
+### 5.4 NOAA GHCN Network (Daily & Hourly)
 
 ```python
 df_ghcn = dataset.get_ghcn_observations(
@@ -294,15 +304,15 @@ df_all = dataset.get_observations(
 )
 ```
 
-`MasharikiWeatherDataset.align_observations()` combines disparate source dataframes onto a unified three-level MultiIndex `(source, station_id, parameter)`:
+`MasharikiWeatherDataset.align_observations()` combines multiple station observation tables onto a unified three-level MultiIndex `(source, station_id, parameter)`:
 
 ```python
-strands = {
+tables = {
     "tahmo": dataset.get_tahmo_observations(parameters=["2m_temperature"]),
     "ghcn": dataset.get_ghcn_observations(parameters=["2m_temperature"]),
 }
 
-aligned_df = MasharikiWeatherDataset.align_observations(strands, how="outer")
+aligned_df = MasharikiWeatherDataset.align_observations(tables, how="outer")
 print("Aligned MultiIndex Columns:", aligned_df.columns.names)
 ```
 
@@ -332,45 +342,32 @@ print("Mask Tensor Shape:", mask_tensor.shape)
 
 ---
 
-## 6. Flux-Conservative Temporal Resampling
+## 6. Conservative Temporal Resampling
 
-When converting observation time series between temporal scales (e.g., native 5-minute sampling to 1-hour or 3-hour cadences), MasharikiWeather only respects physical conservation laws:
+When converting observation time series between temporal resolutions (for example, 5-minute sampling to 1-hour or daily averages), MasharikiWeather applies physically conservative aggregation rules:
 
 ```python
-# Resample entire dataset to 3-hourly intervals
+# Resample dataset observations to 3-hourly intervals
 dataset_3h = dataset.resample(freq="3h")
 ```
 
 ### Resampling Rules
 
 * **Flux Quantities (Precipitation, Solar Radiation):**
-  Accumulated fluxes are summed over each interval $\Delta t$:
+  Accumulated fluxes are summed over each interval $\Delta t$ with `min_count=1` so all-missing intervals stay `NaN` rather than becoming `0.0`:
 
   $$
   Y_{\text{flux}}[t] = \sum_{k \in \Delta t} X_{\text{flux}}[k]
   $$
 
-  with `min_count=1` to prevent false zero totals when measurements are missing.
 * **State Variables (Temperature, Pressure, Relative Humidity, Wind Speed):**
-  State variables are averaged using arithmetic means:
-
-  $$
-  Y_{\text{state}}[t] = \frac{1}{|\Delta t|} \sum_{k \in \Delta t} X_{\text{state}}[k]
-  $$
-
-* **Extreme Gust Variables (Wind Speed of Gust):**
-  Peak values take the maximum over the interval:
-
-  $$
-  Y_{\text{gust}}[t] = \max_{k \in \Delta t} X_{\text{gust}}[k]
-  $$
-
+  Scalar state variables are averaged using arithmetic means (`"mean"`).
+* **Circular Angles (Wind Direction):**
+  Wind direction (`"wind_direction"`) is averaged using circular mean in $[0^\circ, 360^\circ)$ (`atan2(mean(sin), mean(cos))`) so angles near $359^\circ$ and $1^\circ$ wrap cleanly to $0^\circ$.
+* **Extrema (Minimum/Maximum Temperature, Wind Gusts):**
+  Minimum temperatures use interval minima (`"min"`) and wind gusts use interval maxima (`"max"`).
 * **Quality Masks:**
-  Quality masks are combined using logical OR:
-
-  $$
-  M_{\text{out}}[t] = \bigvee_{k \in \Delta t} M_{\text{in}}[k]
-  $$
+  Boolean validity masks are combined using logical OR (`True` if at least one sample in the interval was valid).
 
 ---
 

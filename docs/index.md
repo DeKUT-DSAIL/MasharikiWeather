@@ -8,64 +8,51 @@ The framework is tailored to the observational, convective, and topographic real
 
 ## Key Features
 
-* **Multi-Source In-Situ Station Ingestion:** Connects to observational networks across Africa, including the Trans-African Hydro-Meteorological Observatory (TAHMO), Copernicus Climate Data Store (CDS) In-Situ, and NOAA Global Historical Climatology Network (GHCN-Daily and GHCN-Hourly).
-* **Declarative Plugin Registry (`SourceRegistry`):** Supports all 13 built-in station, reanalysis, and satellite sources plus third-party extractors registered via `@register_source` or `pyproject.toml` entry points without modifying core files.
-* **Complete 33-Variable TAHMO Catalog:** Standardizes the complete catalog of 33 physical, hydrological, radiation, and diagnostic variables with Climate and Forecast (CF) compliant standard names, canonical physical units (`degC`, `mm`, `Pa`), and aggregation rules.
-* **ERA5 Ingestion Priority Cascade:** Implements an automated three-tiered backend cascade (Google Cloud ARCO -> CDS Legacy NetCDF4 with `data_format="netcdf4"` default -> CDS ARCO via `obstore`) with dynamic availability verification and direct user backend overrides.
-* **Canonical Spatial Bounds & Validity Masks:** Standardizes spatial queries around `SpatialBoundingBox` (`[lat_min, lon_min, lat_max, lon_max]`) and boolean `mask_df` outputs (`True=valid`, `False=missing`) across `get_source_observations(...)` and `get_gridded_for_stations(...)`.
-* **Optional Dagster Orchestration (`[orchestration]`):** Exposes parameterized software-defined assets (`build_mashariki_definitions`), blocking `@asset_check(..., blocking=True)` data-quality gates, and trailing-window refresh sensors.
-* **Bidirectional CADL ARCO Variable Resolution:** Maps between Copernicus Analysis-Ready Data Layer (CADL) ARCO identifiers (such as `t2m`, `u10`, `v10`, `d2m`), legacy CDS GRIB codes (`2t`, `10u`, `10v`, `2d`), and canonical names (`2m_temperature`, `10m_u_component_of_wind`).
-* **Source Parameter Validation:** Verifies requested variables against provider capability registries and issues clear `UserWarning` advisories when an unsupported variable is requested.
-* **Continental Multi-Scale Topography Streaming:** Lazily streams 17 African topographic channels (`dem`, `Slope`, `Aspect`, `LandCover`, `DistanceToWater`, multi-scale `TPI`, `STD`, and directional derivatives) from Hugging Face Hub or local Zarr caches.
-* **Instantiation-Time Topography Injection:** Interpolates topographic attributes onto station coordinates (bilinear for continuous fields, nearest-neighbor for categorical land cover) and saves updated metadata to `stations.parquet` and `installation.parquet`.
-* **Cyclical Aspect Angle Encoding:** Decomposes terrain aspect angles into continuous $(\sin\theta, \cos\theta)$ pairs to eliminate boundary discontinuities at $0^\circ / 360^\circ$ for machine learning models.
-* **Dynamic Station Lifecycles & Scoped Registries:** Computes non-NaN operational date bounds ($\min(t)$ to $\max(t)$) and dynamic sensor counts per station, filtering metadata tables only to requested observation sources.
-* **Flux-Conservative Temporal Resampling:** Resamples time series to arbitrary temporal frequencies while only conserving physical flux quantities (summing precipitation and solar energy, averaging state variables, taking maximum for wind gusts).
-* **Spatiotemporal Graph Modeling:** Exports observation and reanalysis data as PyTorch Geometric `HeteroData` graphs with distance-bounded bipartite edges and terrain-steered advection vectors.
+* **Multi-Source Station Ingestion:** Downloads and harmonizes station records from TAHMO, Copernicus CDS In-Situ, and NOAA GHCN (Daily and Hourly).
+* **Extensible Source Registry (`SourceRegistry`):** Supports 13 built-in sources plus custom plugins registered with `@register_source` or `pyproject.toml` entry points.
+* **Standardized Units & CF Metadata:** Converts variables to standard units (`degC`, `mm`, `Pa`) with Climate and Forecast (CF) metadata and physical aggregation rules (`mean`, `sum`, `max`, `min`, circular mean for wind direction).
+* **ERA5 Backend Cascade:** Automatically selects Google Cloud ARCO, Copernicus CDS NetCDF4 (`data_format="netcdf4"` default), or CDS ARCO (`obstore`), while mapping GRIB and CADL short codes to standard variable names.
+* **Spatial & Validity Conventions:** Uses `SpatialBoundingBox` (`[lat_min, lon_min, lat_max, lon_max]`) in WGS 84 (EPSG:4326) and returns boolean `mask_df` flags (`True=valid`, `False=missing`).
+* **Topography Interpolation:** Streams 17 continental African terrain variables from Hugging Face Hub or local Zarr/NetCDF files (including native `ZipStore` reads for local `.zarr.zip`), interpolates them onto station coordinates into `stations.parquet` and `installation.parquet`, and adds continuous $(\sin, \cos)$ aspect encoding (`Aspect_sin`, `Aspect_cos`).
+* **Conservative Temporal Resampling:** Aggregates fluxes by summing (`min_count=1`), state variables by arithmetic mean, wind directions by circular mean, and wind gusts by interval maximum.
+* **Dagster & ML-Ready Outputs:** Exposes parameterized Dagster assets with blocking quality checks, and exports NumPy arrays, pandas DataFrames, and xarray Datasets ready for PyTorch, PyTorch Geometric, TensorFlow, and JAX workflows.
 
 ---
 
 ## Installation Requirements
 
-### Core Dependencies
+MasharikiWeather requires Python 3.11 or higher. A single installation command installs the full non-ML runtime stack (core geostatistical engine, data extraction, cloud ARCO streaming, Dagster orchestration, and Dask rechunking) while keeping bare `import masharikiweather` imports lazy:
 
-MasharikiWeather requires Python 3.11 or higher and relies on standard scientific Python libraries:
-
-```text
-numpy>=1.26.0
-pandas>=2.1.0
-xarray>=2024.10.0
-zarr>=3.0.0
-pyarrow>=15.0.0
-fsspec>=2025.3.0
-huggingface_hub>=0.20.0
-scipy>=1.11.0
-tqdm>=4.65.0
-python-dotenv>=1.0.0
-requests>=2.28.0
-urllib3>=2.0.0
-pyproj>=3.6.0
+```bash
+pip install masharikiweather
 ```
 
-### Optional Dependency Extras
-
-Optional feature groups are isolated so bare `import masharikiweather` remains lightweight:
-
-| Extra | Install Command | Purpose |
-|---|---|---|
-| `extract` | `pip install "masharikiweather[extract]"` | Copernicus CDS (`cdsapi`), NASA Earthdata (`earthaccess`), NetCDF4/HDF5 (`netCDF4`, `h5netcdf`, `h5py`), `rioxarray` |
-| `arco` | `pip install "masharikiweather[arco]"` | Google Cloud ARCO (`gcsfs`) and ECMWF CADL ARCO (`obstore`) streaming |
-| `orchestration` | `pip install "masharikiweather[orchestration]"` | Operational Dagster software-defined assets, blocking checks, and sensors (`dagster>=1.8.0`) |
-| `rechunk` | `pip install "masharikiweather[rechunk]"` | Distributed Zarr rechunking (`dask`, `distributed`) |
-| `ml` | `pip install "masharikiweather[ml]"` | Spatiotemporal graph learning (`torch`, `torch-geometric`) |
-| `docs` | `pip install "masharikiweather[docs]"` | Sphinx documentation build (`sphinx`, `sphinx-rtd-theme`, `myst-parser`) |
-
-Alternatively, install editable development packages directly from the repository root:
+Or for an editable local development install from the repository root:
 
 ```bash
 git clone https://github.com/DeKUT-DSAIL/MasharikiWeather.git
 cd MasharikiWeather
-pip install -e ".[extract,arco,orchestration]"
+pip install -e .
+```
+
+### Included Dependency Groups
+
+The standard `pip install masharikiweather` distribution bundles the following dependency groups (which remain separated inside `pyproject.toml` for maintainability):
+
+* **Core:** `numpy>=1.26.0`, `pandas>=2.1.0`, `xarray>=2024.10.0`, `zarr>=3.0.0`, `pyarrow>=15.0.0`, `fsspec>=2025.3.0`, `huggingface_hub>=0.20.0`, `scipy>=1.11.0`, `tqdm>=4.65.0`, `python-dotenv>=1.0.0`, `requests>=2.28.0`, `urllib3>=2.0.0`, `pyproj>=3.6.0`
+* **Extraction (`extract`):** `cdsapi>=0.7.0`, `earthaccess>=0.9.0`, `h5py>=3.12.1`, `netCDF4>=1.6.4`, `h5netcdf>=1.2.0`, `rioxarray>=0.15.0`, `orjson`
+* **ARCO Streaming (`arco`):** `obstore>=0.10.0`, `gcsfs>=2025.3.0`
+* **Orchestration (`orchestration`):** `dagster>=1.8.0`
+* **Rechunking (`rechunk`):** `dask>=2023.10.0`, `distributed>=2023.10.0`
+
+### Machine Learning Frameworks and Developer Extras
+
+Machine learning frameworks (`torch`, `torch-geometric`, TensorFlow, JAX) are intentionally excluded from `pip install masharikiweather` so users can install the exact framework and CPU/CUDA build required by their hardware separately.
+
+Optional `[dev]` (`pytest`, `matplotlib`, `psutil`) and `[docs]` (`sphinx`, `sphinx-rtd-theme`, `myst-parser`) extras remain available for running the test suite or building documentation locally:
+
+```bash
+pip install -e ".[dev,docs]"
 ```
 
 ---
