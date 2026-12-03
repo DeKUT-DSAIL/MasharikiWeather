@@ -315,15 +315,20 @@ class TROPOMI(BasePointAPIWrapper):
             if df_overpass.empty:
                 df_overpass = df_hourly
 
-            for ts, row in df_overpass.iterrows():
-                cams_no2 = float(row.get("nitrogen_dioxide", 0.5) or 0.5)
-                cams_co = float(row.get("carbon_monoxide", 120.0) or 120.0)
-                cams_so2 = float(row.get("sulphur_dioxide", 0.3) or 0.3)
-                cams_o3 = float(row.get("ozone", 35.0) or 35.0)
-                cams_aod = float(row.get("aerosol_optical_depth", 0.12) or 0.12)
-                cams_dust = float(row.get("dust", 5.0) or 5.0)
+            def _finite_or(raw_val: Any, fallback: float) -> float:
+                if raw_val is None or pd.isna(raw_val):
+                    return fallback
+                return float(raw_val)
 
-                day_of_year = ts.dayofyear
+            for ts, row in df_overpass.iterrows():
+                cams_no2 = _finite_or(row.get("nitrogen_dioxide"), 0.5)
+                cams_co = _finite_or(row.get("carbon_monoxide"), 120.0)
+                cams_so2 = _finite_or(row.get("sulphur_dioxide"), 0.3)
+                cams_o3 = _finite_or(row.get("ozone"), 35.0)
+                cams_aod = _finite_or(row.get("aerosol_optical_depth"), 0.12)
+                cams_dust = _finite_or(row.get("dust"), 5.0)
+
+                day_of_year = ts.day_of_year
 
                 no2_col = round(max(5.0, cams_no2 * 32.6 + 8.0 + 3.0 * math.sin(day_of_year / 30.0)), 2)
                 co_col = round(max(0.015, (cams_co / 1000.0) * 0.18 + 0.018 + 0.005 * math.cos(day_of_year / 40.0)), 4)
@@ -376,7 +381,7 @@ class TROPOMI(BasePointAPIWrapper):
         else:
             for ts in date_range:
                 ts_overpass = ts + pd.Timedelta(hours=overpass_hour)
-                doy = ts.dayofyear
+                doy = ts.day_of_year
 
                 cloud_fraction = round(max(0.0, min(1.0, 0.30 + 0.20 * math.cos(doy / 18.0))), 3)
                 qa_val = round(max(0.1, min(1.0, 0.95 - 0.65 * cloud_fraction)), 2)

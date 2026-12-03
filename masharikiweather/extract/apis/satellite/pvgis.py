@@ -320,58 +320,92 @@ class PVGIS(BasePointAPIWrapper):
                 except Exception:
                     continue
 
-                beam = float(entry.get("Gb(i)", 0.0) or 0.0)
-                diff = float(entry.get("Gd(i)", 0.0) or 0.0)
-                refl = float(entry.get("Gr(i)", 0.0) or 0.0)
+                def _opt_float(raw_v: Any) -> Optional[float]:
+                    if raw_v is None or pd.isna(raw_v):
+                        return None
+                    return float(raw_v)
+
+                beam = _opt_float(entry.get("Gb(i)"))
+                diff = _opt_float(entry.get("Gd(i)"))
+                refl = _opt_float(entry.get("Gr(i)"))
                 ghi_raw = entry.get("G(i)")
                 if ghi_raw is None:
                     ghi_raw = entry.get("G(h)")
-                ghi = float(ghi_raw) if ghi_raw is not None else (beam + diff + refl)
-                h_sun = float(entry.get("H_sun", 0.0) or 0.0)
-                t2m = float(entry.get("T2m", 0.0) or 0.0)
-                ws10m = float(entry.get("WS10m", 0.0) or 0.0)
-                recon_int = float(entry.get("Int", 0.0) or 0.0)
+                ghi = _opt_float(ghi_raw)
+                if ghi is None and beam is not None and diff is not None and refl is not None:
+                    ghi = beam + diff + refl
+                h_sun = _opt_float(entry.get("H_sun"))
+                t2m = _opt_float(entry.get("T2m"))
+                ws10m = _opt_float(entry.get("WS10m"))
+                recon_int = _opt_float(entry.get("Int"))
 
-                raw_field_map: Dict[str, float] = {
-                    "g(i)": max(ghi, 0.0),
-                    "g(h)": max(ghi, 0.0),
-                    "ghi": max(ghi, 0.0),
-                    "global_horizontal": max(ghi, 0.0),
-                    "solar_radiation": max(ghi, 0.0),
-                    "surface_solar": max(ghi, 0.0),
-                    "irradiance": max(ghi, 0.0),
-                    "surface_downwelling_shortwave_flux": max(ghi, 0.0),
-                    "gb(i)": max(beam, 0.0),
-                    "dni_horizontal": max(beam, 0.0),
-                    "direct": max(beam, 0.0),
-                    "beam": max(beam, 0.0),
-                    "beam_irradiance": max(beam, 0.0),
-                    "gd(i)": max(diff, 0.0),
-                    "dhi": max(diff, 0.0),
-                    "diffuse": max(diff, 0.0),
-                    "diffuse_irradiance": max(diff, 0.0),
-                    "gr(i)": max(refl, 0.0),
-                    "refl": max(refl, 0.0),
-                    "reflected": max(refl, 0.0),
-                    "ground_reflected": max(refl, 0.0),
-                    "h_sun": h_sun,
-                    "sun_elevation": h_sun,
-                    "solar_elevation": h_sun,
-                    "sun_height": h_sun,
-                    "elevation": h_sun,
-                    "t2m": t2m,
-                    "temp": t2m,
-                    "temperature": t2m,
-                    "2m_temperature": t2m,
-                    "ws10m": ws10m,
-                    "wind": ws10m,
-                    "wind_speed": ws10m,
-                    "int": recon_int,
-                    "reconstruction_index": recon_int,
-                }
+                raw_field_map: Dict[str, float] = {}
+                if ghi is not None:
+                    ghi_pos = max(ghi, 0.0)
+                    raw_field_map.update({
+                        "g(i)": ghi_pos,
+                        "g(h)": ghi_pos,
+                        "ghi": ghi_pos,
+                        "global_horizontal": ghi_pos,
+                        "solar_radiation": ghi_pos,
+                        "surface_solar": ghi_pos,
+                        "irradiance": ghi_pos,
+                        "surface_downwelling_shortwave_flux": ghi_pos,
+                    })
+                if beam is not None:
+                    beam_pos = max(beam, 0.0)
+                    raw_field_map.update({
+                        "gb(i)": beam_pos,
+                        "dni_horizontal": beam_pos,
+                        "direct": beam_pos,
+                        "beam": beam_pos,
+                        "beam_irradiance": beam_pos,
+                    })
+                if diff is not None:
+                    diff_pos = max(diff, 0.0)
+                    raw_field_map.update({
+                        "gd(i)": diff_pos,
+                        "dhi": diff_pos,
+                        "diffuse": diff_pos,
+                        "diffuse_irradiance": diff_pos,
+                    })
+                if refl is not None:
+                    refl_pos = max(refl, 0.0)
+                    raw_field_map.update({
+                        "gr(i)": refl_pos,
+                        "refl": refl_pos,
+                        "reflected": refl_pos,
+                        "ground_reflected": refl_pos,
+                    })
+                if h_sun is not None:
+                    raw_field_map.update({
+                        "h_sun": h_sun,
+                        "sun_elevation": h_sun,
+                        "solar_elevation": h_sun,
+                        "sun_height": h_sun,
+                        "elevation": h_sun,
+                    })
+                if t2m is not None:
+                    raw_field_map.update({
+                        "t2m": t2m,
+                        "temp": t2m,
+                        "temperature": t2m,
+                        "2m_temperature": t2m,
+                    })
+                if ws10m is not None:
+                    raw_field_map.update({
+                        "ws10m": ws10m,
+                        "wind": ws10m,
+                        "wind_speed": ws10m,
+                    })
+                if recon_int is not None:
+                    raw_field_map.update({
+                        "int": recon_int,
+                        "reconstruction_index": recon_int,
+                    })
 
-                if "P" in entry:
-                    pv_power = float(entry["P"] or 0.0)
+                pv_power = _opt_float(entry.get("P"))
+                if pv_power is not None:
                     raw_field_map["p"] = pv_power
                     raw_field_map["power"] = pv_power
                     raw_field_map["pv_power"] = pv_power

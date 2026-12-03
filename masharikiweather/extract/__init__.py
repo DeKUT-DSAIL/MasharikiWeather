@@ -12,6 +12,13 @@ from typing import Any, FrozenSet, List
 
 __all__ = [
     "apis",
+    "pipelines",
+    "extract_stations",
+    "extract_gridded",
+    "pull_station_data",
+    "pull_gridded_data",
+    "pull_weather_data",
+    "SOURCE_SUPPORTED_VARIABLES",
     "CredentialsManager",
     "CredentialsError",
     "get_credentials",
@@ -25,7 +32,6 @@ __all__ = [
     "is_eastern_africa_country",
     "parse_spatial_bbox",
     "KENYA_BBOX",
-    "PAN_AFRICA_BBOX",
     "ERA5Extractor",
     "CDSInSituExtractor",
     "TAHMOExtractor",
@@ -55,15 +61,36 @@ __all__ = [
     "cds_insitu_observations",
 ]
 
-_APIS_EXPORTS: FrozenSet[str] = frozenset(name for name in __all__ if name != "apis")
+_PIPELINE_EXPORTS: FrozenSet[str] = frozenset(
+    {
+        "extract_stations",
+        "extract_gridded",
+        "pull_station_data",
+        "pull_gridded_data",
+        "pull_weather_data",
+        "SOURCE_SUPPORTED_VARIABLES",
+    }
+)
+_APIS_EXPORTS: FrozenSet[str] = frozenset(
+    name for name in __all__ if name != "apis" and name != "pipelines" and name not in _PIPELINE_EXPORTS
+)
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily forward extraction package symbols to masharikiweather.extract.apis."""
+    """Lazily forward extraction package symbols to masharikiweather.extract.apis or pipelines."""
     if name == "apis":
         mod = importlib.import_module(".apis", package=__name__)
         globals()[name] = mod
         return mod
+    if name == "pipelines":
+        mod = importlib.import_module(".pipelines", package=__name__)
+        globals()[name] = mod
+        return mod
+    if name in _PIPELINE_EXPORTS:
+        pipe_mod = importlib.import_module(".pipelines", package=__name__)
+        value = getattr(pipe_mod, name)
+        globals()[name] = value
+        return value
     if name in _APIS_EXPORTS:
         apis_mod = importlib.import_module(".apis", package=__name__)
         value = getattr(apis_mod, name)

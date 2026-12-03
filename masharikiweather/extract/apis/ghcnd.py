@@ -521,6 +521,7 @@ def clean_hourly_dataframe(df: pd.DataFrame, apply_qc: bool = True) -> pd.DataFr
     if "dew_point_temperature" in clean.columns:
         td = pd.to_numeric(clean["dew_point_temperature"], errors="coerce")
         clean.loc[(td < -25.0) | (td > 35.0) | td.isin([-9999, 9999, -99.9, 99.9]), "dew_point_temperature"] = np.nan
+        td = pd.to_numeric(clean["dew_point_temperature"], errors="coerce")
 
         if "temperature" in clean.columns:
             t = pd.to_numeric(clean["temperature"], errors="coerce")
@@ -571,26 +572,41 @@ def _list_s3_prefix_keys(
     rate_limiter: Optional[RateLimiter] = None,
 ) -> List[str]:
     """
-    List S3 Parquet keys using AWS public XML REST API via ``http_get_bytes``.
+    List S3 Parquet keys using AWS public XML REST API via ``http_get_bytes``,
+    paginating across continuation tokens when results exceed 1,000 keys.
 
     Returns an empty list on confirmed HTTP 404 or empty XML listing; propagates
     transient HTTP 429/5xx, timeout, and connection failures.
     """
-    url = f"https://{bucket}.s3.amazonaws.com/?list-type=2&prefix={prefix}"
-    try:
-        payload = http_get_bytes(url, timeout=20.0, max_retries=3, rate_limiter=rate_limiter)
-    except Exception as exc:
-        if _is_http_404(exc):
-            return []
-        raise
+    from urllib.parse import quote
 
     keys: List[str] = []
-    root = ET.fromstring(payload)
+    continuation_token: Optional[str] = None
     ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
-    for item in root.findall("s3:Contents", ns):
-        key = item.find("s3:Key", ns)
-        if key is not None and key.text and key.text.endswith(".parquet"):
-            keys.append(key.text)
+
+    while True:
+        url = f"https://{bucket}.s3.amazonaws.com/?list-type=2&prefix={quote(prefix, safe='/')}"
+        if continuation_token:
+            url += f"&continuation-token={quote(continuation_token, safe='')}"
+        try:
+            payload = http_get_bytes(url, timeout=20.0, max_retries=3, rate_limiter=rate_limiter)
+        except Exception as exc:
+            if _is_http_404(exc):
+                return []
+            raise
+
+        root = ET.fromstring(payload)
+        for item in root.findall("s3:Contents", ns):
+            key = item.find("s3:Key", ns)
+            if key is not None and key.text and key.text.endswith(".parquet"):
+                keys.append(key.text)
+
+        is_truncated = root.findtext("s3:IsTruncated", default="false", namespaces=ns)
+        next_token = root.findtext("s3:NextContinuationToken", default="", namespaces=ns)
+        if str(is_truncated).strip().lower() == "true" and next_token:
+            continuation_token = next_token
+        else:
+            break
     return keys
 
 
@@ -729,6 +745,21 @@ def _build_variable_activeness_pivots(
     return result
 
 
+def _circular_mean_deg(series: pd.Series) -> float:
+    """Compute circular mean in ``[0, 360)`` degrees, ignoring NaNs."""
+    vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=np.float64)
+    if vals.size == 0:
+        return float("nan")
+    rad = np.deg2rad(vals % 360.0)
+    return float(np.rad2deg(np.arctan2(np.mean(np.sin(rad)), np.mean(np.cos(rad)))) % 360.0)
+
+
+def _is_wind_direction_var(name: str) -> bool:
+    """Return True if variable identifier represents angular wind direction."""
+    low = str(name).strip().lower()
+    return low in {"wd", "wind_dir", "wind_direction", "wind_from_direction", "wdir"}
+
+
 def _deduplicate_long_observations(
     df: pd.DataFrame,
     *,
@@ -739,7 +770,8 @@ def _deduplicate_long_observations(
 ) -> pd.DataFrame:
     """
     Deduplicate ``(time, station, variable)`` tuples using physically conservative
-    aggregation (``sum`` for accumulated precipitation, ``max`` for gusts, ``mean`` for states).
+    aggregation (``sum`` with ``min_count=1`` for accumulated precipitation, ``max`` for gusts,
+    circular mean for wind direction, ``mean`` for states).
 
     Shape contract: ``(N_raw, C_cols) -> (N_unique, C_cols)``.
     """
@@ -754,10 +786,17 @@ def _deduplicate_long_observations(
     grouped_parts: List[pd.DataFrame] = []
 
     for var_val, grp in work.groupby(variable_col, sort=False):
-        method = _get_ghcn_aggregation_method(str(var_val), default="mean")
-        agg_spec: Dict[str, Any] = {
-            value_col: "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
-        }
+        var_str = str(var_val)
+        method = _get_ghcn_aggregation_method(var_str, default="mean")
+        if _is_wind_direction_var(var_str) or method == "circular_mean":
+            val_agg: Any = _circular_mean_deg
+        elif method == "sum":
+            val_agg = lambda s: s.sum(min_count=1)
+        elif method in ("max", "min"):
+            val_agg = method
+        else:
+            val_agg = "mean"
+        agg_spec: Dict[str, Any] = {value_col: val_agg}
         for mc in meta_cols:
             agg_spec[mc] = "first"
         agg_df = grp.groupby([time_col, station_col, variable_col], as_index=False, sort=False).agg(agg_spec)
@@ -1993,14 +2032,14 @@ class GHCNDaily(_GHCNBase):
             columns={"LAT": "lat", "LON": "lon", "ELEV": "elev", "ID": "station", "DATA_VALUE": "observation"}
         )
 
-        # MW-35: Run quality control sanitization on raw elements BEFORE deriving t2m / dtr
+        # Run quality control sanitization on raw elements BEFORE deriving t2m / dtr
         df = clean_daily_dataframe(df, apply_qc=qc_active)
         df = _deduplicate_long_observations(df)
 
         tmax_var_names = [v for v, (el, _) in elem_map.items() if el == "TMAX"]
         tmin_var_names = [v for v, (el, _) in elem_map.items() if el == "TMIN"]
 
-        # MW-35: Row-wise backfill of t2m where direct TAVG is absent or NaN
+        # Row-wise backfill of t2m where direct TAVG is absent or NaN
         if needs_derived_t2m:
             target_t2m_name = next((v for v in requested_vars if v in t2m_aliases), "t2m")
             tmax_sub = (
@@ -2025,7 +2064,7 @@ class GHCNDaily(_GHCNBase):
                 if not derived.empty:
                     df = pd.concat([df, derived], ignore_index=True)
 
-        # MW-35: Derive DTR from QC-sanitized TMAX and TMIN
+        # Derive DTR from QC-sanitized TMAX and TMIN
         if needs_derived_dtr:
             target_dtr_name = next((v for v in requested_vars if v in dtr_aliases), "dtr")
             tmax_sub = (
@@ -2715,11 +2754,19 @@ def to_wide(
             return empty_wide
         wide = pd.concat(parts, axis=1)
     elif aggfunc is None:
-        # Physically conservative aggregation per variable (sum for precip, max for gust, mean for states)
+        # Physically conservative aggregation per variable (sum with min_count=1 for precip, max for gust, circular mean for direction, mean for states)
         parts = []
         for var_name, grp in df_clean.groupby(var_col, sort=False):
-            method = _get_ghcn_aggregation_method(str(var_name), default="mean")
-            fn = "sum" if method == "sum" else ("max" if method == "max" else ("min" if method == "min" else "mean"))
+            var_str = str(var_name)
+            method = _get_ghcn_aggregation_method(var_str, default="mean")
+            if _is_wind_direction_var(var_str) or method == "circular_mean":
+                fn: Any = _circular_mean_deg
+            elif method == "sum":
+                fn = lambda s: s.sum(min_count=1)
+            elif method in ("max", "min"):
+                fn = method
+            else:
+                fn = "mean"
             piv = grp.pivot_table(
                 index="time",
                 columns=[col_target, var_col],
@@ -2927,6 +2974,18 @@ class GHCNExtractor(BaseStationExtractor):
                         rename_map[col] = canon
             if rename_map:
                 semi = semi.rename(columns=rename_map)
+            if semi.columns.duplicated().any():
+                dedup_cols: Dict[str, Any] = {}
+                for col_name in dict.fromkeys(semi.columns):
+                    col_slice = semi.loc[:, semi.columns == col_name]
+                    if col_slice.shape[1] == 1:
+                        dedup_cols[col_name] = col_slice.iloc[:, 0]
+                    else:
+                        acc = col_slice.iloc[:, 0]
+                        for j in range(1, col_slice.shape[1]):
+                            acc = acc.combine_first(col_slice.iloc[:, j])
+                        dedup_cols[col_name] = acc
+                semi = pd.DataFrame(dedup_cols, index=semi.index)
 
         var_cols = [c for c in semi.columns if c not in ("time", "station_id")]
         ordered_cols = ["time", "station_id"] + sorted(dict.fromkeys(var_cols))
@@ -2977,6 +3036,7 @@ class GHCNExtractor(BaseStationExtractor):
         keep_cache: Optional[bool] = None,
         dry_run: bool = False,
         harmonize: bool = True,
+        generate_metadata: bool = False,
         **kwargs: Any,
     ) -> Union[pd.DataFrame, pathlib.Path, ExtractionEstimate]:
         """
@@ -3010,6 +3070,8 @@ class GHCNExtractor(BaseStationExtractor):
         is_hourly = res_str.startswith("hour")
         ghcn_cls: Union[type[GHCNDaily], type[GHCNHourly]] = GHCNHourly if is_hourly else GHCNDaily
         ghcn_cache_dir = str(self.output_dir / "cache")
+        allowed_fetch_keys = {"column_key", "access_method"} if is_hourly else {"column_key"}
+        fetch_kwargs = {k: v for k, v in kwargs.items() if k in allowed_fetch_keys}
 
         t_range = self.validate_temporal_range(start_date, end_date)
         validated_stations: Optional[List[str]] = explicit_stations
@@ -3036,7 +3098,15 @@ class GHCNExtractor(BaseStationExtractor):
             self.validate_variables(variables, strict=True)
         self.validate_temporal_bounds(t_range, strict=False)
 
-        vars_to_fetch = list(variables) if variables is not None else ["t2m_max", "t2m_min", "precipitation"]
+        vars_to_fetch = (
+            list(variables)
+            if variables is not None
+            else (
+                ["temperature", "dew_point_temperature", "wind_speed", "precipitation"]
+                if is_hourly
+                else ["t2m_max", "t2m_min", "precipitation"]
+            )
+        )
 
         if dry_run:
             return self.estimate_extraction(
@@ -3047,7 +3117,7 @@ class GHCNExtractor(BaseStationExtractor):
                 stations=explicit_stations,
             )
 
-        # MW-06 & MW-21: Resolve station list upfront (intersecting explicit stations & bbox if both provided;
+        # Resolve station list upfront (intersecting explicit stations & bbox if both provided;
         # never defaulting to AFRICA_BBOX when explicit stations are passed without bbox).
         if explicit_stations is not None:
             station_inputs = validated_stations if validated_stations is not None else explicit_stations
@@ -3114,6 +3184,8 @@ class GHCNExtractor(BaseStationExtractor):
 
         if save_parquet and eff_resume and not eff_overwrite and out_file.exists() and cache.is_done("ghcn_data"):
             cache.record_hit("ghcn_data")
+            if generate_metadata:
+                self._safe_generate_metadata(bbox=parsed_bbox, station_ids=resolved_stations)
             self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return out_file
 
@@ -3149,7 +3221,7 @@ class GHCNExtractor(BaseStationExtractor):
         avail_mb = get_available_memory_mb()
         batch_size = 10 if (avail_mb is not None and avail_mb < 8000.0) else 25
 
-        # MW-21: Batch resolved stations whenever count exceeds batch_size (even when stations=None originally)
+        # Batch resolved stations whenever count exceeds batch_size (even when stations=None originally)
         if len(resolved_stations) > batch_size:
             batch_paths: List[pathlib.Path] = []
             batch_frames: List[pd.DataFrame] = []
@@ -3191,7 +3263,7 @@ class GHCNExtractor(BaseStationExtractor):
                                 end_date=t_range.end,
                                 format="long",
                                 apply_qc=self.apply_qc,
-                                **kwargs,
+                                **fetch_kwargs,
                             )
                         )
                     except Exception as exc:
@@ -3232,6 +3304,8 @@ class GHCNExtractor(BaseStationExtractor):
                     )
                     atomic_write_parquet(empty_semi, out_file, index=False)
                     cache.mark_empty("ghcn_data")
+                if generate_metadata:
+                    self._safe_generate_metadata(bbox=parsed_bbox, station_ids=resolved_stations)
                 self._cleanup_caches(cache, keep_cache=eff_keep_cache)
                 return out_file
 
@@ -3275,7 +3349,7 @@ class GHCNExtractor(BaseStationExtractor):
                         end_date=t_range.end,
                         format="long",
                         apply_qc=self.apply_qc,
-                        **kwargs,
+                        **fetch_kwargs,
                     )
                 )
             except Exception as exc:
@@ -3312,18 +3386,41 @@ class GHCNExtractor(BaseStationExtractor):
             atomic_write_parquet(semi_df, out_file, index=False)
             del semi_df, norm_long, raw_long
             gc.collect()
+            if generate_metadata:
+                self._safe_generate_metadata(bbox=parsed_bbox, station_ids=resolved_stations)
             self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return out_file
 
         if format.lower() == "wide":
             wide_df = to_wide(norm_long)
             cache.save_parquet("ghcn_data", wide_df)
+            if generate_metadata:
+                self._safe_generate_metadata(bbox=parsed_bbox, station_ids=resolved_stations)
             self._cleanup_caches(cache, keep_cache=eff_keep_cache)
             return wide_df
 
         cache.save_parquet("ghcn_data", norm_long)
+        if generate_metadata:
+            self._safe_generate_metadata(bbox=parsed_bbox, station_ids=resolved_stations)
         self._cleanup_caches(cache, keep_cache=eff_keep_cache)
         return norm_long
+
+    def _safe_generate_metadata(
+        self,
+        *,
+        bbox: Optional[SpatialBoundingBox] = None,
+        station_ids: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Best-effort metadata catalog write during extract(generate_metadata=True)."""
+        try:
+            self.generate_metadata_catalogs(bbox=bbox)
+        except Exception as exc:
+            logger.warning(
+                "GHCN metadata generation failed for resolution=%s (stations=%d): %s",
+                self.resolution,
+                len(station_ids or ()),
+                exc,
+            )
 
     def generate_metadata_catalogs(
         self,
@@ -3384,7 +3481,7 @@ class GHCNExtractor(BaseStationExtractor):
             stations_df=prepared_stations,
             parameters_df=DEFAULT_GHCN_PARAMETERS,
             network=f"ghcn_{self.resolution.lower()}",
-            merge=False,
+            merge=True,
             output_dir=meta_dir,
         )
 

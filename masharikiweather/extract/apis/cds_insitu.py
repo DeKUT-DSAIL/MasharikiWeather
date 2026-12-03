@@ -423,11 +423,26 @@ def _clip_dataframe_bbox(df: pd.DataFrame, bbox: Optional[SpatialBoundingBox]) -
     return df.loc[mask].copy()
 
 
+def _circular_mean_deg(series: pd.Series) -> float:
+    """Compute circular mean in ``[0, 360)`` degrees, ignoring NaNs."""
+    vals = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=np.float64)
+    if vals.size == 0:
+        return float("nan")
+    rad = np.deg2rad(vals % 360.0)
+    return float(np.rad2deg(np.arctan2(np.mean(np.sin(rad)), np.mean(np.cos(rad)))) % 360.0)
+
+
+def _is_wind_direction_col(col: str) -> bool:
+    """Return True when column represents angular wind direction."""
+    low = str(col).strip().lower()
+    return low in {"wd", "wind_dir", "wind_direction", "wind_from_direction", "wdir"}
+
+
 def _deduplicate_observations_wide(df: pd.DataFrame, var_cols: Sequence[str]) -> pd.DataFrame:
     """
     Physically deduplicate wide-format observation rows on ``['time', 'station_id']``
     using conservative per-variable aggregation (``sum`` for precipitation/snowfall,
-    ``mean``/``min``/``max`` for intensive state variables).
+    circular mean for wind direction, ``mean``/``min``/``max`` for intensive state variables).
 
     Mathematical docstring:
     Input shape: ``(N_rows, len(idx_cols) + C_vars)``
@@ -446,7 +461,9 @@ def _deduplicate_observations_wide(df: pd.DataFrame, var_cols: Sequence[str]) ->
     agg_spec: Dict[str, Any] = {}
     for col in var_cols:
         method = get_aggregation_method(col, default="mean")
-        if method == "sum":
+        if _is_wind_direction_col(col) or method == "circular_mean":
+            agg_spec[col] = _circular_mean_deg
+        elif method == "sum":
             agg_spec[col] = lambda s: s.sum(min_count=1)
         elif method in ("min", "max", "mean", "last"):
             agg_spec[col] = method
@@ -541,13 +558,17 @@ def _pivot_long_observations(df: pd.DataFrame) -> pd.DataFrame:
     if work.empty:
         return pd.DataFrame(columns=idx_cols)
 
-    work["agg_method"] = work["observed_variable"].map(lambda v: get_aggregation_method(str(v), default="mean"))
+    work["agg_method"] = work["observed_variable"].map(
+        lambda v: "circular_mean" if _is_wind_direction_col(str(v)) else get_aggregation_method(str(v), default="mean")
+    )
     aggregated_parts: List[pd.Series] = []
     group_cols = idx_cols + ["observed_variable"]
 
     for method, part in work.groupby("agg_method", sort=False):
         grp = part.groupby(group_cols, sort=False, dropna=False)["observation_value"]
-        if method == "sum":
+        if method == "circular_mean":
+            agg_s = grp.agg(_circular_mean_deg)
+        elif method == "sum":
             agg_s = grp.sum(min_count=1)
         elif method == "min":
             agg_s = grp.min()
@@ -708,6 +729,18 @@ def _parse_cds_insitu_with_metadata(
                     effective_unit_map[canon] = effective_unit_map[col]
         if rename_vars:
             obs_df = obs_df.rename(columns=rename_vars)
+        if obs_df.columns.duplicated().any():
+            dedup_cols: Dict[str, Any] = {}
+            for col_name in dict.fromkeys(obs_df.columns):
+                col_slice = obs_df.loc[:, obs_df.columns == col_name]
+                if col_slice.shape[1] == 1:
+                    dedup_cols[col_name] = col_slice.iloc[:, 0]
+                else:
+                    acc = col_slice.iloc[:, 0]
+                    for j in range(1, col_slice.shape[1]):
+                        acc = acc.combine_first(col_slice.iloc[:, j])
+                    dedup_cols[col_name] = acc
+            obs_df = pd.DataFrame(dedup_cols, index=obs_df.index)
 
         final_var_cols = [c for c in obs_df.columns if c not in idx_cols]
         for col in final_var_cols:
@@ -1187,7 +1220,20 @@ class CDSInSituExtractor(BaseStationExtractor):
                     try:
                         for p in nc_files:
                             datasets.append(xr.open_dataset(p))
-                        merged = xr.concat(datasets, dim="obs")
+                        concat_dim: Optional[str] = None
+                        for cand_dim in ("obs", "record", "index", "time"):
+                            if all(cand_dim in ds.dims for ds in datasets):
+                                concat_dim = cand_dim
+                                break
+                        if concat_dim is None and datasets[0].dims:
+                            first_dim = str(next(iter(datasets[0].dims)))
+                            if all(first_dim in ds.dims for ds in datasets):
+                                concat_dim = first_dim
+                        merged = (
+                            xr.concat(datasets, dim=concat_dim)
+                            if concat_dim is not None
+                            else xr.merge(datasets, compat="override")
+                        )
                         atomic_write_file(lambda tmp_p: merged.to_netcdf(tmp_p), target_nc)
                     finally:
                         for ds in datasets:

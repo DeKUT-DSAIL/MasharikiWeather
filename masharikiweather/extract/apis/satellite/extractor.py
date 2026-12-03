@@ -1,5 +1,5 @@
 """
-Deprecated Satellite Extraction Shim delegating to SourceRegistry (DEC-032).
+Deprecated Satellite Extraction Shim delegating to SourceRegistry.
 
 Retained for one release cycle (slated for removal in 0.4.0). New code should
 instantiate canonical source classes directly (``NASAPower``, ``PVGIS``,

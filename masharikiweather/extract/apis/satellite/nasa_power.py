@@ -20,6 +20,7 @@ from .common import (
     BasePointAPIWrapper,
     SpatialBoundingBox,
     http_get_bytes,
+    parse_date_bounds,
     parse_utc_naive,
     resolve_date_window,
     resolve_point_locations,
@@ -551,6 +552,10 @@ class NASAPower(BasePointAPIWrapper):
 
         s_clean = start_date.replace("-", "")
         e_clean = end_date.replace("-", "")
+        s_ts_clip: Optional[pd.Timestamp] = None
+        e_ts_clip: Optional[pd.Timestamp] = None
+        if res_key in ("hourly", "daily"):
+            s_ts_clip, e_ts_clip = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
         if res_key in ("monthly", "climatology"):
             s_param = s_clean[:4]
             e_param = e_clean[:4]
@@ -590,6 +595,9 @@ class NASAPower(BasePointAPIWrapper):
                     dt = _parse_power_timestamp(t_str)
                     if dt is None:
                         continue
+                    if s_ts_clip is not None and e_ts_clip is not None:
+                        if not (s_ts_clip <= dt <= e_ts_clip):
+                            continue
 
                     records.append({
                         "time": dt,
