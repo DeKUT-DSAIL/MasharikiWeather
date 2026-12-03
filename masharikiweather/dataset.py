@@ -1608,7 +1608,7 @@ class MasharikiWeatherDataset:
     providing direct access to historical weather observations and 
     topographical data for the African continent.
     """ 
-    __version__ = "0.3.1"
+    __version__ = "0.3.2"
 
     VALID_GRIDDED_GROUPS = [
         "era5", "imerg", "chirps", "tahmo", "topography", "tamsat",
