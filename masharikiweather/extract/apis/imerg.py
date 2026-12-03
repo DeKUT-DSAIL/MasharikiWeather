@@ -345,19 +345,59 @@ def harmonize_imerg_dataset(
     )
 
 
+_HDF5_INTERNAL_ATTRS = frozenset(
+    {
+        "DIMENSION_LIST",
+        "REFERENCE_LIST",
+        "DIMENSION_LABELS",
+        "CLASS",
+        "NAME",
+        "_Netcdf4Dimid",
+        "_Netcdf4Coordinates",
+        "_FillValue",
+        "missing_value",
+    }
+)
+
+
 def _decode_hdf5_attr(val: Any) -> Any:
-    """Decode HDF5 attribute scalars/bytes/arrays into clean Python primitives."""
+    """Decode HDF5 attribute scalars/bytes/arrays into JSON-safe Python primitives."""
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if type(val).__name__ in ("Reference", "RegionReference"):
+        return None
     if isinstance(val, (bytes, np.bytes_)):
         return val.decode("utf-8", errors="replace").strip()
     if isinstance(val, np.ndarray):
         if val.size == 1:
             return _decode_hdf5_attr(val.reshape(-1)[0])
         if val.dtype.kind in ("S", "O"):
-            return [_decode_hdf5_attr(item) for item in val.tolist()]
+            decoded = [_decode_hdf5_attr(item) for item in val.tolist()]
+            return None if all(item is None for item in decoded) else [item for item in decoded if item is not None]
         return val.tolist()
+    if isinstance(val, (list, tuple)):
+        decoded = [_decode_hdf5_attr(item) for item in val]
+        return None if all(item is None for item in decoded) else [item for item in decoded if item is not None]
     if isinstance(val, np.generic):
         return val.item()
-    return val
+    return None
+
+
+def _sanitize_hdf5_attrs(raw_attrs: Dict[str, Any]) -> Dict[str, Any]:
+    """Filter out HDF5 internal metadata, duplicate Units tags, and non-JSON values."""
+    clean: Dict[str, Any] = {}
+    has_lower_units = "units" in raw_attrs and raw_attrs["units"] not in (None, "")
+    for ak, av in raw_attrs.items():
+        if ak in _HDF5_INTERNAL_ATTRS or av is None:
+            continue
+        if ak == "Units" and has_lower_units:
+            continue
+        try:
+            json.dumps(av, allow_nan=True)
+        except (TypeError, ValueError):
+            continue
+        clean[ak] = av
+    return clean
 
 
 def _parse_hdf5_time(time_ds: Any) -> pd.Timestamp:
@@ -638,7 +678,7 @@ def _list_hdf5_files(directory: Path) -> List[Path]:
     )
 
 
-# Alias to the thread-safe, refcounted timeout scope in resilience.py (MW-19)
+# Alias to the thread-safe, refcounted timeout scope in resilience.py
 _earthaccess_timeout_scope = earthaccess_timeout_scope
 
 
@@ -697,6 +737,7 @@ class IMERGResult:
     zarr_errors: List[str] = field(default_factory=list)
     harmonize: bool = False
     max_workers: int = 4
+    requested_variables: Optional[List[str]] = None
 
     @property
     def ok(self) -> bool:
@@ -711,8 +752,9 @@ class IMERGResult:
         Output tensor shape: (T_time, Lat, Lon) with T_time clipped to [start_date, end_date]
         and ascending WGS 84 (lat, lon) coordinates.
         """
+        eff_vars = list(variables) if variables is not None else self.requested_variables
         if self.zarr_dir and self.zarr_stores:
-            return open_imerg_zarr(self.zarr_dir, self.start_date, self.end_date, variables)
+            return open_imerg_zarr(self.zarr_dir, self.start_date, self.end_date, eff_vars)
 
         s_ts = parse_utc_naive(self.start_date)
         e_ts = parse_utc_naive(self.end_date)
@@ -902,9 +944,7 @@ def _read_hdf5_granule(
             if np.any(mask_invalid):
                 arr_f[mask_invalid] = np.nan
 
-            # Remove CF serialization keys after masking to NaN so xarray Zarr/NetCDF
-            # appends do not fail on duplicate _FillValue/missing_value in attrs.
-            clean_attrs = {ak: av for ak, av in raw_attrs.items() if ak not in ("_FillValue", "missing_value")}
+            clean_attrs = _sanitize_hdf5_attrs(raw_attrs)
             data_vars[out_var_name] = (dims, arr_f, clean_attrs)
 
             declared_unit = str(raw_attrs.get("units", "") or "").strip()
@@ -1167,6 +1207,7 @@ class IMERGExtractor(BaseGriddedExtractor):
             zarr_dir=zarr_root if convert_to_zarr else None,
             harmonize=harmonize,
             max_workers=self.max_workers,
+            requested_variables=list(variables) if variables is not None else None,
         )
 
         cache = self.create_cache(
@@ -1212,10 +1253,18 @@ class IMERGExtractor(BaseGriddedExtractor):
                     except VariableNotAvailableError:
                         vars_ok = False
                     if vars_ok and harmonize:
-                        expected_canon = {
-                            ("precipitation_rate" if _normalize_var_key(str(v)) in _PRECIPITATION_RATE_KEYS else canonicalize_imerg_variable(imerg_canonical_to_raw(str(v))))
-                            for v in variables
-                        }
+                        expected_canon: Set[str] = set()
+                        for v in variables:
+                            v_str = str(v).strip()
+                            v_key = _normalize_var_key(v_str)
+                            if v_key in _PRECIPITATION_RATE_KEYS:
+                                expected_canon.add("precipitation_rate")
+                            elif v_key in IMERG_VARIABLE_CANDIDATES:
+                                raw_cand = IMERG_VARIABLE_CANDIDATES[v_key][0]
+                                expected_canon.add(canonicalize_imerg_variable(raw_cand))
+                            else:
+                                mapped_raw = imerg_canonical_to_raw(v_str)
+                                expected_canon.add(canonicalize_imerg_variable(mapped_raw))
                         if not expected_canon.issubset(ex_vars):
                             vars_ok = False
                 elif harmonize and "total_precipitation" not in ex_vars:
@@ -1290,8 +1339,8 @@ class IMERGExtractor(BaseGriddedExtractor):
 
                 # Operational transition handling:
                 # IMERG V07 Final Run (GPM_3IMERGHH) ended around Oct 2025.
-                # Merge Final Run with Late Run (GPM_3IMERGHHL) for timestamps >= 2025-10-01.
-                if win_start >= IMERG_TRANSITION_DATE:
+                # Only switch GPM_3IMERGHH to Late Run (GPM_3IMERGHHL) for timestamps >= 2025-10-01.
+                if self.dataset_name == IMERG_FINAL_RUN_NAME and win_start >= IMERG_TRANSITION_DATE:
                     active_dataset = IMERG_LATE_RUN_NAME
                     logger.info(
                         "Requested date %s exceeds IMERG Final Run cutoff; appending Late Run (GPM_3IMERGHHL) records.",
@@ -1407,11 +1456,15 @@ class IMERGExtractor(BaseGriddedExtractor):
                 append_after = year_append_after.get(y)
                 is_appending = append_after is not None and store_path.exists() and y not in year_rebuild
 
-                h5_candidates: List[Tuple[pd.Timestamp, str, str]] = []
+                h5_candidates: List[Tuple[pd.Timestamp, str, str, str]] = []
                 for win_start in month_starts:
                     m = win_start.month
-                    active_dataset = IMERG_LATE_RUN_NAME if win_start >= IMERG_TRANSITION_DATE else self.dataset_name
-                    run_type = "Late" if win_start >= IMERG_TRANSITION_DATE else "Final"
+                    is_late_override = (
+                        self.dataset_name == IMERG_FINAL_RUN_NAME
+                        and win_start >= IMERG_TRANSITION_DATE
+                    )
+                    active_dataset = IMERG_LATE_RUN_NAME if is_late_override else self.dataset_name
+                    run_type = "Late" if (is_late_override or "L" in active_dataset.split("_")[-1]) else "Final"
                     m_dir = raw_root / active_dataset / str(y) / f"{m:02d}"
                     if not m_dir.exists():
                         m_dir = self.output_dir / self.dataset_name / str(y) / f"{m:02d}"
@@ -1425,16 +1478,16 @@ class IMERGExtractor(BaseGriddedExtractor):
                         for fp in filtered:
                             g_ts = _parse_imerg_granule_timestamp(fp, fallback_to_header=True)
                             if g_ts is not None:
-                                h5_candidates.append((g_ts, fp, run_type))
+                                h5_candidates.append((g_ts, fp, run_type, active_dataset))
 
-                # Sort chronologically and pre-deduplicate granule timestamps across months/runs (MW-33)
+                # Sort chronologically and pre-deduplicate granule timestamps across months/runs
                 h5_candidates.sort(key=lambda item: (item[0], item[1]))
                 seen_file_timestamps: Set[pd.Timestamp] = set()
-                h5_files_for_year: List[Tuple[str, str]] = []
-                for g_ts, fp, run_type in h5_candidates:
+                h5_files_for_year: List[Tuple[str, str, str]] = []
+                for g_ts, fp, run_type, ds_name in h5_candidates:
                     if g_ts not in seen_file_timestamps:
                         seen_file_timestamps.add(g_ts)
-                        h5_files_for_year.append((fp, run_type))
+                        h5_files_for_year.append((fp, run_type, ds_name))
 
                 if not h5_files_for_year:
                     if store_path.exists():
@@ -1462,15 +1515,21 @@ class IMERGExtractor(BaseGriddedExtractor):
                         if cov_ts is not None:
                             seen_written_times.update(pd.Timestamp(t) for t in cov_ts)
 
-                    def _decode_item(item: Tuple[str, str]) -> Optional[xr.Dataset]:
-                        h5_p, _ = item
+                    def _decode_item(item: Tuple[str, str, str]) -> Optional[xr.Dataset]:
+                        h5_p, _, item_ds_name = item
+                        ds_upper = item_ds_name.upper()
+                        item_step_seconds = (
+                            86400.0
+                            if ("DAY" in ds_upper or ds_upper.endswith("DF") or ds_upper.endswith("DL") or ds_upper.endswith("DE"))
+                            else 1800.0
+                        )
                         try:
                             ds_one = _read_hdf5_granule(
                                 h5_p,
                                 bbox=box,
                                 variables=variables,
                                 harmonize=harmonize,
-                                step_seconds=step_seconds,
+                                step_seconds=item_step_seconds,
                             )
                             t_val = parse_utc_naive(ds_one.time.values[0])
                             if t_val < yr_start or t_val > yr_end:

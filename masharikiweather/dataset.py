@@ -1,17 +1,14 @@
-import concurrent.futures
 import difflib
-import gc
-import inspect
+import json
 import logging
 import os
 import re
 import shutil
-import sys
 import warnings
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 try:
     import dask
@@ -35,12 +32,8 @@ from .extract.apis.base import (
     EASTERN_AFRICA_BBOX,
     EAST_AFRICA_COUNTRIES,
     EASTERN_AFRICA_COUNTRIES,
-    ExtractionEstimate,
     SpatialBoundingBox,
-    allocate_worker_budget,
-    clamp_max_workers,
     enforce_wgs84_crs,
-    estimate_extraction,
     find_spatial_dimensions,
     is_eastern_africa_country,
     parse_date_bounds,
@@ -51,19 +44,15 @@ from .extract.apis.base import (
 from .extract.apis.credentials import get_hf_token
 from .extract.apis.registry import SourceRegistry, normalize_source_name
 from .extract.apis.resilience import (
-    append_to_zarr,
     atomic_write_file,
     atomic_write_parquet,
     atomic_write_zarr,
-    compute_missing_zarr_windows,
-    inspect_zarr_coverage,
     retry_with_backoff,
 )
 from .extract.apis.storage import (
     MetadataCatalogWriter,
     PathResolver,
     canonicalize_station_columns,
-    resolve_data_root,
 )
 from .extract.apis.units import (
     CANONICAL_UNITS,
@@ -84,12 +73,6 @@ __all__ = [
     "StationList",
     "ParameterList",
     "df_add_missing_columns",
-    "extract_stations",
-    "extract_gridded",
-    "pull_station_data",
-    "pull_gridded_data",
-    "pull_weather_data",
-    "SOURCE_SUPPORTED_VARIABLES",
     "AFRICA_BBOX",
     "EAST_AFRICA_BBOX",
     "EASTERN_AFRICA_BBOX",
@@ -495,7 +478,7 @@ for canon_var, meta_info in CANONICAL_VARIABLE_METADATA.items():
         if a.lower() not in ALIAS_TO_CANONICAL:
             ALIAS_TO_CANONICAL[a.lower()] = canon_var
 
-# Explicit canonical consistency overrides aligned with units.py / registry.py (MW-02, MW-32)
+# Explicit canonical consistency overrides aligned with units.py and registry.py
 ALIAS_TO_CANONICAL["sm"] = "soil_moisture"
 ALIAS_TO_CANONICAL["soil_moisture"] = "soil_moisture"
 ALIAS_TO_CANONICAL["volumetric_soil_moisture"] = "soil_moisture"
@@ -508,13 +491,17 @@ ALIAS_TO_CANONICAL["sr"] = "surface_downwelling_shortwave_flux"
 ALIAS_TO_CANONICAL["rad"] = "surface_downwelling_shortwave_flux"
 ALIAS_TO_CANONICAL["solar_radiation"] = "surface_downwelling_shortwave_flux"
 ALIAS_TO_CANONICAL["ssrd"] = "surface_solar_radiation_downwards"
+ALIAS_TO_CANONICAL["wind_direction"] = "wind_direction"
+ALIAS_TO_CANONICAL["wind_from_direction"] = "wind_direction"
+ALIAS_TO_CANONICAL["wd"] = "wind_direction"
+ALIAS_TO_CANONICAL["precipitationcal"] = "total_precipitation"
 
 _SENSOR_SUFFIX_RE = re.compile(
     r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+)$",
     re.IGNORECASE,
 )
 
-# Station metadata and QC flag columns that must never be pivoted as weather parameters (MW-10)
+# Station metadata and QC flag columns that must never be pivoted as weather parameters
 NON_PARAMETER_METADATA_COLS: Set[str] = {
     "time",
     "timestamp",
@@ -576,9 +563,49 @@ def _is_metadata_or_qc_column(col_name: Any) -> bool:
         return True
     if low.endswith(_QC_COLUMN_SUFFIXES):
         return True
+    sensor_match = _SENSOR_SUFFIX_RE.match(low)
+    if sensor_match and sensor_match.group("base").endswith(_QC_COLUMN_SUFFIXES):
+        return True
     if low.startswith("unnamed:"):
         return True
     return False
+
+
+def _parquet_matches_tahmo_tier(parquet_path: Path, expected_tier: str) -> bool:
+    """
+    Determine zero-copy whether a TAHMO Parquet file belongs to ``expected_tier``
+    (``'controlled'`` or ``'raw'``) using PyArrow schema metadata, sibling
+    ``manifest.json``, directory tier name, or legacy untagged fallback.
+    """
+    norm_expected = str(expected_tier).strip().lower()
+    try:
+        import pyarrow.parquet as pq
+
+        schema = pq.read_schema(parquet_path)
+        meta = schema.metadata or {}
+        if b"mw_dataset" in meta:
+            recorded = meta[b"mw_dataset"].decode("utf-8", errors="ignore").strip().lower()
+            if recorded in ("controlled", "raw"):
+                return recorded == norm_expected
+    except Exception:
+        pass
+
+    manifest_path = parquet_path.parent / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict) and isinstance(manifest.get("dataset"), str):
+                recorded_ds = manifest["dataset"].strip().lower()
+                if recorded_ds in ("controlled", "raw"):
+                    return recorded_ds == norm_expected
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    parent_name = parquet_path.parent.name.lower()
+    if parent_name in ("controlled", "raw"):
+        return parent_name == norm_expected
+
+    return norm_expected == "controlled"
 
 
 def _extract_station_metadata_from_obs_df(
@@ -723,8 +750,34 @@ def _tag_source(df: pd.DataFrame, source: str) -> pd.DataFrame:
     return out
 
 
+def _circular_mean_deg(values: Union[pd.Series, np.ndarray]) -> float:
+    """Compute circular mean in degrees ``[0, 360)`` ignoring NaN values."""
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return float("nan")
+    rad = np.deg2rad(finite)
+    sin_mean = float(np.mean(np.sin(rad)))
+    cos_mean = float(np.mean(np.cos(rad)))
+    if sin_mean == 0.0 and cos_mean == 0.0:
+        return float("nan")
+    return float(np.rad2deg(np.arctan2(sin_mean, cos_mean)) % 360.0)
+
+
+def _is_wind_direction_column(col: Any) -> bool:
+    """Return True when a column or MultiIndex parameter represents wind direction in degrees."""
+    raw_param = str(col[1]) if isinstance(col, tuple) else str(col)
+    canon = str(canonicalize_variable_name(raw_param)).lower()
+    if canon in ("wind_direction", "wind_from_direction"):
+        return True
+    spec = resolve_variable_spec(raw_param)
+    return spec is not None and spec.canonical_name in ("wind_direction", "wind_from_direction")
+
+
 def _physical_agg_for_column(col_name: str) -> str:
-    """Return conservative pandas groupby aggregation ('sum', 'max', 'min', 'mean') for a variable."""
+    """Return conservative pandas groupby aggregation ('sum', 'max', 'min', 'circular_mean', 'mean') for a variable."""
+    if _is_wind_direction_column(col_name):
+        return "circular_mean"
     method = get_aggregation_method(str(col_name), default="mean")
     if method in ("sum", "max", "min", "mean"):
         return method
@@ -750,6 +803,7 @@ def _deduplicate_obs_frame(
     sum_cols: List[str] = []
     max_cols: List[str] = []
     min_cols: List[str] = []
+    circ_cols: List[str] = []
     mean_cols: List[str] = []
     first_cols: List[str] = []
 
@@ -768,6 +822,8 @@ def _deduplicate_obs_frame(
             max_cols.append(col)
         elif agg_op == "min":
             min_cols.append(col)
+        elif agg_op == "circular_mean":
+            circ_cols.append(col)
         else:
             mean_cols.append(col)
 
@@ -777,6 +833,8 @@ def _deduplicate_obs_frame(
         agg_df_parts.append(grouped[max_cols].max())
     if min_cols:
         agg_df_parts.append(grouped[min_cols].min())
+    if circ_cols:
+        agg_df_parts.append(grouped[circ_cols].agg(_circular_mean_deg))
     if mean_cols:
         agg_df_parts.append(grouped[mean_cols].mean())
     if first_cols:
@@ -794,9 +852,9 @@ def _pivot_observations_to_multiindex(
     Pivot wide or semi-wide (sensor_id-indexed) observation DataFrames into a
     2-level MultiIndex DataFrame with columns (station_id, parameter).
 
-    Excludes station metadata and QC columns (`MW-10`) and deduplicates duplicate
+    Excludes station metadata and QC columns and deduplicates duplicate
     ``(time, station_id[, sensor_id])`` keys with physically conservative aggregation
-    (`MW-33`) rather than crashing ``pivot()``.
+    rather than crashing ``pivot()``.
 
     Mathematical docstring:
         Input:
@@ -854,7 +912,7 @@ def _normalize_time_column(df: pd.DataFrame) -> pd.DataFrame:
     """
     Normalize time/timestamp column name in flat observation DataFrames and ensure tz-naive UTC datetime dtype.
 
-    Restricts fallback probing strictly to non-numeric string/object/datetime columns (`MW-33`)
+    Restricts fallback probing strictly to non-numeric string/object/datetime columns
     so numeric meteorological values are never misparsed as 1970 Unix timestamps.
 
     Mathematical docstring:
@@ -925,7 +983,7 @@ def _unflatten_station_parquet_if_needed(
 ) -> pd.DataFrame:
     """
     Convert legacy flattened ``"{station}_{variable}"`` station Parquets (such as legacy GHCN
-    wide exports) into canonical semi-wide ``['time', 'station_id', ...vars]`` layout (`MW-12`).
+    wide exports) into canonical semi-wide ``['time', 'station_id', ...vars]`` layout.
 
     If ``df`` already contains ``station_id`` (or a canonicalizable alias), returns ``df`` with
     canonicalized station columns.
@@ -983,7 +1041,7 @@ def _read_obs_zarr_to_long_frame(
     """
     Read an observational Zarr ``xr.Dataset`` (either standard ``(time, station)`` or TAHMO
     ordinal-slot ``(time, station, {var}_slot)`` + ``{var}_sensor_id``) into a canonical
-    semi-wide DataFrame ``['time', 'station_id', 'sensor_id', ...vars]`` (`MW-11`) without
+    semi-wide DataFrame ``['time', 'station_id', 'sensor_id', ...vars]`` without
     Cartesian ``.to_dataframe()`` explosion.
 
     Mathematical docstring:
@@ -1021,7 +1079,7 @@ def _read_obs_zarr_to_long_frame(
         df = _normalize_time_column(df)
         return df
 
-    # Explicit ordinal-slot Zarr reader (MW-11): avoids Cartesian product across independent {var}_slot dims
+    # Explicit ordinal-slot Zarr reader: avoids Cartesian product across independent {var}_slot dims
     station_dim = "station" if "station" in sub_ds.dims else ("station_id" if "station_id" in sub_ds.dims else None)
     if station_dim is None or "time" not in sub_ds.dims:
         loaded = sub_ds.load()
@@ -1145,7 +1203,7 @@ def _get_canonical_source_parameters(source: str) -> Optional[pd.DataFrame]:
     """
     Retrieve the complete canonical parameter catalog for a specified observation source
     from ``SourceRegistry`` (preserving TAHMO's 33-variable catalog and supporting
-    ``cds_insitu``, ``ghcn``, and third-party plugins) (`MW-02`, `MW-32`).
+    ``cds_insitu``, ``ghcn``, and third-party plugins).
 
     Args:
         source: Observation source identifier (e.g. 'tahmo', 'ghcn', 'cds_insitu').
@@ -1182,102 +1240,6 @@ def _get_canonical_source_parameters(source: str) -> Optional[pd.DataFrame]:
             return df
     return None
 
-
-def _build_source_supported_variables() -> Dict[str, Set[str]]:
-    """Build unified per-source variable capability lookup backed by ``SourceRegistry`` (`MW-32`)."""
-    table: Dict[str, Set[str]] = {
-        "chirps": {"precip", "precipitation", "precipitation_amount", "total_precipitation"},
-        "tamsat": {"rfe", "precipitation", "precipitation_amount", "soil_moisture"},
-    }
-    for src_name in SourceRegistry.list_sources():
-        spec = SourceRegistry.get(src_name)
-        var_set: Set[str] = set()
-        for key, var_spec in spec.variables.items():
-            var_set.add(key.lower())
-            var_set.add(var_spec.canonical_name.lower())
-            for alias in var_spec.aliases:
-                var_set.add(alias.lower())
-        table[src_name] = var_set
-        for alias in spec.aliases:
-            table[alias.lower()] = var_set
-    # Preserve common legacy source keys
-    if "cams" in table:
-        table["copernicus_cams"] = table["cams"]
-    if "merra2" in table:
-        table["nasa_merra2"] = table["merra2"]
-    if "open_meteo" in table:
-        table["openmeteo"] = table["open_meteo"]
-    if "nasa_power" in table:
-        table["power"] = table["nasa_power"]
-    return table
-
-
-SOURCE_SUPPORTED_VARIABLES: Dict[str, Set[str]] = _build_source_supported_variables()
-ERA5_SUPPORTED_VARIABLES: Set[str] = SOURCE_SUPPORTED_VARIABLES.get("era5", set())
-
-
-def _resolve_live_extractor_class(source: str) -> Type[Any]:
-    """
-    Resolve an extractor class via ``SourceRegistry`` while honoring live module-level
-    mock patches in test suites.
-    """
-    cls = SourceRegistry.resolve_extractor_class(source)
-    if isinstance(cls, type):
-        mod = sys.modules.get(cls.__module__)
-        if mod is not None:
-            live = getattr(mod, cls.__name__, None)
-            if live is not None and live is not cls:
-                return live
-    return cls
-
-
-def _validate_source_parameters(
-    source: str,
-    variables: Optional[Union[str, Sequence[str]]],
-    stacklevel: int = 2,
-) -> None:
-    """
-    Validate that requested variables are physically provided by the specified source
-    using ``SourceRegistry`` (falling back to ``SOURCE_SUPPORTED_VARIABLES`` for
-    unregistered static names such as ``chirps`` / ``tamsat``) (`MW-32`).
-
-    Mathematical docstring:
-        Checks requested parameter subset V against source capabilities set S_source.
-        For every v in V not in S_source, emits a UserWarning.
-
-    Args:
-        source: Name of the gridded or satellite data product.
-        variables: Sequence of variable names or single variable string.
-        stacklevel: Stack level for warning attribution.
-    """
-    if variables is None:
-        return
-    var_list = [variables] if isinstance(variables, str) else list(variables)
-    src_key = str(source).lower().strip()
-    norm_key = _normalize_source_name(src_key)
-
-    supported: Optional[Set[str]] = None
-    if SourceRegistry.has(norm_key):
-        spec = SourceRegistry.get(norm_key)
-        if spec.variables:
-            supported = set()
-            for key, var_spec in spec.variables.items():
-                supported.add(key.lower())
-                supported.add(var_spec.canonical_name.lower())
-                for alias in var_spec.aliases:
-                    supported.add(alias.lower())
-    if supported is None:
-        supported = SOURCE_SUPPORTED_VARIABLES.get(src_key) or SOURCE_SUPPORTED_VARIABLES.get(norm_key)
-
-    if supported is not None:
-        for v in var_list:
-            v_str = v[1] if isinstance(v, tuple) and len(v) == 2 else str(v).strip()
-            if v_str.lower() not in supported and v_str not in supported:
-                warnings.warn(
-                    f"Variable '{v}' is not provided by source '{source}'. Available variables: {sorted(list(supported))}.",
-                    UserWarning,
-                    stacklevel=stacklevel,
-                )
 
 
 class StationList(list):
@@ -1473,7 +1435,12 @@ def infer_temporal_metadata(ds: xr.Dataset, time_dim: str = "time") -> Dict[str,
     inferred_freq = None
     if len(time_index) >= 3:
         try:
-            inferred_freq = pd.infer_freq(time_index)
+            try:
+                with pd.option_context("future.infer_freq_returns_offset", True):
+                    raw_freq = pd.infer_freq(time_index)
+            except Exception:
+                raw_freq = pd.infer_freq(time_index)
+            inferred_freq = getattr(raw_freq, "freqstr", raw_freq) if raw_freq is not None else None
         except Exception:
             inferred_freq = None
     
@@ -1587,7 +1554,7 @@ def validate_gridded_dataset(
         grid_lat_min, grid_lat_max = spatial_meta["lat_bounds"]
         grid_lon_min, grid_lon_max = spatial_meta["lon_bounds"]
 
-        # Handle [0, 360) longitude grids compared against [-180, 180] station bboxes (`MW-28`)
+        # Handle [0, 360) longitude grids compared against [-180, 180] station bboxes
         if grid_lon_max > 180.0 and grid_lon_min >= 0.0:
             adj_lon_min = lon_min % 360.0 if lon_min < 0 else lon_min
             adj_lon_max = lon_max % 360.0 if lon_max < 0 else lon_max
@@ -1641,10 +1608,7 @@ class MasharikiWeatherDataset:
     providing direct access to historical weather observations and 
     topographical data for the African continent.
     """ 
-    __version__ = "0.2.0"
-    
-    # Hardcoded Test Set Split Anchor
-    test_set_start = pd.Timestamp("2023-01-01", tz="UTC")
+    __version__ = "0.3.2"
 
     VALID_GRIDDED_GROUPS = [
         "era5", "imerg", "chirps", "tahmo", "topography", "tamsat",
@@ -1744,7 +1708,6 @@ class MasharikiWeatherDataset:
         years: Optional[Sequence[int]] = None,
         source_obs: Union[str, List[str]] = "tahmo",
         freq: Optional[str] = None,
-        test_set_start: Optional[pd.Timestamp] = None,
         parameters: Optional[Union[str, Sequence[str]]] = None,
         imputation_method: Optional[Union[str, Callable[[pd.DataFrame], pd.DataFrame]]] = None,
         imputation_limit: Optional[int] = None,
@@ -1758,6 +1721,7 @@ class MasharikiWeatherDataset:
         prefer_zarr: bool = False,
         extended_topo_vars: Optional[Union[str, Sequence[str]]] = None,
         extended_nwp_vars: Optional[Union[str, Sequence[str]]] = None,
+        tahmo_dataset: Literal["controlled", "raw"] = "controlled",
         **kwargs: Any,
     ):
         """
@@ -1775,7 +1739,6 @@ class MasharikiWeatherDataset:
             years (Optional[Sequence[int]]): Years to include in dataset partitions.
             source_obs (Union[str, List[str]]): Source of observations ('tahmo', 'ghcn', 'cds_insitu', etc.).
             freq (Optional[str]): Temporal frequency of the data (e.g. 'h', 'D', or None for native resolution).
-            test_set_start (Optional[pd.Timestamp]): Temporal split boundary for holdout testing.
             parameters (Optional[Union[str, Sequence[str]]]): Weather parameters to include or filter.
             imputation_method (Optional[Union[str, Callable[[pd.DataFrame], pd.DataFrame]]]):
                 Imputation method ('locf', 'temporal_linear', 'diurnal_climatology', 'zero', None, or callable).
@@ -1792,12 +1755,21 @@ class MasharikiWeatherDataset:
                 and interpolate onto station coordinates ('all', list of variables, or None for defaults).
             extended_nwp_vars (Optional[Union[str, Sequence[str]]]): Numerical weather prediction variables
                 to include.
+            tahmo_dataset (Literal["controlled", "raw"]): TAHMO quality tier to load
+                (``'controlled'`` or ``'raw'``). Defaults to ``'controlled'``.
             **kwargs (Any): Additional configuration parameters.
         """
         raw_root = root if root is not None else root_dir
         self._path_resolver: PathResolver = PathResolver(raw_root)
         self.root_dir: Path = self._path_resolver.root_dir
         self.repo_id = repo_id
+
+        norm_tahmo_ds = str(tahmo_dataset).strip().lower()
+        if norm_tahmo_ds not in ("controlled", "raw"):
+            raise ValueError(
+                f"tahmo_dataset must be 'controlled' or 'raw', received: {tahmo_dataset!r}"
+            )
+        self.tahmo_dataset: Literal["controlled", "raw"] = norm_tahmo_ds  # type: ignore[assignment]
 
         explicit_token = token is not None
         if token is None:
@@ -1820,8 +1792,6 @@ class MasharikiWeatherDataset:
         self.years = list(years) if years is not None else [2018, 2019, 2020, 2021, 2022, 2023, 2024]
         self.aggregation_methods = aggregation_methods or {}
         self.tabular_parquet_path = tabular_parquet_path
-        if test_set_start is not None:
-            self.test_set_start = test_set_start
         self.requested_parameters = parameters
         self.imputation_method = imputation_method
         self.imputation_limit = imputation_limit
@@ -1857,12 +1827,14 @@ class MasharikiWeatherDataset:
         for src in self.source_obs:
             norm_s = _normalize_source_name(src)
             src_dir = self._resolve_obs_source_dir(src)
-            has_parquet = src_dir.exists() and any(src_dir.glob("*.parquet"))
+            has_parquet = bool(self._filter_obs_parquet_files(src_dir, norm_s))
             if self.prefer_zarr or not has_parquet:
-                candidate_paths: List[Any] = [
+                explicit_candidates: List[Any] = [
                     kwargs.get("zarr_path"),
                     kwargs.get(f"{norm_s}_zarr_path"),
                     kwargs.get(f"{src}_zarr_path"),
+                ]
+                auto_candidates: List[Any] = [
                     self.root_dir / "obs" / f"{norm_s}.zarr",
                     self.root_dir / "obs" / f"{norm_s}.zarr.zip",
                     self.root_dir / "obs" / f"{src}.zarr",
@@ -1870,11 +1842,14 @@ class MasharikiWeatherDataset:
                     src_dir / f"{norm_s}.zarr",
                 ]
                 for yr in self.years:
-                    candidate_paths.append(src_dir / f"{yr}.zarr")
+                    auto_candidates.append(src_dir / f"{yr}.zarr")
                 if src_dir.exists():
                     for zp in sorted(src_dir.glob("*.zarr")):
-                        candidate_paths.append(zp)
-                for cp in candidate_paths:
+                        auto_candidates.append(zp)
+                tagged_candidates = [(cp, True) for cp in explicit_candidates] + [
+                    (cp, False) for cp in auto_candidates
+                ]
+                for cp, is_explicit in tagged_candidates:
                     if cp and Path(cp).exists():
                         try:
                             if str(cp).endswith(".zip"):
@@ -1882,6 +1857,14 @@ class MasharikiWeatherDataset:
                             else:
                                 zds = self._open_local_zarr_any_version(str(cp), lazy=True)
                             if zds is not None:
+                                if norm_s == "tahmo" and not is_explicit:
+                                    z_ds_tier = str(zds.attrs.get("dataset", "")).strip().lower()
+                                    if z_ds_tier and z_ds_tier != self.tahmo_dataset:
+                                        try:
+                                            zds.close()
+                                        except Exception:
+                                            pass
+                                        continue
                                 self._obs_zarr[src] = zds
                                 self._obs_zarr[norm_s] = zds
                                 break
@@ -1895,16 +1878,19 @@ class MasharikiWeatherDataset:
             if src in self._obs_zarr or norm_s in self._obs_zarr:
                 continue
             src_dir = self._resolve_obs_source_dir(src)
+            p_files_set = set(self._filter_obs_parquet_files(src_dir, norm_s))
             for yr in self.years:
-                if not (src_dir / f"{yr}.parquet").exists():
+                p_yr = src_dir / f"{yr}.parquet"
+                if not (p_yr.exists() and p_yr in p_files_set):
                     missing_partition_years.append(yr)
         missing_partition_years = sorted(list(set(missing_partition_years)))
 
         found_local_obs = bool(self._obs_zarr)
         if not found_local_obs:
             for src in self.source_obs:
+                norm_s = _normalize_source_name(src)
                 src_dir = self._resolve_obs_source_dir(src)
-                if src_dir.exists() and any(src_dir.glob("*.parquet")):
+                if self._filter_obs_parquet_files(src_dir, norm_s):
                     found_local_obs = True
                     break
         if not found_local_obs and (self.root_dir / "obs").exists():
@@ -1915,15 +1901,19 @@ class MasharikiWeatherDataset:
         if kwargs.get("auto_extract", False) and missing_partition_years and not found_local_obs and not self.use_hf and not (self.tabular_parquet_path and os.path.exists(self.tabular_parquet_path)):
             try:
                 from .extract.apis.dagster_pipeline import materialize_extraction
-                materialize_extraction(
-                    sources=self.source_obs,
-                    years=missing_partition_years,
-                    root_dir=self.root_dir,
-                    max_workers=getattr(self, "max_workers", None),
-                )
+                mat_kwargs: Dict[str, Any] = {
+                    "sources": self.source_obs,
+                    "years": missing_partition_years,
+                    "root_dir": self.root_dir,
+                    "max_workers": getattr(self, "max_workers", None),
+                }
+                if "tahmo" in self.source_obs:
+                    mat_kwargs["dataset"] = self.tahmo_dataset
+                materialize_extraction(**mat_kwargs)
                 for src in self.source_obs:
+                    norm_s = _normalize_source_name(src)
                     src_dir = self._resolve_obs_source_dir(src)
-                    if src_dir.exists() and any(src_dir.glob("*.parquet")):
+                    if self._filter_obs_parquet_files(src_dir, norm_s):
                         found_local_obs = True
                         break
             except Exception as err:
@@ -1933,9 +1923,11 @@ class MasharikiWeatherDataset:
         has_local_registries = any((Path(self.root_dir) / p).exists() for p in [
             "metadata/installation.parquet", "metadata/stations.parquet", "installation.parquet", "stations.parquet", "stations_registry.parquet"
         ]) or any(
-            any((self._resolve_obs_source_dir(src) / p).exists() for p in [
+            any((meta_dir / p).exists() for p in [
                 "metadata/installation.parquet", "metadata/stations.parquet", "installation.parquet", "stations.parquet"
-            ]) for src in self.source_obs
+            ])
+            for src in self.source_obs
+            for meta_dir in self._resolve_obs_metadata_dirs(src)
         )
 
         # Local cache control flow
@@ -1985,7 +1977,7 @@ class MasharikiWeatherDataset:
         self.interpolate_topography()
 
     def close(self) -> None:
-        """Close all open Zarr/NetCDF file handles held by this dataset instance (`MW-38`)."""
+        """Close all open Zarr/NetCDF file handles held by this dataset instance."""
         seen_ids: Set[int] = set()
         for ds in list(getattr(self, "_obs_zarr", {}).values()):
             if ds is not None and id(ds) not in seen_ids:
@@ -2010,7 +2002,7 @@ class MasharikiWeatherDataset:
 
     @staticmethod
     def _open_local_zarr_any_version(path_str: str, lazy: bool = True) -> xr.Dataset:
-        """Open a local Zarr store trying Zarr v3 before Zarr v2 (`MW-55`)."""
+        """Open a local Zarr store trying Zarr v3 before Zarr v2."""
         chunks_arg: Any = {} if lazy else None
         for open_kw in (
             {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
@@ -2035,13 +2027,53 @@ class MasharikiWeatherDataset:
     def _resolve_obs_source_dir(self, source: str) -> Path:
         """
         Locate the local observation directory on disk for a given source via
-        ``PathResolver`` (`MW-09`), prioritizing canonical ``obs/{source}`` and
-        falling back to legacy Dagster/alias directories with a deprecation warning.
+        ``PathResolver``, honoring ``self.tahmo_dataset`` for TAHMO while keeping
+        flat and legacy directory fallbacks.
         """
         resolver = self._get_path_resolver()
         norm = _normalize_source_name(source)
         warned_set = getattr(self, "_warned_legacy_dirs", set())
         should_warn = norm not in warned_set
+
+        if norm == "tahmo":
+            tier = getattr(self, "tahmo_dataset", "controlled")
+            tiered_dir = resolver.obs_dir("tahmo", dataset_tier=tier)
+            flat_dir = resolver.obs_dir("tahmo")
+
+            def _has_tahmo_obs(d: Path) -> bool:
+                if not d.is_dir():
+                    return False
+                if self._filter_obs_parquet_files(d, "tahmo"):
+                    return True
+                return (d / "tahmo.zarr").exists() or any(d.glob("*.zarr"))
+
+            if _has_tahmo_obs(tiered_dir):
+                return tiered_dir
+            if _has_tahmo_obs(flat_dir):
+                return flat_dir
+            if tiered_dir.is_dir():
+                return tiered_dir
+            if flat_dir.is_dir():
+                other_tier = "raw" if tier == "controlled" else "controlled"
+                if (flat_dir / other_tier).is_dir():
+                    logger.info(
+                        "No TAHMO '%s' observations found under %s; '%s' tier is present. "
+                        "Pass tahmo_dataset='%s' to load it.",
+                        tier,
+                        tiered_dir,
+                        other_tier,
+                        other_tier,
+                    )
+                    return tiered_dir
+                return flat_dir
+            found = resolver.find_obs_dirs(source, dataset_tier=tier, warn_legacy=should_warn)
+            if found:
+                if found[0] != tiered_dir and found[0] != flat_dir:
+                    warned_set.add(norm)
+                    self._warned_legacy_dirs = warned_set
+                return found[0]
+            return tiered_dir
+
         found = resolver.find_obs_dirs(source, warn_legacy=should_warn)
         if found:
             canonical_dir = resolver.obs_dir(norm)
@@ -2051,10 +2083,25 @@ class MasharikiWeatherDataset:
             return found[0]
         return resolver.obs_dir(norm)
 
+    def _resolve_obs_metadata_dirs(self, source: str) -> List[Path]:
+        """Return ordered observation directories to inspect for source metadata catalogs."""
+        resolver = self._get_path_resolver()
+        norm = _normalize_source_name(source)
+        dirs: List[Path] = [self._resolve_obs_source_dir(source)]
+        if norm == "tahmo":
+            tier = getattr(self, "tahmo_dataset", "controlled")
+            for extra in (
+                resolver.obs_dir("tahmo", dataset_tier=tier),
+                resolver.obs_dir("tahmo"),
+            ):
+                if extra not in dirs:
+                    dirs.append(extra)
+        return dirs
+
     def _filter_obs_parquet_files(self, src_dir: Path, norm_source: str) -> List[Path]:
         """
         Scope observation Parquet file discovery strictly to ``self.years`` and active
-        aggregation tier (`MW-30`), preventing unrelated years or mixed ``daily``/``sub_daily``
+        aggregation tier, preventing unrelated years or mixed ``daily``/``sub_daily``
         files from colliding.
         """
         if not src_dir.exists():
@@ -2074,7 +2121,7 @@ class MasharikiWeatherDataset:
             return []
 
         year_set = {int(y) for y in self.years} if getattr(self, "years", None) else set()
-        year_re = re.compile(r"(?:^|[_-])((?:19|20)\d{2})(?:[_-]|$)")
+        year_re = re.compile(r"(?:^|[_-])((?:19|20)\d{2})(?:\d{4})?(?:[_-]|$)")
 
         # Filter by configured years whenever filenames embed a 4-digit calendar year
         year_filtered: List[Path] = []
@@ -2126,12 +2173,18 @@ class MasharikiWeatherDataset:
             # Avoid mixing canonical sub-daily YYYY.parquet with YYYY_daily.parquet when unspecified
             year_filtered = [pf for pf in year_filtered if _detect_agg_tag(pf.stem) is None]
 
+        if norm_source == "tahmo":
+            tier = getattr(self, "tahmo_dataset", "controlled")
+            year_filtered = [pf for pf in year_filtered if _parquet_matches_tahmo_tier(pf, tier)]
+            if not year_filtered:
+                return []
+
         return year_filtered
 
     def _load_or_create_local_registries(self) -> None:
         """
         Load metadata registries from local disk if available, or construct them
-        dynamically by inspecting local Parquet/Zarr observation files (`MW-09`, `MW-10`, `MW-52`).
+        dynamically by inspecting local Parquet/Zarr observation files.
         """
         st_candidates = [
             Path(self.root_dir) / "metadata" / "installation.parquet",
@@ -2146,18 +2199,18 @@ class MasharikiWeatherDataset:
             Path(self.root_dir) / "parameters_registry.parquet",
         ]
         for src in self.source_obs:
-            src_dir = self._resolve_obs_source_dir(src)
-            st_candidates.extend([
-                src_dir / "metadata" / "installation.parquet",
-                src_dir / "metadata" / "stations.parquet",
-                src_dir / "installation.parquet",
-                src_dir / "stations.parquet",
-            ])
-            pr_candidates.extend([
-                src_dir / "metadata" / "parameters.parquet",
-                src_dir / "parameters.parquet",
-                src_dir / "parameters_registry.parquet",
-            ])
+            for meta_dir in self._resolve_obs_metadata_dirs(src):
+                st_candidates.extend([
+                    meta_dir / "metadata" / "installation.parquet",
+                    meta_dir / "metadata" / "stations.parquet",
+                    meta_dir / "installation.parquet",
+                    meta_dir / "stations.parquet",
+                ])
+                pr_candidates.extend([
+                    meta_dir / "metadata" / "parameters.parquet",
+                    meta_dir / "parameters.parquet",
+                    meta_dir / "parameters_registry.parquet",
+                ])
         st_exists = any(p.exists() for p in st_candidates)
         pr_exists = any(p.exists() for p in pr_candidates)
 
@@ -2175,7 +2228,7 @@ class MasharikiWeatherDataset:
                 stations = self.observations.columns.get_level_values(0).unique()
                 params = self.observations.columns.get_level_values(1).unique()
 
-                # Merge any embedded station metadata captured during _prepare_observations (MW-10)
+                # Merge any embedded station metadata captured during _prepare_observations
                 embedded_meta = pd.DataFrame()
                 if getattr(self, "_extracted_obs_station_meta", None):
                     meta_frames = [
@@ -2305,19 +2358,23 @@ class MasharikiWeatherDataset:
         obs_dir = Path(self.root_dir) / "obs"
         if obs_dir.exists():
             for p in obs_dir.rglob("*.parquet"):
+                if any(part.startswith(".") for part in p.relative_to(obs_dir).parts):
+                    continue
                 stem = p.stem
                 if stem.isdigit() and len(stem) == 4 and 1900 <= int(stem) <= 2100:
                     years_found.add(int(stem))
                 else:
-                    for part in stem.split("_"):
-                        if part.isdigit() and len(part) == 4 and 1900 <= int(part) <= 2100:
-                            years_found.add(int(part))
+                    for part in re.split(r"[_-]", stem):
+                        if part.isdigit() and len(part) in (4, 8) and 1900 <= int(part[:4]) <= 2100:
+                            years_found.add(int(part[:4]))
         gridded_dir = Path(self.root_dir) / "gridded"
         if gridded_dir.exists():
             for p in gridded_dir.rglob("*.zarr"):
-                for part in p.stem.split("_"):
-                    if part.isdigit() and len(part) == 4 and 1900 <= int(part) <= 2100:
-                        years_found.add(int(part))
+                if any(part.startswith(".") for part in p.relative_to(gridded_dir).parts):
+                    continue
+                for part in re.split(r"[_-]", p.stem):
+                    if part.isdigit() and len(part) in (4, 8) and 1900 <= int(part[:4]) <= 2100:
+                        years_found.add(int(part[:4]))
         if hasattr(self, "observations") and self.observations is not None and not self.observations.empty:
             if isinstance(self.observations.index, pd.DatetimeIndex):
                 years_found.update(self.observations.index.year.unique().tolist())
@@ -2519,8 +2576,8 @@ class MasharikiWeatherDataset:
     def _load_raw_observations(self) -> ObservationDataFrame:
         """
         Read raw observation files without temporal resampling or quality masking/imputation.
-        Supports ordinal-slot TAHMO Zarr stores (`MW-11`), GHCN Parquet station preservation
-        (`MW-12`), and year/aggregation-scoped Parquet loading (`MW-30`).
+        Supports ordinal-slot TAHMO Zarr stores, GHCN Parquet station preservation,
+        and year/aggregation-scoped Parquet loading.
         """
         yearly_dfs: List[pd.DataFrame] = []
         for src in self.source_obs:
@@ -2543,9 +2600,10 @@ class MasharikiWeatherDataset:
                         src_loaded = True
 
             if not src_loaded:
+                p_files_set = set(p_files)
                 for year in self.years:
                     p_path = src_dir / f"{year}.parquet"
-                    if p_path.exists():
+                    if p_path.exists() and p_path in p_files_set:
                         df_y = _unflatten_station_parquet_if_needed(pd.read_parquet(p_path), norm_s, p_path.stem)
                         yearly_dfs.append(_tag_source(df_y, norm_s))
                         src_loaded = True
@@ -2632,6 +2690,10 @@ class MasharikiWeatherDataset:
                     resampled_dfs.append(res_obj[cols].sum(min_count=1))
                 elif method == "max":
                     resampled_dfs.append(res_obj[cols].max())
+                elif method == "min":
+                    resampled_dfs.append(res_obj[cols].min())
+                elif method == "circular_mean":
+                    resampled_dfs.append(res_obj[cols].agg(_circular_mean_deg))
                 else:
                     resampled_dfs.append(res_obj[cols].mean())
 
@@ -2649,16 +2711,20 @@ class MasharikiWeatherDataset:
         has_stations = any((Path(self.root_dir) / p).exists() for p in [
             "metadata/installation.parquet", "metadata/stations.parquet", "installation.parquet", "stations.parquet", "stations_registry.parquet"
         ]) or any(
-            any((self._resolve_obs_source_dir(src) / p).exists() for p in [
+            any((meta_dir / p).exists() for p in [
                 "metadata/installation.parquet", "metadata/stations.parquet", "installation.parquet", "stations.parquet"
-            ]) for src in self.source_obs
+            ])
+            for src in self.source_obs
+            for meta_dir in self._resolve_obs_metadata_dirs(src)
         )
         has_params = any((Path(self.root_dir) / p).exists() for p in [
             "metadata/parameters.parquet", "parameters.parquet", "parameters_registry.parquet"
         ]) or any(
-            any((self._resolve_obs_source_dir(src) / p).exists() for p in [
+            any((meta_dir / p).exists() for p in [
                 "metadata/parameters.parquet", "parameters.parquet"
-            ]) for src in self.source_obs
+            ])
+            for src in self.source_obs
+            for meta_dir in self._resolve_obs_metadata_dirs(src)
         )
         if not (has_stations and has_params):
             return False
@@ -2668,9 +2734,10 @@ class MasharikiWeatherDataset:
             if self.prefer_zarr and (src in self._obs_zarr or norm_s in self._obs_zarr):
                 continue
             src_dir = self._resolve_obs_source_dir(src)
+            p_files_set = set(self._filter_obs_parquet_files(src_dir, norm_s))
             for year in self.years:
                 p_path = src_dir / f"{year}.parquet"
-                if not p_path.exists():
+                if not (p_path.exists() and p_path in p_files_set):
                     if src not in self._obs_zarr and norm_s not in self._obs_zarr:
                         return False
 
@@ -2679,7 +2746,7 @@ class MasharikiWeatherDataset:
     def _load_cached_parquet(self) -> None:
         """
         Load a cached tabular observation Parquet file, normalizing index to tz-naive UTC,
-        sorting chronologically, and populating ``_column_sources`` (`MW-33`).
+        sorting chronologically, and populating ``_column_sources``.
         """
         if self.tabular_parquet_path and os.path.exists(self.tabular_parquet_path):
             raw_obs = pd.read_parquet(self.tabular_parquet_path)
@@ -2710,14 +2777,9 @@ class MasharikiWeatherDataset:
             self.observations = ObservationDataFrame(raw_obs)
             self.mask = ObservationDataFrame(~self.observations.isna())
             self.mask.columns.names = ["station_id", "parameter"]
-            if self.imputation_method == "locf":
-                self.observations = ObservationDataFrame(self.observations.ffill())
+            if self.imputation_method is not None:
+                self.observations = ObservationDataFrame(self._apply_imputation(self.observations))
                 self.observations.columns.names = ["station_id", "parameter"]
-            elif self.imputation_method == "zero":
-                self.observations = ObservationDataFrame(self.observations.fillna(0))
-                self.observations.columns.names = ["station_id", "parameter"]
-            elif self.imputation_method is not None:
-                raise ValueError(f"Invalid imputation method: {self.imputation_method}.")
 
             default_src = self.source_obs[0] if self.source_obs else "tahmo"
             self._column_sources = {
@@ -2837,33 +2899,63 @@ class MasharikiWeatherDataset:
             return ds_obj
 
         def _open_zarr_mapper(mapper: Any, chunks_arg: Any) -> xr.Dataset:
+            target: Any = mapper
+            if isinstance(mapper, fsspec.mapping.FSMap):
+                try:
+                    from zarr.storage import FsspecStore
+
+                    if hasattr(FsspecStore, "from_mapper"):
+                        target = FsspecStore.from_mapper(
+                            mapper,
+                            read_only=True,
+                            allowed_exceptions=(
+                                FileNotFoundError,
+                                IsADirectoryError,
+                                NotADirectoryError,
+                                KeyError,
+                            ),
+                        )
+                except Exception:
+                    target = mapper
+
             for open_kw in (
                 {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 3},
                 {"chunks": chunks_arg, "consolidated": True, "decode_timedelta": False, "zarr_format": 2},
                 {"chunks": chunks_arg, "consolidated": False, "decode_timedelta": False, "zarr_format": 2},
             ):
+                ds_cand: Optional[xr.Dataset] = None
                 try:
-                    return xr.open_zarr(mapper, **open_kw)
+                    ds_cand = xr.open_zarr(target, **open_kw)
+                    if len(ds_cand.data_vars) == 0 and len(ds_cand.coords) == 0:
+                        ds_cand.close()
+                        continue
+                    return ds_cand
                 except Exception:
+                    if ds_cand is not None:
+                        try:
+                            ds_cand.close()
+                        except Exception:
+                            pass
                     continue
-            return xr.open_zarr(mapper, chunks=chunks_arg, decode_timedelta=False)
+            return xr.open_zarr(target, chunks=chunks_arg, decode_timedelta=False)
 
         if local_zip:
-            zip_uri = f"zip://::{Path(local_zip).resolve().as_uri()}"
-            zip_mapper = fsspec.get_mapper(zip_uri)
+            from zarr.storage import ZipStore
+
+            zip_store = ZipStore(str(local_zip), mode="r")
             chunks = {} if lazy else None
             ds = None
             try:
-                ds = _open_zarr_mapper(zip_mapper, chunks)
+                ds = _open_zarr_mapper(zip_store, chunks)
                 if not lazy:
                     ds = ds.load()
                 std_ds = self._normalize_opened_gridded_dataset(ds)
                 assert std_ds is not None
                 if not lazy:
-                    _attach_close_hook(ds, zip_mapper)
+                    _attach_close_hook(ds, zip_store)
                     ds.close()
                     return std_ds
-                return _attach_close_hook(std_ds, ds, zip_mapper)
+                return _attach_close_hook(std_ds, ds, zip_store)
             except Exception:
                 if ds is not None:
                     try:
@@ -2871,9 +2963,7 @@ class MasharikiWeatherDataset:
                     except Exception:
                         pass
                 try:
-                    fs_obj = getattr(zip_mapper, "fs", None)
-                    if fs_obj is not None and hasattr(fs_obj, "close"):
-                        fs_obj.close()
+                    zip_store.close()
                 except Exception:
                     pass
                 raise
@@ -3019,6 +3109,54 @@ class MasharikiWeatherDataset:
                 ds = _open_zarr_any_version(optimized_path, {} if lazy else None)
                 return self._normalize_opened_gridded_dataset(ds)
 
+        # 2b. Check partitioned monthly/daily Zarr stores (e.g. Dagster YYYY-MM-DD.zarr)
+        partitioned_zarrs: List[Path] = []
+        seen_zarrs: Set[Path] = set()
+        for gdir in [Path(self.root_dir) / "gridded" / group, *gridded_dirs]:
+            if gdir.exists():
+                for zcand in sorted(gdir.glob(f"{year}-*.zarr")):
+                    rz = zcand.resolve()
+                    if rz not in seen_zarrs:
+                        seen_zarrs.add(rz)
+                        partitioned_zarrs.append(zcand)
+        if partitioned_zarrs:
+            part_datasets: List[xr.Dataset] = []
+            try:
+                chunks_arg = {} if lazy else None
+                for pz in partitioned_zarrs:
+                    part_datasets.append(_open_zarr_any_version(str(pz), chunks_arg))
+                if len(part_datasets) == 1:
+                    combined_parts = part_datasets[0]
+                else:
+                    combined_parts = xr.concat(
+                        part_datasets,
+                        dim="time",
+                        data_vars="minimal",
+                        coords="minimal",
+                        compat="override",
+                    )
+                    if "time" in combined_parts.dims:
+                        combined_parts = combined_parts.sortby("time")
+                if not lazy:
+                    combined_parts = combined_parts.load()
+                std_ds = self._normalize_opened_gridded_dataset(combined_parts)
+                assert std_ds is not None
+                if not lazy:
+                    for pds in part_datasets:
+                        try:
+                            pds.close()
+                        except Exception:
+                            pass
+                    return std_ds
+                return _attach_close_hook(std_ds, combined_parts, *part_datasets)
+            except Exception:
+                for pds in part_datasets:
+                    try:
+                        pds.close()
+                    except Exception:
+                        pass
+                raise
+
         # 3. Fallback to Hugging Face lazy streaming pipeline if enabled
         if getattr(self, "use_hf", False) and self.fs is not None:
             remote_ds = self._open_zipped_zarr(f"data/{group}/{year}.zarr.zip", lazy)
@@ -3040,7 +3178,7 @@ class MasharikiWeatherDataset:
         num_workers: int = 16,
     ) -> None:
         """
-        Single-Pass Ingest: Downloads Hugging Face Zarr arrays atomically onto disk (`MW-41`).
+        Single-Pass Ingest: Downloads Hugging Face Zarr arrays atomically onto disk.
         Honors ``force=True`` and stages writes into sibling UUID ``.tmp`` paths before swap.
         """
         self._validate_groups(groups)
@@ -3053,7 +3191,7 @@ class MasharikiWeatherDataset:
                 local_path = f"{self.root_dir}/gridded/{group}/{year}.zarr"
                 optimized_path = f"{self.root_dir}/optimized/{group}/{year}.zarr"
 
-                # Honor force=True (`MW-41`): only skip existing tiers when force=False
+                # Honor force=True: only skip existing tiers when force=False
                 if not force:
                     if os.path.exists(optimized_path):
                         logger.info("Skipping %s %s: Optimized tier already present.", group, year)
@@ -3128,7 +3266,7 @@ class MasharikiWeatherDataset:
         num_workers: int = 16,
     ) -> None:
         """
-        Deprecated 1-release shim (`DEC-032`, `MW-59`).
+        Deprecated 1-release shim.
 
         Use ``load_gridded_datasets(..., cache_local=True, force=..., optimize=...)`` instead.
         Slated for removal in release ``0.4.0``.
@@ -3207,7 +3345,7 @@ class MasharikiWeatherDataset:
                 )
             return
 
-        # Save to local cache atomically (`MW-41`)
+        # Save to local cache atomically
         os.makedirs(self.root_dir, exist_ok=True)
         atomic_write_parquet(
             self.stations_table, Path(self.root_dir) / "stations_registry.parquet", index=True
@@ -3224,19 +3362,20 @@ class MasharikiWeatherDataset:
 
         Prioritizes source-specific catalogs (obs/{src}/metadata/); concatenates
         catalogs across multi-source selections; canonicalizes legacy station columns
-        (`station_code`, `primary_station_id`, `lat`, `lon`, `elevationmsl`) (`MW-09`).
+        (`station_code`, `primary_station_id`, `lat`, `lon`, `elevationmsl`).
         """
         # --- 1. Load Station Catalog ---
         source_st_dfs: List[pd.DataFrame] = []
         if self.source_obs:
             for src in self.source_obs:
-                src_dir = self._resolve_obs_source_dir(src)
-                st_candidates = [
-                    src_dir / "metadata" / "installation.parquet",
-                    src_dir / "metadata" / "stations.parquet",
-                    src_dir / "installation.parquet",
-                    src_dir / "stations.parquet",
-                ]
+                st_candidates: List[Path] = []
+                for meta_dir in self._resolve_obs_metadata_dirs(src):
+                    st_candidates.extend([
+                        meta_dir / "metadata" / "installation.parquet",
+                        meta_dir / "metadata" / "stations.parquet",
+                        meta_dir / "installation.parquet",
+                        meta_dir / "stations.parquet",
+                    ])
                 for p in st_candidates:
                     if p.exists():
                         try:
@@ -3324,12 +3463,13 @@ class MasharikiWeatherDataset:
         source_pr_dfs: List[pd.DataFrame] = []
         if self.source_obs:
             for src in self.source_obs:
-                src_dir = self._resolve_obs_source_dir(src)
-                pr_candidates = [
-                    src_dir / "metadata" / "parameters.parquet",
-                    src_dir / "parameters.parquet",
-                    src_dir / "parameters_registry.parquet",
-                ]
+                pr_candidates: List[Path] = []
+                for meta_dir in self._resolve_obs_metadata_dirs(src):
+                    pr_candidates.extend([
+                        meta_dir / "metadata" / "parameters.parquet",
+                        meta_dir / "parameters.parquet",
+                        meta_dir / "parameters_registry.parquet",
+                    ])
                 src_canonical = _get_canonical_source_parameters(src)
                 loaded_src_df = None
                 for p in pr_candidates:
@@ -3412,7 +3552,7 @@ class MasharikiWeatherDataset:
                 if src_canonical is not None and (self.parameters_table.empty or len(self.parameters_table) < len(src_canonical)):
                     self.parameters_table = src_canonical.copy()
 
-        # Persist updated parameters table atomically (`MW-41`)
+        # Persist updated parameters table atomically
         if hasattr(self, "parameters_table") and not self.parameters_table.empty:
             self.parameters_table = self.parameters_table.drop(columns=["canonical_name"], errors="ignore")
             try:
@@ -3434,7 +3574,7 @@ class MasharikiWeatherDataset:
 
     def _save_station_metadata_registries(self) -> None:
         """
-        Persist active station metadata atomically to standard metadata catalogs (`MW-41`).
+        Persist active station metadata atomically to standard metadata catalogs.
         """
         if not hasattr(self, "stations_table") or self.stations_table is None or self.stations_table.empty:
             return
@@ -3516,7 +3656,7 @@ class MasharikiWeatherDataset:
                             if pd.isna(cur_st) or cur_st is pd.NaT:
                                 self.stations_table.loc[s, "start_date"] = obs_start
 
-        # 2. Inspect local observation parquet files with column projection if observations table was not yet loaded (`MW-38`)
+        # 2. Inspect local observation parquet files with column projection if observations table was not yet loaded
         elif self.source_obs:
             for src in self.source_obs:
                 norm_s = _normalize_source_name(src)
@@ -3526,7 +3666,7 @@ class MasharikiWeatherDataset:
                 p_files = self._filter_obs_parquet_files(src_dir, norm_s)
                 for pf in p_files:
                     try:
-                        # Project time + station + non-metadata observation columns via PyArrow schema (`MW-38`)
+                        # Project time + station + non-metadata observation columns via PyArrow schema
                         proj_cols: Optional[List[str]] = None
                         projected_val_cols: List[str] = []
                         try:
@@ -3584,7 +3724,18 @@ class MasharikiWeatherDataset:
         for alt_col in ["installationdate", "created", "since_date", "start_time"]:
             if alt_col in self.stations_table.columns:
                 parsed = pd.to_datetime(self.stations_table[alt_col], errors="coerce")
-                self.stations_table["start_date"] = self.stations_table["start_date"].fillna(parsed)
+                cur = self.stations_table["start_date"]
+                if cur.isna().all():
+                    self.stations_table["start_date"] = parsed
+                else:
+                    cur_tz = getattr(cur.dtype, "tz", None)
+                    parsed_tz = getattr(parsed.dtype, "tz", None)
+                    if cur_tz is None and parsed_tz is not None:
+                        parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+                    elif cur_tz is not None and parsed_tz is None:
+                        parsed = parsed.dt.tz_localize(cur_tz)
+                    target_dtype = "datetime64[ns, UTC]" if cur_tz is not None else "datetime64[ns]"
+                    self.stations_table["start_date"] = cur.astype(target_dtype).fillna(parsed.astype(target_dtype))
 
         # 4. Guarantee physical name, non-NaN elevation, and genuine start_date
         if "name" not in self.stations_table.columns:
@@ -3644,7 +3795,7 @@ class MasharikiWeatherDataset:
 
     def _build_aggregation_dict(self, multi_index_columns: Union[pd.MultiIndex, pd.Index, Sequence[Any]]) -> Dict[Any, str]:
         """
-        Build conservative resampling aggregation map per column (`MW-02`).
+        Build conservative resampling aggregation map per column.
 
         Separates extensive accumulations (`total_precipitation`, `surface_solar_radiation_downwards`
         -> `'sum'`) from intensive rates/fluxes (`precipitation_rate`,
@@ -3659,6 +3810,8 @@ class MasharikiWeatherDataset:
                 agg_dict[col] = aggregation_methods[param]
             elif raw_param in aggregation_methods:
                 agg_dict[col] = aggregation_methods[raw_param]
+            elif _is_wind_direction_column(raw_param):
+                agg_dict[col] = "circular_mean"
             else:
                 spec = resolve_variable_spec(raw_param)
                 if spec is not None and spec.aggregation in ("mean", "sum", "max", "min"):
@@ -3683,7 +3836,7 @@ class MasharikiWeatherDataset:
     @staticmethod
     def _harmonize_obs_units(df: pd.DataFrame, norm_source: Optional[str] = None) -> pd.DataFrame:
         """
-        Enforce canonical physical units on an observation DataFrame (`MW-02`) without
+        Enforce canonical physical units on an observation DataFrame without
         double-converting already-canonical values.
 
         Converts:
@@ -3733,11 +3886,11 @@ class MasharikiWeatherDataset:
     def _prepare_observations(self) -> None:
         """
         Prepare observations by loading data from local Parquet files or Zarr stores.
-        Harmonizes weather variable nomenclature and physical units (`MW-02`), excludes
-        station metadata/QC columns (`MW-10`), supports TAHMO ordinal-slot Zarrs (`MW-11`),
-        preserves GHCN station IDs (`MW-12`), scopes Parquet files to active years and
-        aggregation (`MW-30`), deduplicates with conservative physics (`MW-33`), and
-        writes caches atomically (`MW-41`).
+        Harmonizes weather variable nomenclature and physical units, excludes
+        station metadata/QC columns, supports TAHMO ordinal-slot Zarrs,
+        preserves GHCN station IDs, scopes Parquet files to active years and
+        aggregation, deduplicates with conservative physics, and
+        writes caches atomically.
         """
         yearly_dfs: List[pd.DataFrame] = []
         extracted_meta: Dict[str, pd.DataFrame] = {}
@@ -3758,9 +3911,10 @@ class MasharikiWeatherDataset:
                     src_frames.append(df_z)
 
             if not src_frames:
+                p_files_set = set(p_files)
                 for year in self.years:
                     p_path = src_dir / f"{year}.parquet"
-                    if p_path.exists():
+                    if p_path.exists() and p_path in p_files_set:
                         df_y = _unflatten_station_parquet_if_needed(pd.read_parquet(p_path), norm_s, p_path.stem)
                         src_frames.append(df_y)
                     elif zds is not None:
@@ -3791,7 +3945,7 @@ class MasharikiWeatherDataset:
                 df_src = canonicalize_station_columns(df_src, warn_legacy=False)
                 df_src = _normalize_time_column(df_src)
 
-                # Capture any station coordinates/names embedded in the observation Parquet (`MW-10`)
+                # Capture any station coordinates/names embedded in the observation Parquet
                 st_meta = _extract_station_metadata_from_obs_df(df_src, default_network=norm_s)
                 if not st_meta.empty:
                     if norm_s in extracted_meta:
@@ -3800,14 +3954,14 @@ class MasharikiWeatherDataset:
                     else:
                         extracted_meta[norm_s] = st_meta
 
-                # Drop metadata & QC columns before canonicalization and pivoting (`MW-10`)
+                # Drop metadata & QC columns before canonicalization and pivoting
                 keep_cols = [
                     c for c in df_src.columns
                     if c in ("time", "station_id", "sensor_id") or not _is_metadata_or_qc_column(c)
                 ]
                 df_src = df_src[keep_cols].copy()
 
-                # Source-aware variable canonicalization and unit harmonization (`MW-02`, `MW-32`)
+                # Source-aware variable canonicalization and unit harmonization
                 param_rename: Dict[str, str] = {}
                 for c in df_src.columns:
                     if c in ("time", "station_id", "sensor_id"):
@@ -3831,7 +3985,7 @@ class MasharikiWeatherDataset:
 
         self._extracted_obs_station_meta = extracted_meta
 
-        # Backfill missing station coordinates in stations_table from embedded observation metadata (`MW-10`)
+        # Backfill missing station coordinates in stations_table from embedded observation metadata
         if extracted_meta and hasattr(self, "stations_table") and self.stations_table is not None and not self.stations_table.empty:
             emb_all = pd.concat(list(extracted_meta.values()))
             emb_all = emb_all[~emb_all.index.duplicated(keep="first")]
@@ -3906,6 +4060,8 @@ class MasharikiWeatherDataset:
                     resampled_dfs.append(res_obj[cols].max())
                 elif method == "min":
                     resampled_dfs.append(res_obj[cols].min())
+                elif method == "circular_mean":
+                    resampled_dfs.append(res_obj[cols].agg(_circular_mean_deg))
                 else:
                     resampled_dfs.append(res_obj[cols].mean())
 
@@ -3917,31 +4073,46 @@ class MasharikiWeatherDataset:
         self.mask = ObservationDataFrame(~obs_df.isna())
         self.mask.columns.names = ["station_id", "parameter"]
 
-        if self.imputation_method is None:
-            pass
-        elif callable(self.imputation_method):
-            obs_df = self.imputation_method(obs_df)
-        elif isinstance(self.imputation_method, str):
-            method = self.imputation_method.lower()
-            if method == "locf":
-                limit = self.imputation_limit if self.imputation_limit is not None else 6
-                obs_df = obs_df.ffill(limit=limit)
-            elif method == "temporal_linear":
-                limit = self.imputation_limit if self.imputation_limit is not None else 3
-                obs_df = obs_df.interpolate(method="time", limit=limit)
-            elif method == "diurnal_climatology":
-                obs_df = obs_df.groupby([obs_df.index.month, obs_df.index.hour]).transform(
-                    lambda x: x.fillna(x.median())
-                )
-            elif method == "zero":
-                obs_df = obs_df.fillna(0)
-            else:
-                raise ValueError(f"Unknown imputation method: {method}")
+        obs_df = self._apply_imputation(obs_df)
 
         self.observations = ObservationDataFrame(obs_df)
         self.observations.columns.names = ["station_id", "parameter"]
         self._update_station_dates_and_sensor_counts()
         self._save_station_metadata_registries()
+
+    def _apply_imputation(self, obs_df: pd.DataFrame) -> pd.DataFrame:
+        """Apply configured imputation over the loaded observation window."""
+        if self.imputation_method is None or obs_df.empty:
+            return obs_df
+        if callable(self.imputation_method):
+            return self.imputation_method(obs_df)
+        if not isinstance(self.imputation_method, str):
+            raise ValueError(f"Unknown imputation method: {self.imputation_method}")
+
+        method = self.imputation_method.lower()
+        if method == "locf":
+            limit = self.imputation_limit if self.imputation_limit is not None else 6
+            return obs_df.ffill(limit=limit)
+        if method == "zero":
+            return obs_df.fillna(0)
+
+        if method == "temporal_linear":
+            limit = self.imputation_limit if self.imputation_limit is not None else 3
+            if not isinstance(obs_df.index, pd.DatetimeIndex):
+                return obs_df
+            return obs_df.interpolate(method="time", limit=limit)
+
+        if method == "diurnal_climatology":
+            if not isinstance(obs_df.index, pd.DatetimeIndex):
+                return obs_df
+            diurnal_medians = obs_df.groupby([obs_df.index.month, obs_df.index.hour]).median()
+            out = obs_df.copy()
+            key_idx = pd.MultiIndex.from_arrays([out.index.month, out.index.hour])
+            mapped = diurnal_medians.reindex(key_idx)
+            mapped.index = out.index
+            return out.fillna(mapped)
+
+        raise ValueError(f"Unknown imputation method: {method}")
 
     def load_topography(
         self,
@@ -4408,99 +4579,6 @@ class MasharikiWeatherDataset:
 
         return valid
 
-    def get_spatial_split(
-        self,
-        test_fraction: float = 0.2,
-        n_clusters: int = 5,
-        seed: int = 42,
-        stations: Optional[Union[str, List[str]]] = None,
-        n_folds: Optional[int] = None,
-    ) -> Union[Dict[str, List[str]], List[Dict[str, List[str]]]]:
-        """
-        Generate geographically stratified train/test station splits.
-
-        Uses KMeans clustering on (latitude, longitude) to partition stations into
-        spatial clusters, then samples the test set proportionally from each cluster.
-        This ensures held-out test stations are spatially representative across the
-        entire African domain, not clustered in one corner.
-
-        Args:
-            test_fraction (float): Fraction of stations to hold out (0.0 to 1.0).
-            n_clusters (int): Number of geographic clusters to stratify across.
-                Higher values give finer spatial balance. Should not exceed the
-                number of stations.
-            seed (int): Random seed for reproducibility.
-            stations (Optional[Union[str, List[str]]]): Subset of stations to split.
-                If None, uses all available stations with valid coordinates.
-            n_folds (Optional[int]): If set, returns a list of n_folds non-overlapping
-                spatial cross-validation folds instead of a single split.
-
-        Returns:
-            If n_folds is None:
-                Dict with keys "train" and "test", each mapping to a list of station IDs.
-            If n_folds is set:
-                List of n_folds dicts, each with "train" and "test" station ID lists.
-                Every station appears in the test set of exactly one fold.
-
-        Example:
-            split = ds.get_spatial_split(test_fraction=0.2, n_clusters=5)
-            train_obs = ds.get_observations(stations=split["train"])
-            test_obs  = ds.get_observations(stations=split["test"])
-        """
-        from sklearn.cluster import KMeans
-
-        valid = self.validate_stations(stations)
-        coords = self.stations_table.loc[valid].dropna(subset=["latitude", "longitude"])
-        if coords.empty:
-            raise ValueError("No stations with valid latitude/longitude found.")
-
-        n_stations = len(coords)
-        actual_clusters = min(n_clusters, n_stations)
-
-        # Cluster stations geographically
-        X = coords[["latitude", "longitude"]].values
-        km = KMeans(n_clusters=actual_clusters, random_state=seed, n_init=10)
-        labels = km.fit_predict(X)
-
-        rng = np.random.default_rng(seed)
-
-        if n_folds is not None:
-            # Spatial K-Fold Cross-Validation
-            # Assign each station a fold index, stratified by cluster
-            fold_assignments = np.full(n_stations, -1, dtype=int)
-            for cluster_id in range(actual_clusters):
-                cluster_mask = labels == cluster_id
-                cluster_indices = np.where(cluster_mask)[0]
-                rng.shuffle(cluster_indices)
-                # Round-robin assign to folds
-                for i, idx in enumerate(cluster_indices):
-                    fold_assignments[idx] = i % n_folds
-
-            station_ids = coords.index.values
-            folds = []
-            for fold_idx in range(n_folds):
-                test_mask = fold_assignments == fold_idx
-                folds.append({
-                    "train": station_ids[~test_mask].tolist(),
-                    "test": station_ids[test_mask].tolist(),
-                })
-            return folds
-
-        # Single train/test split, stratified by cluster
-        train_ids, test_ids = [], []
-        station_ids = coords.index.values
-
-        for cluster_id in range(actual_clusters):
-            cluster_mask = labels == cluster_id
-            cluster_stations = np.array(station_ids[cluster_mask], copy=True)
-            rng.shuffle(cluster_stations)
-
-            n_test = max(1, int(len(cluster_stations) * test_fraction))
-            test_ids.extend(cluster_stations[:n_test].tolist())
-            train_ids.extend(cluster_stations[n_test:].tolist())
-
-        return {"train": train_ids, "test": test_ids}
-
 
     def _apply_lapse_rate_correction_xr(
         self, 
@@ -4524,7 +4602,7 @@ class MasharikiWeatherDataset:
         lapse_rate_k_per_m: xr.DataArray,
     ) -> xr.DataArray:
         """
-        Apply the standard hydrostatic barometric formula with a dynamic lapse rate (`MW-57`),
+        Apply the standard hydrostatic barometric formula with a dynamic lapse rate,
         using an isothermal exponential fallback when ``Gamma == 0``:
 
         .. math::
@@ -4559,7 +4637,7 @@ class MasharikiWeatherDataset:
     ) -> str:
         """
         Dynamically route a variable to its physically appropriate extraction method using
-        canonical variable names and token sets (`MW-34`) rather than brittle substring checks.
+        canonical variable names and token sets rather than brittle substring checks.
         """
         # 1. Manual user override always takes precedence
         if overrides and variable_name in overrides:
@@ -4590,9 +4668,17 @@ class MasharikiWeatherDataset:
         ):
             return "linear"
 
-        # 4. Hydrostatic State (Pressure) -> Barometric Correction (checked before precip so surface_pressure never hits 'pr')
-        pressure_canonical = {"surface_pressure", "mean_sea_level_pressure", "atmospheric_pressure", "station_pressure"}
-        pressure_tokens = {"pressure", "sp", "msl", "mslp", "ps", "slp", "stp", "ap"}
+        # 4. Mean sea level pressure and vapor pressure are not surface-elevation reduced via dry-air barometry
+        if (
+            var_lower in ("mean_sea_level_pressure", "air_pressure_at_mean_sea_level", "air_pressure_at_sea_level", "vapor_pressure", "water_vapor_partial_pressure_in_air")
+            or canon in ("mean_sea_level_pressure", "vapor_pressure")
+            or bool(tokens.intersection({"msl", "mslp", "slp", "vp"}))
+        ):
+            return "linear"
+
+        # 5. Hydrostatic State (Surface/Station Pressure) -> Barometric Correction (checked before precip so surface_pressure never hits 'pr')
+        pressure_canonical = {"surface_pressure", "atmospheric_pressure", "station_pressure"}
+        pressure_tokens = {"pressure", "sp", "ps", "stp", "ap"}
         if var_lower in pressure_canonical or canon in pressure_canonical or tokens.intersection(pressure_tokens):
             return "hydrostatic"
 
@@ -4695,7 +4781,7 @@ class MasharikiWeatherDataset:
     ) -> np.ndarray:
         """
         Compute boolean mask of shape ``(N_stations,)`` where ``True`` indicates the
-        station lies within ``max_dist_deg`` of at least one grid cell (`MW-28`).
+        station lies within ``max_dist_deg`` of at least one grid cell.
         """
         st_lats = coords["latitude"].to_numpy(dtype=np.float64)
         st_lons = coords["longitude"].to_numpy(dtype=np.float64)
@@ -4734,7 +4820,7 @@ class MasharikiWeatherDataset:
         for m in continuous_methods:
             c_vars.extend(method_groups[m])
 
-        # Normalize 'pressure_level' -> 'level' if present (`MW-13`, `MW-34`)
+        # Normalize 'pressure_level' -> 'level' if present
         work_ds = ds
         if "pressure_level" in work_ds.dims or "pressure_level" in work_ds.coords:
             if "level" not in work_ds.dims and "level" not in work_ds.coords:
@@ -4752,7 +4838,7 @@ class MasharikiWeatherDataset:
         lat_slice = slice(max(0, l_min - 2), min(len(grid_lats), l_max + 3))
         lon_slice = slice(max(0, ln_min - 2), min(len(grid_lons), ln_max + 3))
 
-        # Auxiliary Variable Management: Fetch 3D levels ONLY for [850, 700] when computing EELR (`MW-38`)
+        # Auxiliary Variable Management: Fetch 3D levels ONLY for [850, 700] when computing EELR
         fetch_vars = list(dict.fromkeys(c_vars))
         needs_physics = has_dem and ("thermodynamic" in method_groups or "hydrostatic" in method_groups)
 
@@ -4801,7 +4887,7 @@ class MasharikiWeatherDataset:
             grid_elev = sampled_continuous[sfc_z_var] / g
             station_elev = xr.DataArray(coords["dem"].values, dims=["station"], coords={"station": coords.index.values})
 
-            # Calculate Dynamic Empirical Lapse Rate (EELR) slicing ONLY level=[850, 700] before .load() (`MW-38`)
+            # Calculate Dynamic Empirical Lapse Rate (EELR) slicing ONLY level=[850, 700] before .load()
             eelr: Optional[xr.DataArray] = None
             t3d_var = next((v for v in ("temperature", "t", "pressure_level_temperature") if v in work_ds.data_vars and "level" in work_ds[v].dims), None)
             z3d_var = next((v for v in ("geopotential", "z") if v in work_ds.data_vars and "level" in work_ds[v].dims), None)
@@ -4826,7 +4912,7 @@ class MasharikiWeatherDataset:
             if eelr is None:
                 eelr = xr.full_like(grid_elev, 0.0065)
 
-            # Snapshot grid-level temperature before thermodynamic correction mutates it (`MW-57`)
+            # Snapshot grid-level temperature before thermodynamic correction mutates it
             temp_col = next(
                 (v for v in sampled_continuous.data_vars if str(v).lower() in temp_aliases_hydrostatic and "level" not in sampled_continuous[v].dims),
                 None,
@@ -4854,7 +4940,7 @@ class MasharikiWeatherDataset:
                         elev_valid, corrected_pres, sampled_continuous[pres_var], keep_attrs=True
                     )
 
-        # Mask out-of-bounds stations explicitly (`MW-28`)
+        # Mask out-of-bounds stations explicitly
         in_domain = self._compute_oob_station_mask(coords, grid_lats, grid_lons, max_dist_deg=max_dist_deg)
         if not bool(np.all(in_domain)):
             in_domain_da = xr.DataArray(in_domain, dims="station", coords={"station": coords.index.values})
@@ -4934,7 +5020,7 @@ class MasharikiWeatherDataset:
         # 4. Fetch patches into memory
         all_patches = ds_vars.isel({lat_dim: lat_da, lon_dim: lon_da}).load()
 
-        # Mask out-of-bounds stations before reduction/unrolling (`MW-28`)
+        # Mask out-of-bounds stations before reduction/unrolling
         in_domain = self._compute_oob_station_mask(coords, grid_lats, grid_lons, max_dist_deg=max_dist_deg)
         if not bool(np.all(in_domain)):
             in_domain_da = xr.DataArray(in_domain, dims="station", coords={"station": stations_coord})
@@ -4981,9 +5067,9 @@ class MasharikiWeatherDataset:
         legacy_missing_mask: bool = False,
     ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
         """
-        Extract gridded weather data for a list of stations with canonical unit harmonization
-        (`MW-02`), pressure-level support (`MW-13`), out-of-bounds masking (`MW-28`),
-        and unified boolean validity masks (`MW-34`, `DEC-036`).
+        Extract gridded weather data for a list of stations with canonical unit harmonization,
+        pressure-level support, out-of-bounds masking,
+        and unified boolean validity masks.
 
         Returns:
             Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
@@ -4995,7 +5081,7 @@ class MasharikiWeatherDataset:
         if legacy_missing_mask:
             warnings.warn(
                 "legacy_missing_mask=True (1=missing integer mask) is deprecated and will be "
-                "removed in 0.4.0; default boolean validity mask uses True=valid, False=missing (DEC-036).",
+                "removed in 0.4.0; default boolean validity mask uses True=valid, False=missing.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -5057,7 +5143,7 @@ class MasharikiWeatherDataset:
         for group in groups:
             yearly_dfs: List[pd.DataFrame] = []
 
-            # Fast-fail: validate that requested variables exist in this group and close peek handle (`MW-38`)
+            # Fast-fail: validate that requested variables exist in this group and close peek handle
             if variables:
                 peek_ds = None
                 for peek_year in target_years:
@@ -5091,13 +5177,13 @@ class MasharikiWeatherDataset:
 
                 try:
                     ds = ds_handle
-                    # Normalize CADS 'pressure_level' -> 'level' (`MW-13`, `MW-34`)
+                    # Normalize CADS 'pressure_level' -> 'level'
                     if "pressure_level" in ds.dims or "pressure_level" in ds.coords:
                         if "level" not in ds.dims and "level" not in ds.coords:
                             ds = ds.rename({"pressure_level": "level"})
 
                     has_time = "time" in ds.dims or "time" in ds.coords
-                    # Validate constraints dynamically passing station bbox (`MW-28`)
+                    # Validate constraints dynamically passing station bbox
                     if has_time:
                         validate_gridded_dataset(
                             ds,
@@ -5110,7 +5196,7 @@ class MasharikiWeatherDataset:
                         if lat_chk is None or lon_chk is None:
                             raise ValueError(f"[{group}] Timeless gridded dataset is missing spatial dimensions.")
 
-                    # Apply direct inclusive temporal constraints (`MW-25`)
+                    # Apply direct inclusive temporal constraints
                     if has_time and (first_date or last_date):
                         f_dt, l_dt = parse_date_bounds(
                             first_date if first_date is not None else ds["time"].values[0],
@@ -5196,7 +5282,7 @@ class MasharikiWeatherDataset:
                         )
                         group_results.append(sampled_patch)
 
-                    # --- Merge, Mask Sentinels (`MW-15`), & Convert to Canonical Units (`MW-02`) ---
+                    # --- Merge, Mask Sentinels, & Convert to Canonical Units ---
                     nuisance_coords = [
                         lat_dim, lon_dim, "latitude", "longitude", "y", "x", "step",
                         "number", "surface", "valid_time", "height",
@@ -5210,12 +5296,20 @@ class MasharikiWeatherDataset:
 
                     merged_yearly_ds = xr.merge(clean_results, compat="override")
 
-                    # Mask unphysical sentinel fill values (e.g. IMERG -9999.9) (`MW-15`)
+                    # Mask unphysical sentinel fill values (e.g. IMERG -9999.9)
                     for dv in list(merged_yearly_ds.data_vars):
                         merged_yearly_ds[dv] = mask_sentinel_values(merged_yearly_ds[dv])
 
-                    # Canonical physical unit conversion (K -> degC, m -> mm, hPa -> Pa, etc.) (`MW-02`)
-                    step_seconds: Optional[float] = 1800.0 if group.lower() == "imerg" else None
+                    # Canonical physical unit conversion (K -> degC, m -> mm, hPa -> Pa, etc.)
+                    step_seconds: Optional[float] = None
+                    if group.lower() == "imerg":
+                        step_seconds = 1800.0
+                        if "time" in merged_yearly_ds.coords and merged_yearly_ds.sizes.get("time", 0) >= 2:
+                            t_vals = pd.DatetimeIndex(merged_yearly_ds["time"].values).sort_values()
+                            diffs = t_vals.to_series().diff().dropna().dt.total_seconds()
+                            pos_diffs = diffs[diffs > 0]
+                            if not pos_diffs.empty:
+                                step_seconds = float(pos_diffs.median())
                     merged_yearly_ds = convert_dataset_units(merged_yearly_ds, step_seconds=step_seconds)
 
                     df = merged_yearly_ds.to_dataframe().reset_index()
@@ -5295,7 +5389,7 @@ class MasharikiWeatherDataset:
                 )
                 pivoted_df = pivoted_df.sort_index(axis=1)
 
-            # Unified boolean validity mask: True = valid, False = missing (`MW-34`, `DEC-036`)
+            # Unified boolean validity mask: True = valid, False = missing
             if legacy_missing_mask:
                 mask_df = pivoted_df.isna().astype(int)
             else:
@@ -5313,7 +5407,7 @@ class MasharikiWeatherDataset:
         lon_slice: Optional[slice] = None,
     ) -> xr.Dataset:
         """
-        Order-aware and ``[0, 360)``-aware spatial selection utility (`MW-28`).
+        Order-aware and ``[0, 360)``-aware spatial selection utility.
 
         Detects ascending vs descending coordinate orientation on ``lat``/``latitude``/``y``
         and ``lon``/``longitude``/``x`` and delegates prime-meridian / ``[0, 360)`` bounding
@@ -5404,7 +5498,7 @@ class MasharikiWeatherDataset:
     def _extract_column_sources(self, full_df: pd.DataFrame) -> pd.DataFrame:
         """
         Record all originating observation source(s) of every ``(station, parameter)`` series
-        without overwriting shared station/parameter provenance (`MW-33`).
+        without overwriting shared station/parameter provenance.
 
         Args:
             full_df: Long-format frame with columns time, station_id, parameters
@@ -5509,11 +5603,10 @@ class MasharikiWeatherDataset:
         last_date: Optional[Union[str, pd.Timestamp]] = None,
         return_mask: bool = False,
         as_numpy: bool = False,
-        split: Optional[Literal["train", "test"]] = None,
         copy: bool = False,
     ) -> Union[ObservationDataFrame, np.ndarray, Tuple[Union[ObservationDataFrame, np.ndarray], Union[ObservationDataFrame, np.ndarray]]]:
         """
-        Return observations restricted to a single registered observation source (`MW-59`).
+        Return observations restricted to a single registered observation source.
 
         Shapes: ``(T, N_stations_source * C_parameters_source)`` as DataFrame, or
         ``(T, N_stations_source, C_parameters_source)`` when ``as_numpy=True``.
@@ -5525,7 +5618,6 @@ class MasharikiWeatherDataset:
             last_date=last_date,
             return_mask=True,
             as_numpy=False,
-            split=split,
             copy=True,
         )
         if not isinstance(obs, pd.DataFrame) or obs.empty:
@@ -5561,12 +5653,11 @@ class MasharikiWeatherDataset:
         last_date: Optional[Union[str, pd.Timestamp]] = None,
         return_mask: bool = False,
         as_numpy: bool = False,
-        split: Optional[Literal["train", "test"]] = None,
         copy: bool = False,
     ) -> Union[ObservationDataFrame, np.ndarray, Tuple[Union[ObservationDataFrame, np.ndarray], Union[ObservationDataFrame, np.ndarray]]]:
         """Get TAHMO station observations only; delegates to ``get_source_observations('tahmo', ...)``."""
         return self.get_source_observations(
-            "tahmo", stations, parameters, first_date, last_date, return_mask, as_numpy, split, copy
+            "tahmo", stations, parameters, first_date, last_date, return_mask, as_numpy, copy
         )
 
     def get_cds_insitu_observations(
@@ -5577,12 +5668,11 @@ class MasharikiWeatherDataset:
         last_date: Optional[Union[str, pd.Timestamp]] = None,
         return_mask: bool = False,
         as_numpy: bool = False,
-        split: Optional[Literal["train", "test"]] = None,
         copy: bool = False,
     ) -> Union[ObservationDataFrame, np.ndarray, Tuple[Union[ObservationDataFrame, np.ndarray], Union[ObservationDataFrame, np.ndarray]]]:
         """Get Copernicus CDS in-situ station observations only; delegates to ``get_source_observations('cds_insitu', ...)``."""
         return self.get_source_observations(
-            "cds_insitu", stations, parameters, first_date, last_date, return_mask, as_numpy, split, copy
+            "cds_insitu", stations, parameters, first_date, last_date, return_mask, as_numpy, copy
         )
 
     def get_ghcn_observations(
@@ -5593,12 +5683,11 @@ class MasharikiWeatherDataset:
         last_date: Optional[Union[str, pd.Timestamp]] = None,
         return_mask: bool = False,
         as_numpy: bool = False,
-        split: Optional[Literal["train", "test"]] = None,
         copy: bool = False,
     ) -> Union[ObservationDataFrame, np.ndarray, Tuple[Union[ObservationDataFrame, np.ndarray], Union[ObservationDataFrame, np.ndarray]]]:
         """Get GHCN station observations only; delegates to ``get_source_observations('ghcn', ...)``."""
         return self.get_source_observations(
-            "ghcn", stations, parameters, first_date, last_date, return_mask, as_numpy, split, copy
+            "ghcn", stations, parameters, first_date, last_date, return_mask, as_numpy, copy
         )
 
     @staticmethod
@@ -5609,8 +5698,8 @@ class MasharikiWeatherDataset:
     ) -> pd.DataFrame:
         """
         Merge per-source observation frames onto a common tz-naive UTC time index with
-        canonical physical unit harmonization (`MW-02`) and optional conservative frequency
-        resampling (`MW-33`).
+        canonical physical unit harmonization and optional conservative frequency
+        resampling.
 
         Mathematical docstring:
             Inputs: ``{name: (T_k, N_k * C_k)}``.
@@ -5686,17 +5775,12 @@ class MasharikiWeatherDataset:
         last_date: Optional[Union[str, pd.Timestamp]] = None,
         return_mask: bool = False,
         as_numpy: bool = False,
-        split: Optional[Literal["train", "test"]] = None,
         copy: bool = False,
     ) -> Union[ObservationDataFrame, np.ndarray, Tuple[Union[ObservationDataFrame, np.ndarray], Union[ObservationDataFrame, np.ndarray]]]:
         """
         Get observation time series and quality masks across stations and parameters.
 
-        Enforces strict temporal split isolation (`MW-25`):
-        - ``split="train"`` selects rows strictly ``< test_set_start`` (without subtracting 1 minute).
-        - ``split="test"`` selects rows ``>= test_set_start``.
-        - Passing ``split`` alongside ``first_date`` or ``last_date`` raises ``ValueError``.
-        - Date-only ``last_date`` strings/dates expand inclusively to ``23:59:59.999999``.
+        Date-only ``last_date`` strings/dates expand inclusively to ``23:59:59.999999``.
         """
         valid_stations = self.validate_stations(stations)
         if not valid_stations:
@@ -5705,12 +5789,6 @@ class MasharikiWeatherDataset:
             return (out_obs, out_mask) if return_mask else out_obs
 
         stations_loc = slice(None) if stations is None else valid_stations
-
-        if split is not None:
-            if split not in ("train", "test"):
-                raise ValueError(f"Invalid split value: {split}. Expected 'train' or 'test'.")
-            if first_date is not None or last_date is not None:
-                raise ValueError("Cannot provide both 'split' and 'first_date' / 'last_date'.")
 
         if not hasattr(self, "observations") or self.observations is None or self.observations.empty:
             out_obs = np.empty((0, 0, 0)) if as_numpy else ObservationDataFrame()
@@ -5721,24 +5799,17 @@ class MasharikiWeatherDataset:
         obs_index = pd.DatetimeIndex(self.observations.index)
         obs_index_naive = obs_index.tz_convert("UTC").tz_localize(None) if obs_index.tz is not None else obs_index
 
-        if split == "train":
-            split_ts = parse_utc_naive(self.test_set_start)
-            row_mask = obs_index_naive < split_ts
-        elif split == "test":
-            split_ts = parse_utc_naive(self.test_set_start)
-            row_mask = obs_index_naive >= split_ts
-        else:
-            row_mask = np.ones(len(obs_index_naive), dtype=bool)
-            if first_date is not None:
-                f_ts = parse_utc_naive(first_date)
-                row_mask &= obs_index_naive >= f_ts
-            if last_date is not None:
-                _, l_ts = parse_date_bounds(
-                    first_date if first_date is not None else last_date,
-                    last_date,
-                    inclusive_date_only=True,
-                )
-                row_mask &= obs_index_naive <= l_ts
+        row_mask = np.ones(len(obs_index_naive), dtype=bool)
+        if first_date is not None:
+            f_ts = parse_utc_naive(first_date)
+            row_mask &= obs_index_naive >= f_ts
+        if last_date is not None:
+            _, l_ts = parse_date_bounds(
+                first_date if first_date is not None else last_date,
+                last_date,
+                inclusive_date_only=True,
+            )
+            row_mask &= obs_index_naive <= l_ts
 
         # Match parameters across canonical, alias, and sensor-qualified names
         if parameters is not None:
@@ -5794,7 +5865,7 @@ class MasharikiWeatherDataset:
     ) -> Dict[str, xr.Dataset]:
         """
         Load gridded datasets for the requested groups and years, optionally caching
-        remote Hugging Face stores locally on disk (`cache_local=True`) (`MW-41`, `MW-59`).
+        remote Hugging Face stores locally on disk (``cache_local=True``).
 
         Args:
             groups: List of gridded group names to load.
@@ -5847,864 +5918,3 @@ class MasharikiWeatherDataset:
         return gridded_dict
 
     VALID_CONSTRAINT_GROUPS = ["chirps", "tamsat"]
-
-
-
-
-
-
-
-def _filter_supported_kwargs(
-    callable_obj: Callable[..., Any],
-    candidate_kwargs: Dict[str, Any],
-    *,
-    exclude: Optional[Set[str]] = None,
-    include_var_keyword: bool = False,
-) -> Dict[str, Any]:
-    """Filter keyword arguments to those accepted by callable_obj's signature."""
-    excluded = exclude or set()
-    filtered = {k: v for k, v in candidate_kwargs.items() if k not in excluded}
-    if hasattr(callable_obj, "assert_called"):
-        return filtered
-    try:
-        sig = inspect.signature(callable_obj)
-    except (TypeError, ValueError):
-        return {}
-    if include_var_keyword:
-        for param in sig.parameters.values():
-            if param.kind == inspect.Parameter.VAR_KEYWORD:
-                return filtered
-    return {k: v for k, v in filtered.items() if k in sig.parameters}
-
-
-def _clip_dataframe_to_date_bounds(
-    df: pd.DataFrame,
-    start_date: Union[str, datetime, date, pd.Timestamp],
-    end_date: Union[str, datetime, date, pd.Timestamp],
-) -> pd.DataFrame:
-    """
-    Clip a returned station observation DataFrame strictly to inclusive
-    ``[s_dt, e_dt_inclusive]`` tz-naive UTC bounds (`MW-03`, `MW-25`).
-    """
-    if df is None or df.empty:
-        return df
-    s_dt, e_dt = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
-    if "time" in df.columns:
-        t_vals = pd.to_datetime(df["time"], utc=True, errors="coerce").dt.tz_convert("UTC").dt.tz_localize(None)
-        mask = (t_vals >= s_dt) & (t_vals <= e_dt)
-        return df.loc[mask].copy()
-    if isinstance(df.index, pd.DatetimeIndex):
-        idx_naive = df.index.tz_convert("UTC").tz_localize(None) if df.index.tz is not None else df.index
-        mask = (idx_naive >= s_dt) & (idx_naive <= e_dt)
-        return df.loc[mask].copy()
-    return df
-
-
-def extract_stations(
-    source: str = "tahmo",
-    start_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-01",
-    end_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-05",
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float]]] = None,
-    variables: Optional[Sequence[str]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    save_parquet: bool = True,
-    api_key: Optional[str] = None,
-    api_secret: Optional[str] = None,
-    show_progress: bool = True,
-    resume: bool = True,
-    overwrite: bool = False,
-    keep_cache: bool = False,
-    dry_run: bool = False,
-    **kwargs: Any,
-) -> Union[pd.DataFrame, Dict[str, Path], ExtractionEstimate]:
-    """
-    Extract in-situ ground station observations across Africa via ``SourceRegistry`` (`MW-60`).
-
-    Key guarantees:
-    - Does not expand explicit ``stations`` requests to ``AFRICA_BBOX`` when ``bbox is None`` (`MW-06`).
-    - Clips returned DataFrames strictly to ``[start_date, end_date]`` (`MW-03`, `MW-25`).
-    - Supports built-in (``tahmo``, ``ghcn``, ``cds_insitu``) and third-party registered
-      station extractors without modifying core dispatchers (`MW-60`).
-    """
-    explicit_stations = kwargs.get("stations") or kwargs.get("station_ids")
-    s_box: Optional[SpatialBoundingBox]
-    if bbox is not None:
-        s_box = parse_spatial_bbox(bbox)
-    elif explicit_stations:
-        # Preserve None when explicit station IDs are supplied (`MW-06`)
-        s_box = None
-    else:
-        s_box = AFRICA_BBOX
-
-    raw_src = str(source).lower().strip()
-    norm_src = _normalize_source_name(raw_src)
-    if not SourceRegistry.has(norm_src) or SourceRegistry.get(norm_src).modality != "station":
-        station_sources = SourceRegistry.list_sources(modality="station")
-        raise ValueError(
-            f"Unsupported station data source: '{source}'. "
-            f"Supported station sources are: {station_sources}."
-        )
-
-    spec = SourceRegistry.get(norm_src)
-
-    if dry_run:
-        return estimate_extraction(
-            source=raw_src,
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            stations=explicit_stations,
-        )
-
-    out_dir = Path(output_dir) if output_dir is not None else (resolve_data_root() / "obs")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    resilience_kwargs: Dict[str, Any] = {
-        "show_progress": show_progress,
-        "resume": resume,
-        "overwrite": overwrite,
-        "keep_cache": keep_cache,
-    }
-
-    extractor_cls = _resolve_live_extractor_class(norm_src)
-
-    if norm_src == "tahmo":
-        max_workers = clamp_max_workers(kwargs.pop("max_workers", None), default=4, source="tahmo")
-        init_resilience = _filter_supported_kwargs(extractor_cls.__init__, resilience_kwargs)
-        init_kwargs = _filter_supported_kwargs(
-            extractor_cls.__init__,
-            kwargs,
-            exclude={"output_dir", "api_key", "api_secret", "max_workers"},
-        )
-        extractor = extractor_cls(
-            output_dir=out_dir,
-            api_key=api_key,
-            api_secret=api_secret,
-            max_workers=max_workers,
-            **init_resilience,
-            **init_kwargs,
-        )
-        extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(
-            extractor.extract,
-            kwargs,
-            exclude={"start_date", "end_date", "bbox", "variables", "save_parquet", "max_workers"},
-        )
-        res = extractor.extract(
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            save_parquet=save_parquet,
-            max_workers=max_workers,
-            **extract_resilience,
-            **extract_kwargs,
-        )
-        if save_parquet:
-            return {str(k): Path(v) for k, v in res.items()}
-        if isinstance(res, pd.DataFrame):
-            return _clip_dataframe_to_date_bounds(res, start_date, end_date)
-        if not res:
-            return pd.DataFrame()
-        dfs = []
-        for code, df_st in res.items():
-            if isinstance(df_st, pd.DataFrame) and not df_st.empty:
-                df_copy = df_st.copy()
-                if "station_id" not in df_copy.columns:
-                    df_copy["station_id"] = code
-                dfs.append(df_copy)
-        combined = pd.concat(dfs, axis=0) if dfs else pd.DataFrame()
-        return _clip_dataframe_to_date_bounds(combined, start_date, end_date)
-
-    if norm_src == "ghcn":
-        res_type = "hourly" if "hour" in raw_src else kwargs.pop("resolution", "daily")
-        max_workers = clamp_max_workers(kwargs.pop("max_workers", None), default=4, source="ghcnd")
-        init_resilience = _filter_supported_kwargs(extractor_cls.__init__, resilience_kwargs)
-        init_workers = _filter_supported_kwargs(extractor_cls.__init__, {"max_workers": max_workers})
-        init_kwargs = _filter_supported_kwargs(
-            extractor_cls.__init__,
-            kwargs,
-            exclude={"output_dir", "resolution", "max_workers"},
-        )
-        extractor = extractor_cls(
-            output_dir=out_dir,
-            resolution=res_type,
-            **init_workers,
-            **init_resilience,
-            **init_kwargs,
-        )
-        extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(
-            extractor.extract,
-            kwargs,
-            exclude={"start_date", "end_date", "bbox", "variables", "save_parquet"},
-        )
-        res = extractor.extract(
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            save_parquet=save_parquet,
-            **extract_resilience,
-            **extract_kwargs,
-        )
-        if save_parquet:
-            if isinstance(res, (str, Path)):
-                return {f"ghcn_{res_type}": Path(res)}
-            if isinstance(res, dict):
-                return {str(k): Path(v) for k, v in res.items()}
-            return {"ghcn": Path(res)}
-        out_df = res if isinstance(res, pd.DataFrame) else pd.read_parquet(res)
-        return _clip_dataframe_to_date_bounds(out_df, start_date, end_date)
-
-    if norm_src == "cds_insitu":
-        init_resilience = _filter_supported_kwargs(extractor_cls.__init__, resilience_kwargs)
-        init_kwargs = _filter_supported_kwargs(
-            extractor_cls.__init__,
-            kwargs,
-            exclude={"output_dir"},
-        )
-        extractor = extractor_cls(output_dir=out_dir, **init_resilience, **init_kwargs)
-        extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(
-            extractor.extract,
-            kwargs,
-            exclude={"start_date", "end_date", "bbox", "variables"},
-        )
-        paths = extractor.extract(
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box if s_box is not None else AFRICA_BBOX,
-            variables=variables,
-            **extract_resilience,
-            **extract_kwargs,
-        )
-        if save_parquet:
-            return {f"cds_insitu_{Path(p).stem}": Path(p) for p in paths}
-        dfs = [pd.read_parquet(p) for p in paths if Path(p).exists()]
-        combined = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
-        return _clip_dataframe_to_date_bounds(combined, start_date, end_date)
-
-    # Generic plugin station extractor dispatch (`MW-60`)
-    init_candidates = dict(kwargs)
-    init_candidates["output_dir"] = out_dir
-    if api_key is not None:
-        init_candidates["api_key"] = api_key
-    if api_secret is not None:
-        init_candidates["api_secret"] = api_secret
-    init_candidates.update(resilience_kwargs)
-    init_kwargs = _filter_supported_kwargs(extractor_cls.__init__, init_candidates, include_var_keyword=True)
-    extractor = extractor_cls(**init_kwargs)
-
-    extract_candidates = dict(kwargs)
-    extract_candidates.update({
-        "start_date": start_date,
-        "end_date": end_date,
-        "bbox": s_box,
-        "variables": variables,
-        "save_parquet": save_parquet,
-    })
-    extract_candidates.update(resilience_kwargs)
-    extract_kwargs = _filter_supported_kwargs(extractor.extract, extract_candidates, include_var_keyword=True)
-    res = extractor.extract(**extract_kwargs)
-    if save_parquet:
-        if isinstance(res, dict):
-            return {str(k): Path(v) for k, v in res.items()}
-        if isinstance(res, (list, tuple)):
-            return {f"{spec.name}_{Path(p).stem}": Path(p) for p in res}
-        if isinstance(res, (str, Path)):
-            return {spec.name: Path(res)}
-        return res
-    if isinstance(res, pd.DataFrame):
-        return _clip_dataframe_to_date_bounds(res, start_date, end_date)
-    if isinstance(res, (str, Path)) and Path(res).exists():
-        return _clip_dataframe_to_date_bounds(pd.read_parquet(res), start_date, end_date)
-    return res
-
-
-def pull_station_data(
-    source: str = "tahmo",
-    start_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-01",
-    end_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-05",
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float]]] = None,
-    variables: Optional[Sequence[str]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    save_parquet: bool = True,
-    api_key: Optional[str] = None,
-    api_secret: Optional[str] = None,
-    **kwargs: Any,
-) -> Union[pd.DataFrame, Dict[str, Path], ExtractionEstimate]:
-    """
-    Deprecated 1-release shim (`DEC-032`, `MW-59`). Use ``extract_stations(...)`` instead.
-    Slated for removal in release ``0.4.0``.
-    """
-    warnings.warn(
-        "pull_station_data() is deprecated and will be removed in 0.4.0; "
-        "use extract_stations() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return extract_stations(
-        source=source,
-        start_date=start_date,
-        end_date=end_date,
-        bbox=bbox,
-        variables=variables,
-        output_dir=output_dir,
-        save_parquet=save_parquet,
-        api_key=api_key,
-        api_secret=api_secret,
-        **kwargs,
-    )
-
-
-def extract_gridded(
-    source: str = "era5",
-    start_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-01",
-    end_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-05",
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float]]] = None,
-    variables: Optional[Sequence[str]] = None,
-    levels: Optional[Sequence[int]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    save_zarr: bool = True,
-    use_legacy: Optional[bool] = None,
-    use_cds_arco: Optional[bool] = None,
-    use_google_arco: Optional[bool] = None,
-    data_format: str = "netcdf4",
-    use_arco: Optional[bool] = None,
-    force_cds: Optional[bool] = None,
-    chunk_days: int = 5,
-    chunking: Optional[str] = None,
-    stream: Optional[str] = None,
-    cds_key: Optional[str] = None,
-    cds_url: Optional[str] = None,
-    cds_arco_url: Optional[str] = None,
-    username: Optional[str] = None,
-    password: Optional[str] = None,
-    show_progress: bool = True,
-    resume: bool = True,
-    overwrite: bool = False,
-    keep_cache: bool = False,
-    dry_run: bool = False,
-    **kwargs: Any,
-) -> Union[xr.Dataset, Path, List[Path], ExtractionEstimate]:
-    """
-    Extract gridded atmospheric reanalysis, satellite, and numerical model fields via
-    ``SourceRegistry`` (`MW-18`, `MW-26`, `MW-38`, `MW-41`, `MW-60`).
-
-    Returns:
-        ``xr.Dataset`` if ``save_zarr=False``, ``Path`` (or ``List[Path]`` for multi-year
-        stores) if ``save_zarr=True``, or ``ExtractionEstimate`` if ``dry_run=True``.
-    """
-    s_box: SpatialBoundingBox = AFRICA_BBOX
-    if bbox is not None:
-        parsed = parse_spatial_bbox(bbox)
-        if parsed is not None:
-            s_box = parsed
-
-    raw_src = str(source).lower().strip()
-    norm_src = _normalize_source_name(raw_src)
-    _validate_source_parameters(source=source, variables=variables, stacklevel=2)
-
-    if not SourceRegistry.has(norm_src) or SourceRegistry.get(norm_src).modality not in ("gridded", "point"):
-        gridded_sources = SourceRegistry.list_sources(modality="gridded") + SourceRegistry.list_sources(modality="point")
-        raise ValueError(
-            f"Unsupported gridded source: '{source}'. "
-            f"Supported gridded/point sources include: {gridded_sources}."
-        )
-
-    spec = SourceRegistry.get(norm_src)
-
-    # Resolve prefer_arco without silently discarding kwargs['prefer_arco'] (`MW-18`)
-    prefer_arco = use_arco if use_arco is not None else kwargs.pop("prefer_arco", None)
-
-    if dry_run:
-        effective_dry_arco = (
-            prefer_arco
-            if prefer_arco is not None
-            else (use_cds_arco if use_cds_arco is not None else use_google_arco)
-        )
-        return estimate_extraction(
-            source=raw_src,
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            levels=levels,
-            chunk_days=chunk_days,
-            use_arco=effective_dry_arco,
-        )
-
-    out_dir = Path(output_dir) if output_dir is not None else (resolve_data_root() / "gridded")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    resilience_kwargs: Dict[str, Any] = {
-        "show_progress": show_progress,
-        "resume": resume,
-        "overwrite": overwrite,
-        "keep_cache": keep_cache,
-    }
-
-    extractor_cls = _resolve_live_extractor_class(norm_src)
-
-    if norm_src == "era5":
-        init_resilience = _filter_supported_kwargs(extractor_cls.__init__, resilience_kwargs)
-        init_kwargs = _filter_supported_kwargs(
-            extractor_cls.__init__,
-            kwargs,
-            exclude={
-                "output_dir",
-                "use_legacy",
-                "use_cds_arco",
-                "use_google_arco",
-                "data_format",
-                "prefer_arco",
-                "force_cds",
-                "cds_key",
-                "cds_url",
-                "cds_arco_url",
-                "chunking",
-                "stream",
-            },
-        )
-        extractor = extractor_cls(
-            output_dir=out_dir,
-            use_legacy=use_legacy,
-            use_cds_arco=use_cds_arco,
-            use_google_arco=use_google_arco,
-            data_format=data_format,
-            prefer_arco=prefer_arco,
-            force_cds=force_cds,
-            cds_key=cds_key,
-            cds_url=cds_url,
-            cds_arco_url=cds_arco_url,
-            chunking=kwargs.get("chunking", chunking),
-            stream=kwargs.get("stream", stream),
-            **init_resilience,
-            **init_kwargs,
-        )
-        extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(
-            extractor.extract,
-            kwargs,
-            exclude={
-                "start_date",
-                "end_date",
-                "bbox",
-                "variables",
-                "levels",
-                "save_zarr",
-                "use_legacy",
-                "use_cds_arco",
-                "use_google_arco",
-                "data_format",
-                "force_cds",
-                "prefer_arco",
-                "chunk_days",
-                "chunking",
-                "stream",
-                "cds_key",
-                "cds_url",
-                "cds_arco_url",
-            },
-        )
-        res = extractor.extract(
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            levels=levels,
-            save_zarr=save_zarr,
-            use_legacy=use_legacy,
-            use_cds_arco=use_cds_arco,
-            use_google_arco=use_google_arco,
-            data_format=data_format,
-            force_cds=force_cds,
-            prefer_arco=prefer_arco,
-            chunk_days=chunk_days,
-            chunking=kwargs.get("chunking", chunking),
-            stream=kwargs.get("stream", stream),
-            cds_key=cds_key,
-            cds_url=cds_url,
-            cds_arco_url=cds_arco_url,
-            **extract_resilience,
-            **extract_kwargs,
-        )
-        if isinstance(res, list):
-            return [Path(p) for p in res]
-        return Path(res) if isinstance(res, (str, Path)) else res
-
-    if norm_src == "imerg":
-        init_resilience = _filter_supported_kwargs(extractor_cls.__init__, resilience_kwargs)
-        init_kwargs = _filter_supported_kwargs(
-            extractor_cls.__init__,
-            kwargs,
-            exclude={"output_dir", "username", "password"},
-        )
-        extractor = extractor_cls(
-            output_dir=out_dir,
-            username=username,
-            password=password,
-            **init_resilience,
-            **init_kwargs,
-        )
-        extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(
-            extractor.extract,
-            kwargs,
-            exclude={"start_date", "end_date", "bbox", "variables", "convert_to_zarr", "username", "password"},
-        )
-        res = extractor.extract(
-            start_date=start_date,
-            end_date=end_date,
-            bbox=s_box,
-            variables=variables,
-            convert_to_zarr=save_zarr,
-            username=username,
-            password=password,
-            **extract_resilience,
-            **extract_kwargs,
-        )
-        # Check res.ok on IMERGResult (`MW-41`)
-        if hasattr(res, "ok") and res.ok is False:
-            failed_detail = getattr(res, "failed_months", None) or getattr(res, "errors", None) or "unknown error"
-            raise RuntimeError(f"IMERG extraction failed (res.ok=False): {failed_detail}")
-        if save_zarr:
-            stores = list(getattr(res, "zarr_stores", None) or [])
-            if len(stores) > 1:
-                return [Path(p) for p in stores]
-            if len(stores) == 1:
-                return Path(stores[0])
-            return Path(res.zarr_dir or out_dir)
-        return res.open()
-
-    # Generic registered gridded or point extractor dispatch via SourceRegistry (`MW-60`)
-    init_candidates: Dict[str, Any] = dict(kwargs)
-    init_candidates["output_dir"] = out_dir
-    if "cache_dir" not in init_candidates:
-        init_candidates["cache_dir"] = out_dir / "cache"
-    init_candidates.update(resilience_kwargs)
-    init_kwargs = _filter_supported_kwargs(extractor_cls.__init__, init_candidates, include_var_keyword=True)
-    extractor = extractor_cls(**init_kwargs)
-
-    # Third-party gridded extractor returning xr.Dataset or Path directly
-    if spec.modality == "gridded":
-        extract_candidates: Dict[str, Any] = dict(kwargs)
-        extract_candidates.update({
-            "start_date": start_date,
-            "end_date": end_date,
-            "bbox": s_box,
-            "variables": variables,
-            "levels": levels,
-            "save_zarr": save_zarr,
-        })
-        extract_candidates.update(resilience_kwargs)
-        extract_kwargs = _filter_supported_kwargs(extractor.extract, extract_candidates, include_var_keyword=True)
-        res = extractor.extract(**extract_kwargs)
-        if isinstance(res, list):
-            return [Path(p) for p in res]
-        return Path(res) if isinstance(res, (str, Path)) else res
-
-    # Point-query auxiliary reanalysis/satellite extractor -> xr.Dataset or yearly Zarr stores
-    extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
-    extract_kwargs = _filter_supported_kwargs(
-        extractor.extract,
-        kwargs,
-        exclude={"start_date", "end_date", "bbox", "variables", "save_parquet"},
-        include_var_keyword=True,
-    )
-
-    def _fetch_ds(s_arg: Any, e_arg: Any) -> xr.Dataset:
-        call_kw: Dict[str, Any] = {
-            "start_date": s_arg,
-            "end_date": e_arg,
-            "bbox": s_box,
-            "variables": variables,
-            "save_parquet": False,
-        }
-        call_kw.update(extract_resilience)
-        call_kw.update(extract_kwargs)
-        filtered_call = _filter_supported_kwargs(extractor.extract, call_kw, include_var_keyword=True)
-        df_or_path = extractor.extract(**filtered_call)
-        if isinstance(df_or_path, xr.Dataset):
-            return df_or_path
-        df_out = df_or_path if isinstance(df_or_path, pd.DataFrame) else pd.read_parquet(df_or_path)
-        if isinstance(df_out.columns, pd.MultiIndex):
-            df_out = df_out.copy()
-            df_out.columns = ["_".join(str(x) for x in c) for c in df_out.columns]
-        return df_out.to_xarray()
-
-    if not save_zarr:
-        return _fetch_ds(start_date, end_date)
-
-    # Normalize caller timestamps to tz-naive UTC before comparing against Zarr coverage (`MW-26`)
-    s_ts, e_ts = parse_date_bounds(start_date, end_date, inclusive_date_only=True)
-    created_zarrs: List[Path] = []
-    for yr in range(s_ts.year, e_ts.year + 1):
-        y_start = max(s_ts, pd.Timestamp(f"{yr}-01-01 00:00:00"))
-        y_end = min(e_ts, pd.Timestamp(f"{yr}-12-31 23:59:59.999999"))
-        zarr_path = out_dir / f"{yr}.zarr"
-        windows_to_fetch: List[Tuple[pd.Timestamp, pd.Timestamp]] = [(y_start, y_end)]
-        append_existing = False
-
-        if resume and not overwrite:
-            cov = inspect_zarr_coverage(zarr_path)
-            if cov is not None:
-                ex_min, ex_max, ex_vars, _ = cov
-                vars_ok = variables is None or all(str(v) in ex_vars for v in variables)
-                if vars_ok:
-                    deltas, needs_rebuild = compute_missing_zarr_windows(y_start, y_end, ex_min, ex_max)
-                    if not needs_rebuild and not deltas:
-                        created_zarrs.append(zarr_path)
-                        continue
-                    if not needs_rebuild and deltas:
-                        windows_to_fetch = list(deltas)
-                        append_existing = True
-
-        for w_start, w_end in windows_to_fetch:
-            ds_yr = _fetch_ds(w_start, w_end)
-            if append_existing and zarr_path.exists():
-                append_to_zarr(ds_yr, zarr_path, append_dim="time")
-            else:
-                atomic_write_zarr(ds_yr, zarr_path, zarr_format=3, consolidated=False)
-                append_existing = True
-        created_zarrs.append(zarr_path)
-
-    if len(created_zarrs) > 1:
-        return created_zarrs
-    return created_zarrs[0] if created_zarrs else out_dir / f"{s_ts.year}.zarr"
-
-
-def pull_gridded_data(
-    source: str = "era5",
-    start_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-01",
-    end_date: Union[str, datetime, date, pd.Timestamp] = "2023-01-05",
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float]]] = None,
-    variables: Optional[Sequence[str]] = None,
-    levels: Optional[Sequence[int]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    save_zarr: bool = True,
-    use_legacy: Optional[bool] = None,
-    use_cds_arco: Optional[bool] = None,
-    use_google_arco: Optional[bool] = None,
-    data_format: str = "netcdf4",
-    use_arco: Optional[bool] = None,
-    force_cds: Optional[bool] = None,
-    chunk_days: int = 5,
-    chunking: Optional[str] = None,
-    stream: Optional[str] = None,
-    cds_key: Optional[str] = None,
-    cds_url: Optional[str] = None,
-    cds_arco_url: Optional[str] = None,
-    username: Optional[str] = None,
-    password: Optional[str] = None,
-    **kwargs: Any,
-) -> Union[xr.Dataset, Path, List[Path], ExtractionEstimate]:
-    """
-    Deprecated 1-release shim (`DEC-032`, `MW-59`). Use ``extract_gridded(...)`` instead.
-    Slated for removal in release ``0.4.0``.
-    """
-    warnings.warn(
-        "pull_gridded_data() is deprecated and will be removed in 0.4.0; "
-        "use extract_gridded() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return extract_gridded(
-        source=source,
-        start_date=start_date,
-        end_date=end_date,
-        bbox=bbox,
-        variables=variables,
-        levels=levels,
-        output_dir=output_dir,
-        save_zarr=save_zarr,
-        use_legacy=use_legacy,
-        use_cds_arco=use_cds_arco,
-        use_google_arco=use_google_arco,
-        data_format=data_format,
-        use_arco=use_arco,
-        force_cds=force_cds,
-        chunk_days=chunk_days,
-        chunking=chunking,
-        stream=stream,
-        cds_key=cds_key,
-        cds_url=cds_url,
-        cds_arco_url=cds_arco_url,
-        username=username,
-        password=password,
-        **kwargs,
-    )
-
-
-def pull_weather_data(
-    start_date: Union[str, datetime, pd.Timestamp],
-    end_date: Union[str, datetime, pd.Timestamp],
-    bbox: Optional[Union[SpatialBoundingBox, Sequence[float]]] = None,
-    station_source: Optional[Union[str, Sequence[str]]] = None,
-    gridded_source: Optional[Union[str, Sequence[str]]] = None,
-    station_variables: Optional[Sequence[str]] = None,
-    gridded_variables: Optional[Sequence[str]] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    concurrent_sources: bool = False,
-    **kwargs: Any,
-) -> Dict[str, Any]:
-    """
-    Unified master entrypoint to pull multi-source meteorological observations and
-    gridded atmospheric fields across Africa in a single function call.
-
-    Delegates directly to canonical ``extract_stations`` and ``extract_gridded`` (`MW-59`).
-    """
-    root_p = resolve_data_root(output_dir)
-    obs_root = root_p / "obs"
-    gridded_root = root_p / "gridded"
-    target_bbox = parse_spatial_bbox(bbox) if bbox is not None else AFRICA_BBOX
-
-    save_parquet_val = kwargs.pop("save_parquet", True)
-    save_zarr_val = kwargs.pop("save_zarr", True)
-
-    st_sources: List[str] = (
-        ([station_source] if isinstance(station_source, str) else list(station_source))
-        if station_source is not None
-        else []
-    )
-    gr_sources: List[str] = (
-        ([gridded_source] if isinstance(gridded_source, str) else list(gridded_source))
-        if gridded_source is not None
-        else []
-    )
-    total_sources = len(st_sources) + len(gr_sources)
-    if total_sources == 0:
-        raise ValueError("At least one of 'station_source' or 'gridded_source' must be specified.")
-
-    station_results: Dict[str, Any] = {}
-    gridded_results: Dict[str, Any] = {}
-
-    if concurrent_sources and total_sources > 1:
-        outer_workers, per_source_workers = allocate_worker_budget(
-            total_sources,
-            kwargs.get("max_workers"),
-        )
-        task_kwargs = dict(kwargs)
-        req_mw = task_kwargs.get("max_workers")
-        if req_mw is not None:
-            task_kwargs["max_workers"] = min(max(1, int(req_mw)), per_source_workers)
-        else:
-            task_kwargs["max_workers"] = per_source_workers
-
-        def _run_station(st_src: str) -> Any:
-            st_out = obs_root / _normalize_source_name(st_src)
-            return extract_stations(
-                source=st_src,
-                start_date=start_date,
-                end_date=end_date,
-                bbox=target_bbox,
-                variables=station_variables,
-                output_dir=st_out,
-                save_parquet=save_parquet_val,
-                **task_kwargs,
-            )
-
-        def _run_gridded(gr_src: str) -> Any:
-            gr_out = gridded_root / _normalize_source_name(gr_src)
-            return extract_gridded(
-                source=gr_src,
-                start_date=start_date,
-                end_date=end_date,
-                bbox=target_bbox,
-                variables=gridded_variables,
-                output_dir=gr_out,
-                save_zarr=save_zarr_val,
-                **task_kwargs,
-            )
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=outer_workers) as executor:
-            future_map: Dict[concurrent.futures.Future[Any], Tuple[str, str]] = {}
-            for st_src in st_sources:
-                fut = executor.submit(_run_station, st_src)
-                future_map[fut] = ("station", st_src)
-            for gr_src in gr_sources:
-                fut = executor.submit(_run_gridded, gr_src)
-                future_map[fut] = ("gridded", gr_src)
-
-            for fut in concurrent.futures.as_completed(future_map):
-                kind, src_name = future_map[fut]
-                try:
-                    res_val = fut.result()
-                except Exception as e:
-                    logger.error("Failed pulling %s data from %s: %s", kind, src_name, e)
-                    res_val = None
-                if kind == "station":
-                    station_results[src_name] = res_val
-                else:
-                    gridded_results[src_name] = res_val
-    else:
-        for st_src in st_sources:
-            st_out = obs_root / _normalize_source_name(st_src)
-            try:
-                st_data = extract_stations(
-                    source=st_src,
-                    start_date=start_date,
-                    end_date=end_date,
-                    bbox=target_bbox,
-                    variables=station_variables,
-                    output_dir=st_out,
-                    save_parquet=save_parquet_val,
-                    **kwargs,
-                )
-                station_results[st_src] = st_data
-            except Exception as e:
-                logger.error("Failed pulling station data from %s: %s", st_src, e)
-                station_results[st_src] = None
-            finally:
-                gc.collect()
-
-        for gr_src in gr_sources:
-            gr_out = gridded_root / _normalize_source_name(gr_src)
-            try:
-                gr_data = extract_gridded(
-                    source=gr_src,
-                    start_date=start_date,
-                    end_date=end_date,
-                    bbox=target_bbox,
-                    variables=gridded_variables,
-                    output_dir=gr_out,
-                    save_zarr=save_zarr_val,
-                    **kwargs,
-                )
-                gridded_results[gr_src] = gr_data
-            except Exception as e:
-                logger.error("Failed pulling gridded data from %s: %s", gr_src, e)
-                gridded_results[gr_src] = None
-            finally:
-                gc.collect()
-
-    # Instantiate MasharikiWeatherDataset locally
-    ds_inst: Optional[MasharikiWeatherDataset] = None
-    try:
-        active_sources = [s for s, res in station_results.items() if res is not None]
-        if not active_sources and station_source:
-            active_sources = [station_source] if isinstance(station_source, str) else list(station_source)
-        ds_inst = MasharikiWeatherDataset(
-            root_dir=str(root_p),
-            source_obs=active_sources or ["tahmo"],
-            use_hf=False,
-        )
-    except Exception as e:
-        logger.debug("Automatic MasharikiWeatherDataset initialization skipped: %s", e)
-
-    stations_out = (
-        station_results
-        if (isinstance(station_source, (list, tuple)) or not station_source)
-        else station_results.get(station_source, station_results)
-    )
-    gridded_out = (
-        gridded_results
-        if (isinstance(gridded_source, (list, tuple)) or not gridded_source)
-        else gridded_results.get(gridded_source, gridded_results)
-    )
-
-    return {
-        "stations": stations_out,
-        "gridded": gridded_out,
-        "dataset": ds_inst,
-    }

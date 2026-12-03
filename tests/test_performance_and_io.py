@@ -1,5 +1,5 @@
 """
-Performance, Lazy IO, EELR Pressure-Level Slicing, and Handle-Closure Tests (`MW-38`).
+Performance, Lazy IO, EELR Pressure-Level Slicing, and Handle-Closure Tests.
 
 Verifies:
 1. Zarr stores open lazily with `chunks={}` (dask-backed lazy arrays) in both
@@ -107,7 +107,7 @@ def test_lazy_zarr_open_parquet_metadata_and_eelr_level_slicing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify MW-38 end-to-end IO & memory efficiency contracts:
+    Verify end-to-end IO & memory efficiency contracts:
     1. Zarr opens lazily with `chunks={}` (dask-backed arrays) in Dataset and ZarrGriddedIOManager.
     2. ParquetStationIOManager.handle_output inspects Path outputs via pyarrow.parquet.read_metadata
        without full pd.read_parquet or pq.read_table reload.
@@ -282,9 +282,11 @@ def test_lazy_zarr_open_parquet_metadata_and_eelr_level_slicing(
                 if item.is_file():
                     zf.write(item, arcname=str(item.relative_to(small_zarr)))
 
+        import zarr.storage
+
         zarr_close_events = 0
-        mapper_fs_close_events = 0
-        orig_get_mapper = fsspec.get_mapper
+        zip_store_close_events = 0
+        real_zip_store = zarr.storage.ZipStore
 
         def _tracked_open_zarr(*args: Any, **kwargs: Any) -> xr.Dataset:
             opened = orig_open_zarr(*args, **kwargs)
@@ -299,39 +301,37 @@ def test_lazy_zarr_open_parquet_metadata_and_eelr_level_slicing(
             opened.set_close(_count_zarr_close)
             return opened
 
-        def _tracked_get_mapper(*args: Any, **kwargs: Any) -> Any:
-            mapper = orig_get_mapper(*args, **kwargs)
-            fs_obj = getattr(mapper, "fs", None)
-            if fs_obj is not None and hasattr(fs_obj, "close"):
-                orig_fs_close = fs_obj.close
+        def _tracked_zip_store(*args: Any, **kwargs: Any) -> Any:
+            store = real_zip_store(*args, **kwargs)
+            orig_store_close = store.close
 
-                def _count_fs_close() -> Any:
-                    nonlocal mapper_fs_close_events
-                    mapper_fs_close_events += 1
-                    return orig_fs_close()
+            def _count_store_close() -> Any:
+                nonlocal zip_store_close_events
+                zip_store_close_events += 1
+                return orig_store_close()
 
-                fs_obj.close = _count_fs_close
-            return mapper
+            store.close = _count_store_close  # type: ignore[method-assign]
+            return store
 
-        # 4a. Lazy zipped Zarr closes underlying zarr + fsspec zip fs on .close()
+        # 4a. Lazy zipped Zarr closes underlying zarr + native ZipStore on .close()
         with patch("masharikiweather.dataset.xr.open_zarr", side_effect=_tracked_open_zarr), \
-             patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=_tracked_get_mapper):
+             patch("zarr.storage.ZipStore", side_effect=_tracked_zip_store):
             zipped_lazy = ds_obj._open_zipped_zarr(str(zip_path), lazy=True)
             assert zipped_lazy is not None
             assert zarr_close_events == 0
             zipped_lazy.close()
         assert zarr_close_events == 1
-        assert mapper_fs_close_events >= 1
+        assert zip_store_close_events >= 1
 
         # 4b. Eager zipped Zarr (lazy=False) auto-closes handle before returning in-memory Dataset
         zarr_close_events = 0
-        mapper_fs_close_events = 0
+        zip_store_close_events = 0
         with patch("masharikiweather.dataset.xr.open_zarr", side_effect=_tracked_open_zarr), \
-             patch("masharikiweather.dataset.fsspec.get_mapper", side_effect=_tracked_get_mapper):
+             patch("zarr.storage.ZipStore", side_effect=_tracked_zip_store):
             zipped_eager = ds_obj._open_zipped_zarr(str(zip_path), lazy=False)
             assert zipped_eager is not None
             assert zarr_close_events == 1
-            assert mapper_fs_close_events >= 1
+            assert zip_store_close_events >= 1
 
         # 4c. Multi-file NetCDF4 open_era5_netcdf closes every opened NetCDF4 handle on .close()
         nc_files: List[Path] = []

@@ -1,5 +1,5 @@
 """
-Deprecated Reanalysis Extraction Shim for MasharikiWeather (DEC-032).
+Deprecated Reanalysis Extraction Shim for MasharikiWeather.
 
 Retained for one release cycle as a thin ``DeprecationWarning`` shim delegating
 to ``SourceRegistry.create_extractor(source)`` and canonical ``.extract(...)``
@@ -34,7 +34,7 @@ class ReanalysisExtractor(BaseExtractor):
     Deprecated unified reanalysis extraction shim across CAMS, MERRA-2, and Open-Meteo.
 
     Delegates directly to ``SourceRegistry.create_extractor(source)`` and
-    ``.extract(...)``. Scheduled for removal in MasharikiWeather 0.4.0 (DEC-032).
+    ``.extract(...)``. Scheduled for removal in MasharikiWeather 0.4.0.
     """
 
     def __init__(
@@ -43,7 +43,7 @@ class ReanalysisExtractor(BaseExtractor):
         source: str = "open_meteo",
     ) -> None:
         warnings.warn(
-            "ReanalysisExtractor is deprecated and scheduled for removal in 0.4.0 (DEC-032). "
+            "ReanalysisExtractor is deprecated and scheduled for removal in 0.4.0. "
             "Use SourceRegistry.create_extractor(source) or instantiate CAMS, MERRA2, or OpenMeteo directly.",
             DeprecationWarning,
             stacklevel=2,

@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __author__ = "Teofilo Ligawa, Samuel Mbugua, James Muiru, Hilda Muthoni, Ciira wa Maina"
 __authors__ = [
     "Teofilo Ligawa",
@@ -40,11 +40,11 @@ __all__ = [
 _LAZY_IMPORTS: Dict[str, Tuple[str, Optional[str]]] = {
     "extract": (".extract", None),
     "MasharikiWeatherDataset": (".dataset", "MasharikiWeatherDataset"),
-    "extract_stations": (".dataset", "extract_stations"),
-    "extract_gridded": (".dataset", "extract_gridded"),
-    "pull_station_data": (".dataset", "pull_station_data"),
-    "pull_gridded_data": (".dataset", "pull_gridded_data"),
-    "pull_weather_data": (".dataset", "pull_weather_data"),
+    "extract_stations": (".extract.pipelines", "extract_stations"),
+    "extract_gridded": (".extract.pipelines", "extract_gridded"),
+    "pull_station_data": (".extract.pipelines", "pull_station_data"),
+    "pull_gridded_data": (".extract.pipelines", "pull_gridded_data"),
+    "pull_weather_data": (".extract.pipelines", "pull_weather_data"),
     "AFRICA_BBOX": (".dataset", "AFRICA_BBOX"),
     "EAST_AFRICA_BBOX": (".dataset", "EAST_AFRICA_BBOX"),
     "EASTERN_AFRICA_BBOX": (".dataset", "EASTERN_AFRICA_BBOX"),

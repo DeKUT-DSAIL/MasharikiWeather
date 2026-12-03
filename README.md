@@ -49,20 +49,13 @@ python -m venv .venv
 source .venv/bin/activate
 ```
 
-Install the core package (Python 3.11+):
+Install the package (Python 3.11+):
 
 ```bash
 pip install masharikiweather
 ```
 
-Optional feature groups keep bare `import masharikiweather` isolated from heavy dependencies:
-
-```bash
-pip install "masharikiweather[extract]"        # CDS API, NASA Earthdata, NetCDF4/HDF5
-pip install "masharikiweather[arco]"           # Google Cloud ARCO & ECMWF CADL ARCO streaming
-pip install "masharikiweather[orchestration]"  # Dagster software-defined assets, checks & sensors
-pip install "masharikiweather[ml]"             # PyTorch & PyTorch Geometric graph loaders
-```
+This installs the complete data extraction, cloud ARCO streaming, Dagster orchestration, and Dask rechunking stack while keeping top-level imports lazy. Machine learning frameworks (such as PyTorch, PyTorch Geometric, TensorFlow, and JAX) are intentionally excluded so you can install the framework and hardware build (CPU or CUDA) required for your environment separately.
 
 ### Authentication (Bring Your Own Key)
 
@@ -76,14 +69,14 @@ If reading from online Hugging Face stores, you can authenticate via the CLI (`h
 
 ### Data Extraction
 
-Before initializing `MasharikiWeatherDataset`, extract station observations and gridded fields to local storage (`./mashariki-data`). You do not need to know station codes in advance; extractors discover stations automatically within a `SpatialBoundingBox` (canonical sequence order `[lat_min, lon_min, lat_max, lon_max]` or presets such as `EAST_AFRICA_BBOX`, `KENYA_BBOX`, and `AFRICA_BBOX`). Legacy CDS ERA5 downloads default to `data_format="netcdf4"`, and harmonized datasets standardize units to `degC`, `mm`, and `Pa`.
+Before initializing `MasharikiWeatherDataset`, extract station observations and gridded fields to local storage (`./mashariki-data` by default, or set via `output_dir`/`root` or `MASHARIKI_DATA_DIR`). You do not need to know station codes in advance; extractors discover stations automatically within a `SpatialBoundingBox` (order `[lat_min, lon_min, lat_max, lon_max]` or presets such as `EAST_AFRICA_BBOX`, `KENYA_BBOX`, and `AFRICA_BBOX`). Legacy CDS ERA5 downloads default to `data_format="netcdf4"`, `TAHMOExtractor` extracts at TAHMO's native 5-minute resolution (`dataset="controlled"` by default, or `"raw"`), and harmonized datasets standardize units to `degC`, `mm`, `Pa`, and `%`.
 
 ```python
 from masharikiweather import extract_gridded, extract_stations
 from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX, SpatialBoundingBox
 from masharikiweather.extract.apis.tahmo import TAHMOExtractor
 
-# Option A: Canonical top-level station and gridded extraction
+# Option A: Standard station and gridded extraction
 extract_stations(
     source="tahmo",
     start_date="2023-01-01",
@@ -104,26 +97,26 @@ extract_gridded(
 )
 
 # Option B: Direct TAHMO extraction with concurrent workers
-# Writes semi-wide yearly Parquet ({year}.parquet) by default and optional ordinal-slot Zarr
+# Writes yearly semi-wide Parquet ({year}.parquet) by default and optional Zarr
 tahmo = TAHMOExtractor(output_dir="./mashariki-data/obs/tahmo")
 tahmo.extract(
     start_date="2023-01-01",
     end_date="2023-06-30",
     bbox=EAST_AFRICA_BBOX,
     save_parquet=True,   # writes ./mashariki-data/obs/tahmo/2023.parquet
-    save_zarr=False,     # set True to also write an ordinal-slot Zarr store
+    save_zarr=False,     # set True to also write a station Zarr store
     generate_metadata=True,
 )
 ```
 
-Extraction populates `./mashariki-data/obs/{source}/{year}.parquet`, `./mashariki-data/gridded/{source}/`, and `./mashariki-data/obs/{source}/metadata/{installation,parameters}.parquet`, which `MasharikiWeatherDataset` loads directly.
+Extraction writes `./mashariki-data/obs/{source}/{year}.parquet`, `./mashariki-data/gridded/{source}/`, and `./mashariki-data/obs/{source}/metadata/{installation,parameters}.parquet`, which `MasharikiWeatherDataset` loads directly.
 
 ### Quickstart
 
 ```python
 from masharikiweather import MasharikiWeatherDataset
 
-# 1. Initialize dataset with local storage and physical temporal frequency
+# 1. Initialize dataset from local storage at hourly resolution
 dataset = MasharikiWeatherDataset(
     root="./mashariki-data",
     source_obs=["tahmo", "ghcn"],
@@ -132,7 +125,7 @@ dataset = MasharikiWeatherDataset(
     aggregation_methods={"total_precipitation": "sum", "2m_temperature": "mean"},
 )
 
-# 2. Retrieve separated observation strands with boolean mask_df (True=valid, False=missing)
+# 2. Retrieve station observation tables with boolean validity mask (True=valid, False=missing)
 df_tahmo, mask_tahmo = dataset.get_source_observations(
     source="tahmo",
     stations=["TA00001", "TA00016"],
@@ -148,10 +141,10 @@ df_ghcn = dataset.get_ghcn_observations(
     last_date="2023-01-07",
 )
 
-# 3. Synchronize strands for cross-analysis
+# 3. Align multiple station networks onto a shared MultiIndex table
 aligned = dataset.align_observations({"tahmo": df_tahmo, "ghcn": df_ghcn})
 
-# 4. Extract gridded reanalysis context at station locations (mask_df: True=valid, False=missing)
+# 4. Extract gridded reanalysis values at station coordinates
 gridded, gridded_mask = dataset.get_gridded_for_stations(
     groups=["era5"],
     stations=["TA00001", "TA00016"],
@@ -201,7 +194,7 @@ MasharikiWeather addresses these challenges through:
 | **CDS In-Situ** | In-situ (stations) | Global / Africa | Surface temperature, pressure, wind, humidity | WMO ground observations |
 | **GHCN (NOAA)** | In-situ (stations) | Global / Africa | Daily and hourly precipitation, max/min temperature | Climatological reference |
 | **ERA5** | Reanalysis | Global | Full atmospheric suite (surface & pressure levels) | Baseline physics |
-| **IMERG** | Satellite | Global | Precipitation (half-hourly, V07 Final & V08 Late) | High-resolution rainfall |
+| **IMERG** | Satellite | Global | Precipitation (half-hourly, V07 Final before `2025-10-01` & V07 Late from `2025-10-01` onwards) | High-resolution rainfall |
 | **CAMS** | Reanalysis | Global | Aerosols, PM2.5, PM10, reactive gases | Atmospheric composition |
 | **MERRA-2** | Reanalysis | Global | Meteorology, aerosol optical depth | NASA atmospheric baseline |
 | **Open-Meteo** | Reanalysis / NWP | Global | Multimodel weather parameters | Low-latency queries |
@@ -219,7 +212,8 @@ MasharikiWeather addresses these challenges through:
 The core package logic is modularized inside `masharikiweather/`:
 
 ### Core Data & Preprocessing (`masharikiweather/`)
-- **`dataset.py`**: User-facing dataset interface. Implements `MasharikiWeatherDataset`, generic and network-specific observation accessors (`get_source_observations`, `get_tahmo_observations`, `get_cds_insitu_observations`, `get_ghcn_observations`), cross-strand alignment (`align_observations`), unified boolean validity masks (`mask_df`, `True=valid`, `False=missing`), metadata catalogs (`installation.parquet`, `parameters.parquet`), and canonical extraction entrypoints (`extract_stations`, `extract_gridded`, `pull_weather_data`).
+- **`dataset.py`**: User-facing dataset interface. Implements `MasharikiWeatherDataset`, observation accessors (`get_source_observations`, `get_tahmo_observations`, `get_cds_insitu_observations`, `get_ghcn_observations`), multi-network alignment (`align_observations`), boolean validity masks (`mask_df`, `True=valid`, `False=missing`), and metadata catalogs (`installation.parquet`, `parameters.parquet`).
+- **`extract/pipelines.py`**: High-level multi-source extraction orchestrators (`extract_stations`, `extract_gridded`, `pull_weather_data`).
 - **`extract/apis/`**: Declarative plugin registry (`SourceRegistry`, `SourceSpec`, `@register_source`), canonical unit harmonization (`degC`, `mm`, `Pa`), multi-source API extraction layer (`TAHMOExtractor`, `GHCNExtractor`, `CDSInSituExtractor`, `ERA5Extractor`, `IMERGExtractor`, `CAMS`, `MERRA2`, `OpenMeteo`, `NASAPower`, `PVGIS`, `SARAH3`, `LANDSAF`, `TROPOMI`), optional Dagster control plane (`build_mashariki_definitions`, `ASSET_KEY_*`, blocking `@asset_check` gates, `ParquetStationIOManager`, `ZarrGriddedIOManager`), and Bring-Your-Own-Key resolution (`CredentialsManager`). See [docs/extensibility_and_dagster.md](docs/extensibility_and_dagster.md) for plugin registration and Dagster composition.
 - **`rechunker.py`**: Dask and Zarr chunking optimizations.
 

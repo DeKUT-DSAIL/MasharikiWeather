@@ -345,7 +345,7 @@ REGIONAL_CENTROIDS: Dict[str, Tuple[float, float]] = {
     "southern_africa": (-22.5609, 17.0658),   # Southern Africa
     "north_africa": (26.8206, 30.8025),       # North Africa / Egypt
     "central_africa": (3.8480, 11.5021),      # Central Africa / Congo Basin
-    "africa": (1.6508, 20.0),                 # Pan-African Centroid
+    "africa": (1.6508, 20.0),                 # Africa centroid
     "europe": (52.10, 5.18),                  # Central Europe (De Bilt, Netherlands)
     "netherlands": (52.1009, 5.1764),         # KNMI De Bilt
 }
@@ -454,7 +454,6 @@ AFRICA_BBOX = SpatialBoundingBox(lat_min=-35.0, lat_max=38.0, lon_min=-20.0, lon
 EAST_AFRICA_BBOX = SpatialBoundingBox(lat_min=-18.0, lat_max=19.0, lon_min=17.0, lon_max=52.0)
 EASTERN_AFRICA_BBOX = EAST_AFRICA_BBOX
 KENYA_BBOX = SpatialBoundingBox(lat_min=-4.7, lat_max=5.5, lon_min=33.8, lon_max=41.9)
-PAN_AFRICA_BBOX = AFRICA_BBOX
 
 # 12 Eastern Africa countries
 EASTERN_AFRICA_COUNTRIES: Dict[str, str] = {
@@ -475,8 +474,6 @@ EAST_AFRICA_COUNTRIES: Dict[str, str] = EASTERN_AFRICA_COUNTRIES
 
 PRESET_BBOXES: Dict[str, SpatialBoundingBox] = {
     "africa": AFRICA_BBOX,
-    "pan_africa": AFRICA_BBOX,
-    "pan-africa": AFRICA_BBOX,
     "east_africa": EAST_AFRICA_BBOX,
     "east-africa": EAST_AFRICA_BBOX,
     "eastern_africa": EASTERN_AFRICA_BBOX,
@@ -1474,10 +1471,21 @@ def enforce_wgs84_crs(
     # 9. rioxarray integration if available
     if HAS_RIOXARRAY:
         try:
-            ds_out = ds_out.rio.write_crs("EPSG:4326", inplace=False)
+            ds_out = ds_out.rio.write_crs("EPSG:4326", grid_mapping_name=grid_mapping_name, inplace=False)
             ds_out = ds_out.rio.set_spatial_dims(x_dim=lon_dim, y_dim=lat_dim, inplace=False)
         except Exception as exc:
             logger.debug("rioxarray write_crs skipped: %s", exc)
+
+    if grid_mapping_name in ds_out.variables:
+        for attr_k, attr_v in cf_attrs.items():
+            ds_out[grid_mapping_name].attrs.setdefault(attr_k, attr_v)
+        ds_out[grid_mapping_name].attrs["epsg_code"] = "EPSG:4326"
+
+    for var_name, da in ds_out.data_vars.items():
+        if var_name != grid_mapping_name:
+            if lat_dim in da.dims and lon_dim in da.dims:
+                da.encoding.pop("grid_mapping", None)
+                da.attrs["grid_mapping"] = grid_mapping_name
 
     return ds_out
 
@@ -1738,7 +1746,7 @@ def suggest_extractor_for_variable(variable_name: str) -> List[str]:
     if clean in CANONICAL_VARIABLE_EXTRACTOR_MAP:
         found.extend(CANONICAL_VARIABLE_EXTRACTOR_MAP[clean])
 
-    # Augment with registered plugin sources from SourceRegistry (MW-32, MW-60)
+    # Augment with registered plugin sources from SourceRegistry
     try:
         from .registry import SourceRegistry
 

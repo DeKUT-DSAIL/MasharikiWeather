@@ -63,7 +63,6 @@ def ds(root: Path) -> MasharikiWeatherDataset:
         years=[YEAR],
         source_obs=list(SOURCES),
         freq="h",
-        test_set_start=pd.Timestamp(f"{YEAR}-01-02 00:00:00"),
     )
 
 
@@ -127,16 +126,7 @@ def test_get_tahmo_observations_contract(ds: MasharikiWeatherDataset) -> None:
     assert arr_mask.shape == (48, 2, 2)
     assert arr_mask.dtype == bool
 
-    # 5. Temporal partitioning (train vs test split)
-    train_df = ds.get_tahmo_observations(split="train")
-    test_df = ds.get_tahmo_observations(split="test")
-    _check_layout(train_df)
-    _check_layout(test_df)
-    assert train_df.index.max() < pd.Timestamp(f"{YEAR}-01-02 00:00:00")
-    assert test_df.index.min() >= pd.Timestamp(f"{YEAR}-01-02 00:00:00")
-    assert len(train_df) + len(test_df) == len(tahmo_df)
-
-    # 6. Copy isolation
+    # 5. Copy isolation
     copied = ds.get_tahmo_observations(copy=True)
     copied.iloc[0, 0] = -999.0
     assert ds.get_tahmo_observations().iloc[0, 0] != -999.0
@@ -164,11 +154,6 @@ def test_get_ghcn_observations_contract(ds: MasharikiWeatherDataset) -> None:
     arr = ds.get_ghcn_observations(as_numpy=True)
     assert arr.shape == (48, 1, 2)
 
-    # Train / test partitioning
-    train_df = ds.get_ghcn_observations(split="train")
-    test_df = ds.get_ghcn_observations(split="test")
-    assert len(train_df) + len(test_df) == 48
-
 
 def test_get_cds_insitu_observations_contract(ds: MasharikiWeatherDataset) -> None:
     """Verify full feature surface of get_cds_insitu_observations."""
@@ -190,11 +175,6 @@ def test_get_cds_insitu_observations_contract(ds: MasharikiWeatherDataset) -> No
     # NumPy export
     arr = ds.get_cds_insitu_observations(as_numpy=True)
     assert arr.shape == (48, 1, 2)
-
-    # Train / test partitioning
-    train_df = ds.get_cds_insitu_observations(split="train")
-    test_df = ds.get_cds_insitu_observations(split="test")
-    assert len(train_df) + len(test_df) == 48
 
 
 def test_observation_layout_contract(ds: MasharikiWeatherDataset, root: Path) -> None:

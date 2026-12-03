@@ -1,8 +1,7 @@
 """
 Canonical Storage Layout, Path Resolution, and Atomic Metadata Catalog Writer.
 
-Implements the unified on-disk storage contract (`MW-09`, `MW-52`, `MW-55`,
-`MW-59`, `MW-60`) for MasharikiWeather:
+Implements the unified on-disk storage contract for MasharikiWeather:
 
 1. ``resolve_data_root``: Deterministic data-root resolution honoring explicit
    caller arguments, ``MASHARIKI_DATA_DIR``, and ``Path.cwd() / "mashariki-data"``.
@@ -160,7 +159,7 @@ def resolve_data_root(root_dir: Optional[Union[str, Path]] = None) -> Path:
     """
     Resolve the MasharikiWeather data root directory with strict precedence.
 
-    Resolution precedence (`MW-55`, `MW-60`):
+    Resolution precedence:
     1. Explicit ``root_dir`` argument when provided (non-``None`` and, if a
        string, non-empty after stripping whitespace).
     2. Environment variable ``MASHARIKI_DATA_DIR`` when non-empty.
@@ -220,6 +219,18 @@ def canonicalize_source_key(source_key: str) -> str:
         return normalize_source_name(raw)
     except ImportError:
         return raw
+
+
+def _normalize_dataset_tier(dataset_tier: Optional[str]) -> Optional[str]:
+    """Normalize an optional dataset tier name (e.g. ``'controlled'`` or ``'raw'``)."""
+    if dataset_tier is None:
+        return None
+    cleaned = str(dataset_tier).strip().lower()
+    if not cleaned:
+        raise ValueError("dataset_tier must be a non-empty string when provided.")
+    if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError(f"dataset_tier contains invalid path characters: {dataset_tier!r}")
+    return cleaned
 
 
 def _strip_extension(name: str, ext: str) -> str:
@@ -322,7 +333,7 @@ def canonicalize_station_columns(
     """
     Map legacy station identity and coordinate aliases to canonical column names.
 
-    Canonical mappings (`MW-09`):
+    Canonical mappings:
     - ``station_code``, ``primary_station_id``, ``station``, ``ID``, ``id`` -> ``station_id``
     - ``lat``, ``LAT`` -> ``latitude``
     - ``lon``, ``LON`` -> ``longitude``
@@ -391,7 +402,7 @@ def canonicalize_station_columns(
 
 class PathResolver:
     """
-    Unified on-disk path resolver for MasharikiWeather storage layout (`MW-09`, `MW-60`).
+    Unified on-disk path resolver for MasharikiWeather storage layout.
 
     Canonical write layout:
     - Observations directory: ``{root}/obs/{canonical_source}``
@@ -418,27 +429,53 @@ class PathResolver:
 
     # --- Canonical Write Paths ---
 
-    def obs_dir(self, source_key: str) -> Path:
-        """Return canonical observation directory ``{root}/obs/{canonical_source}``."""
+    def obs_dir(
+        self,
+        source_key: str,
+        dataset_tier: Optional[str] = None,
+    ) -> Path:
+        """
+        Return canonical observation directory ``{root}/obs/{canonical_source}``
+        or ``{root}/obs/{canonical_source}/{dataset_tier}`` when ``dataset_tier`` is set.
+        """
         canonical = canonicalize_source_key(source_key)
-        return self.root_dir / "obs" / canonical
+        base_dir = self.root_dir / "obs" / canonical
+        tier = _normalize_dataset_tier(dataset_tier)
+        return base_dir / tier if tier is not None else base_dir
 
-    def obs_partition_path(self, source_key: str, partition: str) -> Path:
-        """Return canonical observation Parquet path ``{root}/obs/{canonical_source}/{partition}.parquet``."""
+    def obs_partition_path(
+        self,
+        source_key: str,
+        partition: str,
+        dataset_tier: Optional[str] = None,
+    ) -> Path:
+        """Return canonical observation Parquet path for ``partition`` and optional ``dataset_tier``."""
         stem = _strip_extension(partition, ".parquet")
-        return self.obs_dir(source_key) / f"{stem}.parquet"
+        return self.obs_dir(source_key, dataset_tier=dataset_tier) / f"{stem}.parquet"
 
-    def obs_metadata_dir(self, source_key: str) -> Path:
-        """Return canonical metadata directory ``{root}/obs/{canonical_source}/metadata``."""
-        return self.obs_dir(source_key) / "metadata"
+    def obs_metadata_dir(
+        self,
+        source_key: str,
+        dataset_tier: Optional[str] = None,
+    ) -> Path:
+        """Return canonical metadata directory for ``source_key`` and optional ``dataset_tier``."""
+        return self.obs_dir(source_key, dataset_tier=dataset_tier) / "metadata"
 
-    def obs_installation_path(self, source_key: str) -> Path:
-        """Return canonical installation catalog ``{root}/obs/{canonical_source}/metadata/installation.parquet``."""
-        return self.obs_metadata_dir(source_key) / "installation.parquet"
+    def obs_installation_path(
+        self,
+        source_key: str,
+        dataset_tier: Optional[str] = None,
+    ) -> Path:
+        """Return canonical installation catalog path for ``source_key`` and optional ``dataset_tier``."""
+        return self.obs_metadata_dir(source_key, dataset_tier=dataset_tier) / "installation.parquet"
 
-    def obs_parameters_path(self, source_key: str) -> Path:
-        """Return canonical parameters catalog ``{root}/obs/{canonical_source}/metadata/parameters.parquet``."""
-        return self.obs_metadata_dir(source_key) / "parameters.parquet"
+    def obs_parameters_path(
+        self,
+        source_key: str,
+        dataset_tier: Optional[str] = None,
+    ) -> Path:
+        """Return canonical parameters catalog path for ``source_key`` and optional ``dataset_tier``."""
+        return self.obs_metadata_dir(source_key, dataset_tier=dataset_tier) / "parameters.parquet"
 
     def gridded_dir(self, source_key: str) -> Path:
         """Return canonical gridded directory ``{root}/gridded/{canonical_source}``."""
@@ -505,21 +542,25 @@ class PathResolver:
         self,
         source_key: str,
         *,
+        dataset_tier: Optional[str] = None,
         warn_legacy: bool = True,
     ) -> List[Path]:
         """
         Discover existing observation directories for ``source_key``.
 
-        Returns the canonical ``{root}/obs/{canonical_source}`` directory first
-        (when present), followed by any existing legacy directories such as
-        ``{root}/obs/{source}_station_observations`` or ``{root}/{source}``.
-        Emits a ``DeprecationWarning`` and logs a warning if only legacy
-        directories exist on disk.
+        When ``dataset_tier`` is provided, checks ``{root}/obs/{canonical}/{tier}``
+        first, followed by the flat canonical ``{root}/obs/{canonical}`` directory
+        (without emitting a deprecation warning), and finally any existing legacy
+        directories such as ``{root}/obs/{source}_station_observations`` or
+        ``{root}/{source}``. Emits a ``DeprecationWarning`` and logs a warning if
+        only legacy directories exist on disk.
 
         Parameters
         ----------
         source_key : str
             Source key or legacy alias.
+        dataset_tier : Optional[str], default=None
+            Optional dataset tier (e.g. ``'controlled'`` or ``'raw'``).
         warn_legacy : bool, default=True
             Emit ``DeprecationWarning`` when only legacy directories exist.
 
@@ -529,20 +570,28 @@ class PathResolver:
             Ordered list of existing observation directories.
         """
         canonical = canonicalize_source_key(source_key)
+        tier = _normalize_dataset_tier(dataset_tier)
         canonical_dir = self.obs_dir(canonical)
-        existing_canonical = canonical_dir.exists() and canonical_dir.is_dir()
+        tiered_dir = self.obs_dir(canonical, dataset_tier=tier) if tier is not None else canonical_dir
 
-        found: List[Path] = [canonical_dir] if existing_canonical else []
+        found: List[Path] = []
+        if tier is not None and tiered_dir.exists() and tiered_dir.is_dir():
+            found.append(tiered_dir)
+        if canonical_dir.exists() and canonical_dir.is_dir():
+            found.append(canonical_dir)
+
+        has_canonical = bool(found)
         legacy_found = [
             p for p in self._legacy_obs_candidates(source_key) if p.exists() and p.is_dir()
         ]
         found.extend(legacy_found)
+        found = _dedupe_paths(found)
 
-        if not existing_canonical and legacy_found and warn_legacy:
+        if not has_canonical and legacy_found and warn_legacy:
             msg = (
                 f"Observation data for source '{canonical}' was found only in legacy "
                 f"directory path(s) {[str(p) for p in legacy_found]}. "
-                f"Canonical path is '{canonical_dir}'."
+                f"Canonical path is '{tiered_dir}'."
             )
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
             logger.warning(msg)
@@ -601,20 +650,25 @@ class PathResolver:
         self,
         source_key: str,
         *,
+        dataset_tier: Optional[str] = None,
         warn_legacy: bool = True,
     ) -> Tuple[Optional[Path], Optional[Path]]:
         """
         Locate ``installation.parquet`` and ``parameters.parquet`` for ``source_key``.
 
-        Checks canonical paths under ``{root}/obs/{canonical_source}/metadata/``
-        first, then source-level legacy locations, existing legacy observation
-        directories, and global root-level metadata paths. Emits a
-        ``DeprecationWarning`` when either resolved file resides at a legacy path.
+        When ``dataset_tier`` is provided, checks
+        ``{root}/obs/{canonical_source}/{tier}/metadata/`` first, then shared
+        canonical ``{root}/obs/{canonical_source}/metadata/`` (without emitting a
+        deprecation warning), followed by legacy locations and global root-level
+        metadata paths. Emits a ``DeprecationWarning`` when either resolved file
+        resides at a legacy path.
 
         Parameters
         ----------
         source_key : str
             Source key or legacy alias.
+        dataset_tier : Optional[str], default=None
+            Optional dataset tier (e.g. ``'controlled'`` or ``'raw'``).
         warn_legacy : bool, default=True
             Emit ``DeprecationWarning`` if a legacy metadata location is used.
 
@@ -625,6 +679,7 @@ class PathResolver:
             any file not found on disk.
         """
         canonical = canonicalize_source_key(source_key)
+        tier = _normalize_dataset_tier(dataset_tier)
         canonical_inst = self.obs_installation_path(canonical)
         canonical_params = self.obs_parameters_path(canonical)
         canonical_obs_dir = self.obs_dir(canonical)
@@ -633,17 +688,40 @@ class PathResolver:
             p for p in self._legacy_obs_candidates(source_key) if p.exists() and p.is_dir()
         ]
 
-        inst_candidates: List[Path] = [
+        inst_candidates: List[Path] = []
+        params_candidates: List[Path] = []
+        valid_canonical_inst: set[Path] = {canonical_inst}
+        valid_canonical_params: set[Path] = {canonical_params}
+
+        if tier is not None:
+            tiered_inst = self.obs_installation_path(canonical, dataset_tier=tier)
+            tiered_params = self.obs_parameters_path(canonical, dataset_tier=tier)
+            tiered_obs_dir = self.obs_dir(canonical, dataset_tier=tier)
+            valid_canonical_inst.add(tiered_inst)
+            valid_canonical_params.add(tiered_params)
+            inst_candidates.extend([
+                tiered_inst,
+                tiered_obs_dir / "metadata" / "stations.parquet",
+                tiered_obs_dir / "installation.parquet",
+                tiered_obs_dir / "stations.parquet",
+            ])
+            params_candidates.extend([
+                tiered_params,
+                tiered_obs_dir / "parameters.parquet",
+                tiered_obs_dir / "parameters_registry.parquet",
+            ])
+
+        inst_candidates.extend([
             canonical_inst,
             canonical_obs_dir / "metadata" / "stations.parquet",
             canonical_obs_dir / "installation.parquet",
             canonical_obs_dir / "stations.parquet",
-        ]
-        params_candidates: List[Path] = [
+        ])
+        params_candidates.extend([
             canonical_params,
             canonical_obs_dir / "parameters.parquet",
             canonical_obs_dir / "parameters_registry.parquet",
-        ]
+        ])
 
         for ldir in legacy_obs_dirs:
             inst_candidates.extend([
@@ -675,9 +753,9 @@ class PathResolver:
         params_found = next((p for p in _dedupe_paths(params_candidates) if p.is_file()), None)
 
         legacy_hits: List[str] = []
-        if inst_found is not None and inst_found != canonical_inst:
+        if inst_found is not None and inst_found not in valid_canonical_inst:
             legacy_hits.append(f"installation='{inst_found}' (canonical: '{canonical_inst}')")
-        if params_found is not None and params_found != canonical_params:
+        if params_found is not None and params_found not in valid_canonical_params:
             legacy_hits.append(f"parameters='{params_found}' (canonical: '{canonical_params}')")
 
         if legacy_hits and warn_legacy:
@@ -824,7 +902,7 @@ def _is_non_null(val: Any) -> bool:
 class MetadataCatalogWriter:
     """
     Unified atomic writer for station ``installation.parquet`` and
-    ``parameters.parquet`` catalogs (`MW-09`, `MW-52`, `MW-59`).
+    ``parameters.parquet`` catalogs.
 
     Canonical schemas:
     - ``installation.parquet``: ``(N_stations, 8 + C_extra)`` with leading columns
@@ -936,7 +1014,7 @@ class MetadataCatalogWriter:
             else:
                 df[num_col] = pd.to_numeric(df[num_col], errors="coerce").astype("float64")
 
-        # Country: NEVER default unknown country to "KE" (MW-52)
+        # Country: NEVER default unknown country to "KE"
         if "country" not in df.columns:
             df["country"] = None
         else:

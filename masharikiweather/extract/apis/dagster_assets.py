@@ -1,9 +1,8 @@
 """
 Registry-Driven Dagster Software-Defined Assets for Weather and Satellite Ingestion.
 
-Implements the parameterized Dagster asset factory (`MW-08`, `MW-09`, `MW-25`,
-`MW-27`, `MW-59`, `MW-60`) backed by ``SourceRegistry``, ``PathResolver``, and
-``MetadataCatalogWriter``:
+Implements the parameterized Dagster asset factory backed by
+``SourceRegistry``, ``PathResolver``, and ``MetadataCatalogWriter``:
 
 - Stable public ``AssetKey`` constants (``ASSET_KEY_TAHMO``, ``ASSET_KEY_GHCN``,
   ``ASSET_KEY_CDS_INSITU``, ``ASSET_KEY_ERA5``, ``ASSET_KEY_IMERG``) and
@@ -39,7 +38,7 @@ from .base import (
 )
 from .credentials import CredentialsError
 from .registry import SourceRegistry, SourceSpec
-from .resilience import SOURCE_MAX_WORKERS_CAPS, clamp_max_workers
+from .resilience import SOURCE_MAX_WORKERS_CAPS, _open_zarr_v3_first, clamp_max_workers
 from .storage import (
     MetadataCatalogWriter,
     PathResolver,
@@ -77,6 +76,8 @@ EXTRACTION_CONFIG_SCHEMA: Dict[str, Any] = {
     "show_progress": dg.Field(bool, default_value=False, is_required=False),
     "start_date": dg.Field(dg.Noneable(str), default_value=None, is_required=False),
     "end_date": dg.Field(dg.Noneable(str), default_value=None, is_required=False),
+    "dataset": dg.Field(dg.Noneable(str), default_value=None, is_required=False),
+    "include_quality_flags": dg.Field(bool, default_value=False, is_required=False),
 }
 
 # Default monthly partition definitions for primary operational sources
@@ -177,6 +178,8 @@ def _read_extraction_config(
         "show_progress": bool(cfg.get("show_progress", False)),
         "start_date": cfg.get("start_date"),
         "end_date": cfg.get("end_date"),
+        "dataset": cfg.get("dataset"),
+        "include_quality_flags": bool(cfg.get("include_quality_flags", False)),
     }
 
 
@@ -406,8 +409,33 @@ def _normalize_gridded_output(
             return paths[0]
         if not paths:
             raise ValueError(f"Gridded extractor for '{spec.name}' returned no persisted Zarr paths.")
-        datasets = [xr.open_zarr(str(p), chunks={}) for p in paths]
-        ds = xr.concat(datasets, dim="time", coords="minimal", compat="override")
+        datasets: List[xr.Dataset] = []
+        try:
+            for p in paths:
+                datasets.append(_open_zarr_v3_first(p, chunks={}))
+            ds = xr.concat(datasets, dim="time", coords="minimal", compat="override")
+            prev_close = getattr(ds, "_close", None)
+
+            def _close_concat_sources() -> None:
+                try:
+                    if callable(prev_close):
+                        prev_close()
+                finally:
+                    for src_ds in datasets:
+                        try:
+                            src_ds.close()
+                        except Exception:
+                            pass
+
+            if hasattr(ds, "set_close"):
+                ds.set_close(_close_concat_sources)
+        except Exception:
+            for src_ds in datasets:
+                try:
+                    src_ds.close()
+                except Exception:
+                    pass
+            raise
     else:
         raise TypeError(
             f"Gridded extractor for '{spec.name}' returned unsupported type {type(result).__name__}."
@@ -487,6 +515,7 @@ def build_source_asset(
     backfill_max_partitions_per_run: int = 1,
     retry_policy: Optional[dg.RetryPolicy] = STANDARD_RETRY_POLICY,
     group_name: Optional[str] = None,
+    dataset: Optional[str] = None,
 ) -> dg.AssetsDefinition:
     """
     Build a parameterized Dagster software-defined extraction asset from ``SourceRegistry``.
@@ -570,11 +599,21 @@ def build_source_asset(
         resolver = PathResolver(root_dir)
         catalog_writer = MetadataCatalogWriter(path_resolver=resolver)
 
-        out_dir = (
-            resolver.gridded_dir(spec.name)
-            if (spec.storage_format == "zarr" or spec.modality == "gridded")
-            else resolver.obs_dir(spec.name)
-        )
+        effective_dataset: Optional[str] = None
+        if spec.name == "tahmo":
+            raw_tier = cfg.get("dataset") if cfg.get("dataset") is not None else dataset
+            effective_dataset = str(raw_tier or "controlled").strip().lower()
+            if effective_dataset not in ("controlled", "raw"):
+                raise ValueError(
+                    f"TAHMO dataset tier must be 'controlled' or 'raw', received: {raw_tier!r}"
+                )
+            out_dir = resolver.obs_dir(spec.name, dataset_tier=effective_dataset)
+        else:
+            out_dir = (
+                resolver.gridded_dir(spec.name)
+                if (spec.storage_format == "zarr" or spec.modality == "gridded")
+                else resolver.obs_dir(spec.name)
+            )
         out_dir.mkdir(parents=True, exist_ok=True)
 
         pk_label = context.partition_key if getattr(context, "has_partition_key", False) else "all"
@@ -591,6 +630,9 @@ def build_source_asset(
             "root_dir": root_dir,
             "max_workers": effective_workers,
         }
+        if spec.name == "tahmo" and effective_dataset is not None:
+            init_candidates["dataset"] = effective_dataset
+            init_candidates["include_quality_flags"] = cfg["include_quality_flags"]
 
         if spec.name == "imerg":
             transition_naive = parse_utc_naive(IMERG_TRANSITION_DATE)
@@ -641,6 +683,8 @@ def build_source_asset(
                 "convert_to_zarr": False,
                 "generate_metadata": True,
             }
+            if spec.name == "tahmo":
+                extract_candidates["include_quality_flags"] = cfg["include_quality_flags"]
             if extract_candidates["variables"] is None:
                 extract_candidates.pop("variables")
 
@@ -658,7 +702,11 @@ def build_source_asset(
 
         if spec.storage_format == "zarr" or spec.modality == "gridded":
             return _normalize_gridded_output(raw_result, spec, start_dt, end_dt, end_exclusive)
-        return _normalize_tabular_output(raw_result, spec, start_dt, end_exclusive)
+        normalized = _normalize_tabular_output(raw_result, spec, start_dt, end_exclusive)
+        if spec.name == "tahmo" and effective_dataset is not None and isinstance(normalized, pd.DataFrame):
+            normalized.attrs["mw_dataset"] = effective_dataset
+            normalized.attrs["mw_include_quality_flags"] = bool(cfg["include_quality_flags"])
+        return normalized
 
     return _source_asset
 

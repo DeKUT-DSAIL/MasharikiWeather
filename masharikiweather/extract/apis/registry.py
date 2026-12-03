@@ -1,7 +1,7 @@
 """
 Declarative Source Plugin Registry and Canonical Source Name Normalization.
 
-Implements the extensible plugin architecture (`MW-32`, `MW-59`, `MW-60`) for
+Implements the extensible plugin architecture for
 MasharikiWeather:
 
 1. ``normalize_source_name``: Single canonical source-identifier normalizer
@@ -12,7 +12,7 @@ MasharikiWeather:
    catalog, partitioning defaults, credential service, concurrency limits,
    and storage layout.
 3. ``SourceRegistry``: Thread-safe singleton registry supporting lazy built-in
-   loading (preserving `MW-24` bare-import isolation), on-demand dynamic class
+   loading (preserving bare-import isolation), on-demand dynamic class
    resolution, variable availability validation, ``@register_source`` class
    decoration, and safe ``importlib.metadata`` entry-point discovery.
 
@@ -59,7 +59,7 @@ _VALID_STORAGE_FORMATS: Tuple[str, ...] = ("parquet", "zarr")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
 _SEPARATOR_RE = re.compile(r"[\s\-]+")
 _TRAILING_SENSOR_SUFFIX_RE = re.compile(
-    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+)$",
+    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+|px\d+)$",
     re.IGNORECASE,
 )
 
@@ -205,7 +205,7 @@ class SourceSpec:
         Data spatial modality governing storage layout and dispatch routing.
     extractor_cls : Union[str, Type[Any]]
         Lazy import target string ``"module.path:ClassName"`` (preferred for
-        built-ins to maintain `MW-24` import isolation) or concrete extractor
+        built-ins to maintain import isolation) or concrete extractor
         class bound at runtime via ``@register_source``.
     variables : Dict[str, VariableSpec]
         Mapping of canonical variable keys supported by this source to their
@@ -404,7 +404,7 @@ def _custom_var(
 
 
 def _build_tahmo_variables() -> Dict[str, VariableSpec]:
-    """Build complete 33+ variable catalog for TAHMO ground stations (`MW-32`)."""
+    """Build complete 33+ variable catalog for TAHMO ground stations."""
     specs: List[VariableSpec] = [
         # 1. ap -> surface_pressure
         _from_canonical("surface_pressure", extra_aliases=("ap", "pres", "pressure")),
@@ -499,15 +499,15 @@ def _build_tahmo_variables() -> Dict[str, VariableSpec]:
         ),
         # 19. sd -> sunshine_duration
         _from_canonical("sunshine_duration", extra_aliases=("sd",)),
-        # 20. sm -> soil_moisture (MW-32 consistency)
+        # 20. sm -> soil_moisture
         _from_canonical(
             "soil_moisture",
             extra_aliases=("sm", "vwc", "volumetric_soil_moisture"),
         ),
-        # 21. sr -> surface_downwelling_shortwave_flux (W m**-2, mean per MW-02)
+        # 21. sr/ra -> surface_downwelling_shortwave_flux (W m**-2, mean aggregation)
         _from_canonical(
             "surface_downwelling_shortwave_flux",
-            extra_aliases=("sr", "rad", "solar_radiation", "ghi", "shortwave_radiation"),
+            extra_aliases=("sr", "ra", "rad", "solar_radiation", "ghi", "shortwave_radiation"),
         ),
         # 21b. Integrated solar radiation energy (J m**-2, sum)
         _from_canonical("surface_solar_radiation_downwards", extra_aliases=("ssrd",)),
@@ -522,7 +522,7 @@ def _build_tahmo_variables() -> Dict[str, VariableSpec]:
             "temperature_probe",
             extra_aliases=("tp", "precipitation_temperature"),
         ),
-        # 26. uv -> uv_index (MW-32: must not be split by sensor-suffix regex)
+        # 26. uv -> uv_index (must not be split by sensor-suffix regex)
         _from_canonical(
             "uv_index",
             extra_aliases=("uv", "ultraviolet_radiation", "ultraviolet_index"),
@@ -549,7 +549,7 @@ def _build_tahmo_variables() -> Dict[str, VariableSpec]:
 
 
 def _build_cds_insitu_variables() -> Dict[str, VariableSpec]:
-    """Build variable catalog for Copernicus CDS In-Situ observations (`MW-50`)."""
+    """Build variable catalog for Copernicus CDS In-Situ observations."""
     specs: List[VariableSpec] = [
         _from_canonical(
             "2m_temperature",
@@ -595,7 +595,7 @@ def _build_cds_insitu_variables() -> Dict[str, VariableSpec]:
 
 
 def _build_ghcn_variables() -> Dict[str, VariableSpec]:
-    """Build unified GHCN-Daily + GHCN-Hourly lexicon variable catalog (`MW-32`)."""
+    """Build unified GHCN-Daily + GHCN-Hourly lexicon variable catalog."""
     specs: List[VariableSpec] = [
         _from_canonical(
             "2m_temperature",
@@ -703,7 +703,7 @@ def _build_ghcn_variables() -> Dict[str, VariableSpec]:
 
 
 def _build_era5_variables() -> Dict[str, VariableSpec]:
-    """Build ERA5 single-level, pressure-level, and wave variable catalog (`MW-32`)."""
+    """Build ERA5 single-level, pressure-level, and wave variable catalog."""
     specs: List[VariableSpec] = [
         # Single-level surface state
         _from_canonical("2m_temperature", extra_aliases=("2t", "t2m", "temp")),
@@ -806,7 +806,7 @@ def _build_era5_variables() -> Dict[str, VariableSpec]:
 
 
 def _build_imerg_variables() -> Dict[str, VariableSpec]:
-    """Build IMERG V06 and V07 precipitation variable catalog (`MW-32`)."""
+    """Build IMERG V06 and V07 precipitation variable catalog."""
     specs: List[VariableSpec] = [
         _from_canonical(
             "total_precipitation",

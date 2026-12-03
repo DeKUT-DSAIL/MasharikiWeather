@@ -10,7 +10,7 @@ import math
 import os
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -333,10 +333,10 @@ class LANDSAF(BasePointAPIWrapper):
         hourly_cloud_map: Dict[pd.Timestamp, float] = {}
 
         try:
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            cutoff_str = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d")
             base_url = (
                 "https://archive-api.open-meteo.com/v1/archive"
-                if start_date < today_str
+                if end_date < cutoff_str
                 else "https://api.open-meteo.com/v1/forecast"
             )
             params: Dict[str, Any] = {
@@ -358,16 +358,19 @@ class LANDSAF(BasePointAPIWrapper):
 
             for idx, t_str in enumerate(times):
                 ts_hr = pd.to_datetime(t_str, utc=True).tz_convert("UTC").tz_localize(None)
-                hourly_ghi_map[ts_hr] = float(sw_arr[idx] or 0.0) if idx < len(sw_arr) else 0.0
-                hourly_temp_map[ts_hr] = float(t_arr[idx] or 20.0) if idx < len(t_arr) else 20.0
-                hourly_cloud_map[ts_hr] = float(cld_arr[idx] or 30.0) if idx < len(cld_arr) else 30.0
+                sw_v = sw_arr[idx] if idx < len(sw_arr) else None
+                t_v = t_arr[idx] if idx < len(t_arr) else None
+                cld_v = cld_arr[idx] if idx < len(cld_arr) else None
+                hourly_ghi_map[ts_hr] = 0.0 if (sw_v is None or pd.isna(sw_v)) else float(sw_v)
+                hourly_temp_map[ts_hr] = 20.0 if (t_v is None or pd.isna(t_v)) else float(t_v)
+                hourly_cloud_map[ts_hr] = 30.0 if (cld_v is None or pd.isna(cld_v)) else float(cld_v)
         except Exception as exc:
             logger.debug("LSA SAF background calibration query skipped for (%.4f, %.4f): %s", lat, lon, exc)
 
         records: List[Dict[str, Any]] = []
         for ts in ts_index:
             hr_float = ts.hour + ts.minute / 60.0
-            doy = ts.dayofyear
+            doy = ts.day_of_year
 
             solar_elevation = (
                 max(0.0, math.sin(math.radians((hr_float - 6.0) * 15.0)))

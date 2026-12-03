@@ -4,10 +4,13 @@ Unit tests for MasharikiWeather unified data extraction modules.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
+import sys
 import tempfile
+import types
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -244,6 +247,17 @@ class TestTemporalRange:
 # ERA5 Extraction Tests
 # ==============================================================================
 
+def _ensure_obstore_mockable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Install lightweight stub modules when obstore is absent so mock.patch works."""
+    if importlib.util.find_spec("obstore") is None:
+        fake_obstore = types.ModuleType("obstore")
+        fake_store = types.ModuleType("obstore.store")
+        fake_store.HTTPStore = object  # type: ignore[attr-defined]
+        fake_obstore.store = fake_store  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "obstore", fake_obstore)
+        monkeypatch.setitem(sys.modules, "obstore.store", fake_store)
+
+
 class TestERA5Extractor:
     """Test ERA5 chunking, ARCO query building, and CDS error interception."""
 
@@ -443,6 +457,7 @@ class TestERA5Extractor:
 
     def test_cds_arco_loading_with_obstore(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify CDS ARCO backend uses obstore HTTPStore + ObjectStore and retrieves CDSAPI_KEY."""
+        _ensure_obstore_mockable(monkeypatch)
         from masharikiweather.extract.apis.base import SpatialBoundingBox
         monkeypatch.setenv("CDSAPI_KEY", "test-cds-token-12345")
 
@@ -644,6 +659,7 @@ class TestERA5Extractor:
         CADL stores use 't2m' instead of GRIB '2t'. Both '2m_temperature' and 'total_precipitation'
         must be extracted and harmonized cleanly without being dropped.
         """
+        _ensure_obstore_mockable(monkeypatch)
         from masharikiweather.extract.apis.base import SpatialBoundingBox
         monkeypatch.setenv("CDSAPI_KEY", "dummy-bearer-key")
 
@@ -697,10 +713,10 @@ class TestTAHMOExtractor:
                         {
                             "columns": ["time", "quality", "variable", "sensor", "value"],
                             "values": [
-                                ["2024-01-01T00:00:00Z", 1, "rh", "S001402", 65.0],
-                                ["2024-01-01T01:00:00Z", 1, "rh", "S001402", 68.0],
-                                ["2024-01-01T00:00:00Z", 1, "rh", "S001403", 64.5],
-                                ["2024-01-01T01:00:00Z", 1, "rh", "S001403", 67.5],
+                                ["2024-01-01T00:00:00Z", 1, "rh", "S001402", 0.65],
+                                ["2024-01-01T01:00:00Z", 1, "rh", "S001402", 0.68],
+                                ["2024-01-01T00:00:00Z", 1, "rh", "S001403", 0.645],
+                                ["2024-01-01T01:00:00Z", 1, "rh", "S001403", 0.675],
                                 ["2024-01-01T00:00:00Z", 1, "te", "S000100", 22.0],
                                 ["2024-01-01T01:00:00Z", 1, "te", "S000100", 23.0],
                             ],
@@ -922,9 +938,9 @@ class TestTAHMOExtractor:
             )
 
         assert {"2023", "2024", "_zarr"}.issubset(results.keys())
-        assert results["2023"] == tahmo_dir / "2023.parquet"
-        assert results["2024"] == tahmo_dir / "2024.parquet"
-        assert not (tahmo_dir / ".station_cache").exists()
+        assert results["2023"] == tahmo_dir / "controlled" / "2023.parquet"
+        assert results["2024"] == tahmo_dir / "controlled" / "2024.parquet"
+        assert not (tahmo_dir / "controlled" / ".station_cache").exists()
 
         # Semi-wide schema: O(1) width with sensor_id column ('S1', 'S2', 'S3', 'primary')
         df_2023 = pd.read_parquet(results["2023"])
@@ -1003,7 +1019,7 @@ class TestTAHMOExtractor:
         """Test that yearly Parquet mode resumes from existing .station_cache files without re-fetching."""
         tahmo_dir = tmp_path / "obs" / "tahmo"
         extractor = TAHMOExtractor(output_dir=tahmo_dir, api_key="dummy", api_secret="dummy", request_delay=0.0)
-        cache_dir = tahmo_dir / ".station_cache" / "2024"
+        cache_dir = extractor.output_dir / ".station_cache" / "2024"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_df = pd.DataFrame(
             {
@@ -1031,7 +1047,7 @@ class TestTAHMOExtractor:
         """Test default and custom concurrency worker configuration for TAHMO."""
         import concurrent.futures
         from masharikiweather.extract.apis.tahmo import TAHMOExtractor
-        from masharikiweather.dataset import pull_station_data
+        from masharikiweather.extract.pipelines import pull_station_data
 
         # Default max_workers is 4
         default_ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s")
@@ -1144,7 +1160,7 @@ class TestTAHMOExtractor:
         from unittest.mock import MagicMock, patch
         from masharikiweather.extract.apis.credentials import CredentialsError
         from masharikiweather.extract.apis.tahmo import TAHMOExtractor
-        from masharikiweather.dataset import pull_station_data
+        from masharikiweather.extract.pipelines import pull_station_data
 
         extractor = TAHMOExtractor(
             output_dir=tmp_path,
@@ -1268,7 +1284,7 @@ class TestTAHMOExtractor:
         for p in DEFAULT_TAHMO_PARAMETERS:
             assert required_keys.issubset(set(p.keys())), f"Missing keys in parameter {p.get('short_code')}"
 
-        # Verify physical taxonomy classification per Agent 10 specifications
+        # Verify physical taxonomy classification
         physical_counts: Dict[str, int] = {}
         for p in DEFAULT_TAHMO_PARAMETERS:
             ptype = p["physical_type"]
@@ -1832,7 +1848,7 @@ class TestDatasetExtractors:
     """Test extract_stations and extract_gridded signatures and argument propagation."""
 
     def test_extract_stations_propagation(self, tmp_path: Path):
-        from masharikiweather.dataset import extract_stations
+        from masharikiweather.extract.pipelines import extract_stations
         with patch("masharikiweather.extract.apis.tahmo.TAHMOExtractor") as mock_cls:
             mock_inst = MagicMock()
             mock_cls.return_value = mock_inst
@@ -1854,7 +1870,7 @@ class TestDatasetExtractors:
             assert isinstance(res, dict)
 
     def test_extract_gridded_propagation(self, tmp_path: Path):
-        from masharikiweather.dataset import extract_gridded
+        from masharikiweather.extract.pipelines import extract_gridded
         with patch("masharikiweather.extract.apis.era5.ERA5Extractor") as mock_cls:
             mock_inst = MagicMock()
             mock_cls.return_value = mock_inst

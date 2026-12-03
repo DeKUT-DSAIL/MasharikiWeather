@@ -901,7 +901,10 @@ def _normalize_era5_coords_and_time(ds: xr.Dataset) -> xr.Dataset:
     if "valid_time" in out.dims or ("valid_time" in out.coords and "time" not in out.dims):
         if "time" in out.variables and "time" not in out.dims:
             out = out.drop_vars("time", errors="ignore")
-        if "valid_time" in out.dims or "valid_time" in out.coords:
+        if "time" in out.dims:
+            if "valid_time" not in out.dims:
+                out = out.drop_vars("valid_time", errors="ignore")
+        elif "valid_time" in out.dims or "valid_time" in out.coords:
             out = out.rename({"valid_time": "time"})
 
     # Rename pressure level dimensions
@@ -1009,19 +1012,54 @@ def resample_era5(
         return ds
 
     accum_vars: List[str] = []
+    gust_vars: List[str] = []
     state_vars: List[str] = []
     static_vars: List[str] = []
+
+    accum_short_codes = {
+        "tp",
+        "cp",
+        "lsp",
+        "ssrd",
+        "tisr",
+        "strd",
+        "sshf",
+        "slhf",
+        "pev",
+        "ssr",
+        "ttr",
+        "tsr",
+        "e",
+        "sf",
+        "str",
+        "fdir",
+    }
+    gust_names = {
+        "fg10",
+        "10fg",
+        "10m_wind_gust_since_previous_post_processing",
+        "wind_speed_of_gust",
+    }
 
     for v in ds.data_vars:
         v_str = str(v)
         v_lower = v_str.lower()
         if time_dim not in ds[v].dims:
             static_vars.append(v_str)
-        elif v_str in ERA5_ACCUMULATED_VARIABLES or v_lower in ("tp", "cp", "lsp", "ssrd", "tisr", "strd", "sshf", "slhf"):
+        elif v_lower in gust_names or "gust" in v_lower:
+            gust_vars.append(v_str)
+        elif v_str in ERA5_ACCUMULATED_VARIABLES or v_lower in accum_short_codes:
             accum_vars.append(v_str)
         elif any(
             kw in v_lower
-            for kw in ("precip", "solar_radiation", "thermal_radiation", "heat_flux", "evaporation", "snowfall")
+            for kw in (
+                "precip",
+                "solar_radiation",
+                "thermal_radiation",
+                "heat_flux",
+                "evaporation",
+                "snowfall",
+            )
         ) and not any(kw in v_lower for kw in ("cape", "cin", "convective_available", "convective_inhibition")):
             accum_vars.append(v_str)
         else:
@@ -1030,6 +1068,8 @@ def resample_era5(
     resampled_parts: List[xr.Dataset] = []
     if accum_vars:
         resampled_parts.append(ds[accum_vars].resample({time_dim: freq}).sum(skipna=False))
+    if gust_vars:
+        resampled_parts.append(ds[gust_vars].resample({time_dim: freq}).max(skipna=False))
     if state_vars:
         resampled_parts.append(ds[state_vars].resample({time_dim: freq}).mean(skipna=False))
     if static_vars:
@@ -1096,23 +1136,31 @@ def _open_single_era5_grib(path: Path, **kwargs: Any) -> xr.Dataset:
         except Exception as exc:
             raise RuntimeError(f"Failed opening GRIB file {path} with cfgrib: {exc}") from exc
 
+    def _norm_grib_time(d: xr.Dataset) -> xr.Dataset:
+        if "valid_time" in d.dims or ("valid_time" in d.coords and "time" not in d.dims):
+            if "time" in d.variables and "time" not in d.dims:
+                d = d.drop_vars("time", errors="ignore")
+            if "time" not in d.dims and ("valid_time" in d.dims or "valid_time" in d.coords):
+                d = d.rename({"valid_time": "time"})
+        return d
+
     if ds_inst is not None and ds_accum is not None and len(ds_inst.data_vars) > 0 and len(ds_accum.data_vars) > 0:
-        inst_time_coord = "valid_time" if "valid_time" in ds_inst.coords else "time"
-        accum_time_coord = "valid_time" if "valid_time" in ds_accum.coords else "time"
-        if inst_time_coord in ds_inst.coords and accum_time_coord in ds_accum.coords:
-            inst_times = ds_inst[inst_time_coord].values
-            accum_times = ds_accum[accum_time_coord].values
+        inst_norm = _norm_grib_time(ds_inst)
+        accum_norm = _norm_grib_time(ds_accum)
+        if "time" in inst_norm.coords and "time" in accum_norm.coords:
+            inst_times = inst_norm["time"].values
+            accum_times = accum_norm["time"].values
             common = np.intersect1d(inst_times, accum_times)
             if len(common) > 0:
-                inst_sel = ds_inst.sel({inst_time_coord: common})
-                accum_sel = ds_accum.sel({accum_time_coord: common})
+                inst_sel = inst_norm.sel(time=common)
+                accum_sel = accum_norm.sel(time=common)
                 merged = xr.merge([inst_sel, accum_sel], compat="override")
             else:
-                merged = xr.merge(sub_ds, compat="override")
+                merged = xr.merge([_norm_grib_time(s) for s in sub_ds], compat="override")
         else:
-            merged = xr.merge(sub_ds, compat="override")
+            merged = xr.merge([_norm_grib_time(s) for s in sub_ds], compat="override")
     else:
-        merged = sub_ds[0] if len(sub_ds) == 1 else xr.merge(sub_ds, compat="override")
+        merged = sub_ds[0] if len(sub_ds) == 1 else xr.merge([_norm_grib_time(s) for s in sub_ds], compat="override")
 
     normalized = _normalize_era5_coords_and_time(merged)
     return _attach_composite_close(normalized, sub_ds)
@@ -1238,6 +1286,37 @@ def _attach_composite_close(target: xr.Dataset, sources: Sequence[xr.Dataset]) -
     return target
 
 
+def _disambiguate_single_vs_pressure_geopotential(parts: Sequence[xr.Dataset]) -> List[xr.Dataset]:
+    """
+    Preserve both single-level and pressure-level geopotential when merging ERA5 streams.
+
+    Renames single-level ``geopotential`` / ``z`` (without a pressure-level dimension)
+    to ``surface_geopotential`` whenever a pressure-level dataset in ``parts`` also
+    contains ``geopotential`` / ``z``.
+    """
+    level_dims = ("level", "pressure_level", "isobaricInhPa")
+    has_pressure_geopot = any(
+        v in ds.data_vars and any(d in ds[v].dims for d in level_dims)
+        for ds in parts
+        for v in ("geopotential", "z")
+    )
+    if not has_pressure_geopot:
+        return list(parts)
+
+    disambiguated: List[xr.Dataset] = []
+    for ds in parts:
+        renames: Dict[str, str] = {}
+        for v in ("geopotential", "z"):
+            if (
+                v in ds.data_vars
+                and not any(d in ds[v].dims for d in level_dims)
+                and "surface_geopotential" not in ds.data_vars
+            ):
+                renames[v] = "surface_geopotential"
+        disambiguated.append(ds.rename(renames) if renames else ds)
+    return disambiguated
+
+
 def _merge_era5_datasets(datasets: Sequence[xr.Dataset]) -> xr.Dataset:
     """Merge and concatenate normalized ERA5 datasets along ``time`` without duplicate timestamps."""
     try:
@@ -1247,7 +1326,13 @@ def _merge_era5_datasets(datasets: Sequence[xr.Dataset]) -> xr.Dataset:
             sample_vars = set(datasets[0].data_vars)
             same_vars = all(set(d.data_vars) == sample_vars for d in datasets)
             if same_vars and "time" in datasets[0].dims:
-                combined = xr.concat(list(datasets), dim="time", coords="minimal", compat="override")
+                combined = xr.concat(
+                    list(datasets),
+                    dim="time",
+                    data_vars="minimal",
+                    coords="minimal",
+                    compat="override",
+                )
             else:
                 grouped: Dict[Tuple[str, ...], List[xr.Dataset]] = {}
                 for d in datasets:
@@ -1259,11 +1344,21 @@ def _merge_era5_datasets(datasets: Sequence[xr.Dataset]) -> xr.Dataset:
                         merged_groups.append(group_ds[0])
                     elif "time" in group_ds[0].dims:
                         merged_groups.append(
-                            xr.concat(group_ds, dim="time", coords="minimal", compat="override")
+                            xr.concat(
+                                group_ds,
+                                dim="time",
+                                data_vars="minimal",
+                                coords="minimal",
+                                compat="override",
+                            )
                         )
                     else:
                         merged_groups.append(xr.merge(group_ds, compat="override"))
-                combined = merged_groups[0] if len(merged_groups) == 1 else xr.merge(merged_groups, compat="override")
+                if len(merged_groups) == 1:
+                    combined = merged_groups[0]
+                else:
+                    merged_groups = _disambiguate_single_vs_pressure_geopotential(merged_groups)
+                    combined = xr.merge(merged_groups, compat="override")
 
         normalized = _normalize_era5_coords_and_time(combined)
         return _attach_composite_close(normalized, datasets)
@@ -1639,14 +1734,14 @@ class ERA5Extractor(BaseGriddedExtractor):
         except ImportError as exc:
             raise ImportError(
                 "obstore is required for CDS ARCO Zarr loading. "
-                "Please install it with: pip install obstore>=0.10.0 or pip install 'masharikiweather[arco]'"
+                "Please install it with: pip install obstore>=0.10.0"
             ) from exc
         try:
             from zarr.storage import ObjectStore
         except ImportError as exc:
             raise ImportError(
                 "zarr>=3.0.0 with zarr.storage.ObjectStore is required for CDS ARCO Zarr loading. "
-                "Please install it with: pip install 'zarr>=3.0.0' or pip install 'masharikiweather[arco]'"
+                "Please install it with: pip install 'zarr>=3.0.0'"
             ) from exc
 
         parsed_bbox = self.parse_bbox(bbox)
@@ -2447,29 +2542,46 @@ class ERA5Extractor(BaseGriddedExtractor):
             if cov is not None:
                 ex_min, ex_max, ex_vars, ex_bbox = cov
                 vars_ok = True
-                if (
-                    norm_vars is not None
-                    and norm_vars != "all"
-                    and not (isinstance(norm_vars, list) and "all" in norm_vars)
-                ):
-                    for req_v in norm_vars:
-                        if harmonize:
-                            expected_canon = canonicalize_era5_variable(req_v)
-                            if expected_canon not in ex_vars:
-                                vars_ok = False
-                                break
-                        else:
-                            cands = get_era5_variable_candidates(req_v)
-                            if not any(c in ex_vars for c in cands):
-                                vars_ok = False
-                                break
+                is_all_vars = (
+                    norm_vars == "all"
+                    or (isinstance(norm_vars, list) and "all" in norm_vars)
+                )
+                if is_all_vars:
+                    expected_all: List[str] = []
+                    if data_levels in ("single", "both"):
+                        expected_all.extend(self.single_fields)
+                    if data_levels in ("pressure", "both"):
+                        expected_all.extend(self.pressure_fields)
+                    req_check_list = expected_all
+                elif norm_vars is not None:
+                    req_check_list = list(norm_vars)
+                else:
+                    req_check_list = []
+
+                for req_v in req_check_list:
+                    if harmonize:
+                        expected_canon = canonicalize_era5_variable(req_v)
+                        alt_geopot = (
+                            expected_canon == "geopotential"
+                            and "surface_geopotential" in ex_vars
+                        )
+                        if expected_canon not in ex_vars and not alt_geopot:
+                            vars_ok = False
+                            break
+                    else:
+                        cands = list(get_era5_variable_candidates(req_v))
+                        if req_v in ("geopotential", "z"):
+                            cands.append("surface_geopotential")
+                        if not any(c in ex_vars for c in cands):
+                            vars_ok = False
+                            break
                 bbox_ok = (
                     ex_bbox is None
                     or (
-                        ex_bbox[0] <= box.lat_min + 0.25
-                        and ex_bbox[1] <= box.lon_min + 0.25
-                        and ex_bbox[2] >= box.lat_max - 0.25
-                        and ex_bbox[3] >= box.lon_max - 0.25
+                        ex_bbox[0] <= box.lat_min + 0.05
+                        and ex_bbox[1] <= box.lon_min + 0.05
+                        and ex_bbox[2] >= box.lat_max - 0.05
+                        and ex_bbox[3] >= box.lon_max - 0.05
                     )
                 )
                 if vars_ok and bbox_ok:
@@ -2710,6 +2822,8 @@ class ERA5Extractor(BaseGriddedExtractor):
                                         ds_part.close()
                                 if not opened_parts:
                                     continue
+                                if len(opened_parts) > 1:
+                                    opened_parts = _disambiguate_single_vs_pressure_geopotential(opened_parts)
                                 merged_win = (
                                     opened_parts[0]
                                     if len(opened_parts) == 1

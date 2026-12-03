@@ -1,5 +1,5 @@
 """
-Phase 4 public API surface and deprecation shim tests (MW-59, DEC-032).
+Public API surface and deprecation shim tests.
 
 Verifies:
 - Deleted legacy aliases, duplicated helpers, and redundant wrapper shims are absent
@@ -180,12 +180,16 @@ def test_trimmed_public_api_and_no_duplicate_helpers() -> None:
         assert resolved is not None, f"extract.{name!r} resolved to None"
 
     # Verify canonical public methods and symbols exist
+    import masharikiweather.extract.pipelines as pipelines_mod
+
     assert callable(getattr(MasharikiWeatherDataset, "get_source_observations", None))
     assert callable(getattr(MasharikiWeatherDataset, "load_gridded_datasets", None))
     assert callable(getattr(masharikiweather, "extract_stations", None))
     assert callable(getattr(masharikiweather, "extract_gridded", None))
-    assert masharikiweather.extract_stations is dataset_mod.extract_stations
-    assert masharikiweather.extract_gridded is dataset_mod.extract_gridded
+    assert masharikiweather.extract_stations is pipelines_mod.extract_stations
+    assert masharikiweather.extract_gridded is pipelines_mod.extract_gridded
+    assert not hasattr(dataset_mod, "extract_stations")
+    assert not hasattr(dataset_mod, "extract_gridded")
 
     for canonical_api_sym in (
         "build_mashariki_definitions",
@@ -209,6 +213,8 @@ def test_deprecation_shims_emit_warnings_and_delegate(
     Verify all retained 1-release deprecation shims emit DeprecationWarning and
     delegate faithfully to their canonical replacements.
     """
+    import masharikiweather.extract.pipelines as pipelines_mod
+
     # 1. pull_station_data -> extract_stations
     station_calls: List[Dict[str, Any]] = []
     sentinel_station_df = pd.DataFrame({"time": [pd.Timestamp("2023-01-01")], "2m_temperature": [22.0]})
@@ -217,9 +223,9 @@ def test_deprecation_shims_emit_warnings_and_delegate(
         station_calls.append(dict(kwargs))
         return sentinel_station_df
 
-    monkeypatch.setattr(dataset_mod, "extract_stations", _mock_extract_stations)
+    monkeypatch.setattr(pipelines_mod, "extract_stations", _mock_extract_stations)
     with pytest.warns(DeprecationWarning, match="0.4.0"):
-        res_station = dataset_mod.pull_station_data(
+        res_station = pipelines_mod.pull_station_data(
             source="tahmo",
             start_date="2023-01-01",
             end_date="2023-01-02",
@@ -239,9 +245,9 @@ def test_deprecation_shims_emit_warnings_and_delegate(
         gridded_calls.append(dict(kwargs))
         return sentinel_gridded_path
 
-    monkeypatch.setattr(dataset_mod, "extract_gridded", _mock_extract_gridded)
+    monkeypatch.setattr(pipelines_mod, "extract_gridded", _mock_extract_gridded)
     with pytest.warns(DeprecationWarning, match="0.4.0"):
-        res_gridded = dataset_mod.pull_gridded_data(
+        res_gridded = pipelines_mod.pull_gridded_data(
             source="era5",
             start_date="2023-01-01",
             end_date="2023-01-02",

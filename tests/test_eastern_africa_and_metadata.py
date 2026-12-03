@@ -38,7 +38,7 @@ class TestEasternAfricaDomainAndCountries:
         assert EAST_AFRICA_BBOX == EASTERN_AFRICA_BBOX
 
     def test_eastern_africa_12_countries_inventory(self) -> None:
-        """Verify the 12 canonical countries defined in AI4Weather."""
+        """Verify the 12 canonical Eastern Africa countries."""
         expected_codes = {"KE", "UG", "TZ", "RW", "BI", "ET", "SS", "CD", "ER", "DJ", "MW", "SO"}
         assert set(EASTERN_AFRICA_COUNTRIES.keys()) == expected_codes
         assert EAST_AFRICA_COUNTRIES == EASTERN_AFRICA_COUNTRIES

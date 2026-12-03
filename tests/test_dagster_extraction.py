@@ -2,17 +2,17 @@
 Unit and Integration Tests for the Composable Operational Dagster Control Plane.
 
 Verifies:
-1. Bare import isolation (MW-24), clean exports, absence of stray root symlink, and MW-59 API pruning.
-2. ParquetStationIOManager & ZarrGriddedIOManager atomic writes (MW-41), zero-copy PyArrow
-   metadata reads (MW-38), canonical column/path layout (MW-09), and bidirectional multi-partition
-   TimeWindowPartitionMapping loading (MW-60).
+1. Bare import isolation, clean exports, absence of stray root symlink, and API pruning.
+2. ParquetStationIOManager & ZarrGriddedIOManager atomic writes, zero-copy PyArrow
+   metadata reads, canonical column/path layout, and bidirectional multi-partition
+   TimeWindowPartitionMapping loading.
 3. Registry-driven asset definitions, partition definitions, BackfillPolicy.multi_run,
    retry policies, concurrency op_tags, worker caps, and IMERG transition boundary.
-4. Strict exception propagation without silent synthetic fallback (MW-08) and half-open
-   [start, end) tz-naive UTC partition bounds (MW-25, MW-27).
-5. End-to-end Dagster materialization round-trip into PathResolver & MasharikiWeatherDataset (MW-09).
+4. Strict exception propagation without silent synthetic fallback and half-open
+   [start, end) tz-naive UTC partition bounds.
+5. End-to-end Dagster materialization round-trip into PathResolver & MasharikiWeatherDataset.
 6. Composable Definitions.merge, blocking @asset_check quality gates, AutomationCondition presets,
-   trailing-window late-telemetry sensors, schedules/freshness, and third-party plugins (MW-60).
+   trailing-window late-telemetry sensors, schedules/freshness, and third-party plugins.
 """
 
 from datetime import datetime, timezone
@@ -89,7 +89,7 @@ from masharikiweather.extract.apis.units import CANONICAL_UNITS
 
 
 def test_imports_cleanliness_and_api_pruning() -> None:
-    """Verify clean Dagster exports, absence of root extract symlink, and MW-59 pruning."""
+    """Verify clean Dagster exports, absence of root extract symlink, and duplicate-helper pruning."""
     import masharikiweather.extract as mw_extract
     from masharikiweather.extract.apis import dagster_assets, dagster_pipeline
 
@@ -105,7 +105,7 @@ def test_imports_cleanliness_and_api_pruning() -> None:
     assert callable(materialize_extraction)
     assert callable(build_mashariki_definitions)
 
-    # MW-59: duplicated helpers removed from Dagster modules
+    # Duplicated helpers removed from Dagster modules
     assert not hasattr(dagster_assets, "decode_cds_insitu_dataframe")
     assert not hasattr(dagster_assets, "write_station_metadata_parquets")
     assert not hasattr(dagster_pipeline, "decode_cds_insitu_dataframe")
@@ -180,7 +180,7 @@ def test_parquet_io_manager_uses_pyarrow_read_metadata(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-38: ParquetStationIOManager inspects Path outputs via pyarrow.parquet.read_metadata."""
+    """Verify ParquetStationIOManager inspects Path outputs via pyarrow.parquet.read_metadata."""
     src_file = tmp_path / "staged_input.parquet"
     pd.DataFrame(
         {
@@ -261,7 +261,7 @@ def test_atomic_io_managers_preserve_existing_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-41: failed atomic writes leave pre-existing Parquet/Zarr partitions untouched."""
+    """Verify failed atomic writes leave pre-existing Parquet/Zarr partitions untouched."""
     parquet_io = ParquetStationIOManager(root_dir=str(tmp_path))
     target_parquet = tmp_path / "obs" / "atomic_test" / "all.parquet"
     target_parquet.parent.mkdir(parents=True, exist_ok=True)
@@ -360,7 +360,7 @@ def test_dagster_assets_propagate_errors_without_synthetic_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-08: Dagster assets re-raise extraction failures, trigger retry policy, and gate placeholders on MW_ALLOW_SYNTHETIC_FALLBACK."""
+    """Verify Dagster assets re-raise extraction failures, trigger retry policy, and gate placeholders on MW_ALLOW_SYNTHETIC_FALLBACK."""
     monkeypatch.delenv("MW_ALLOW_SYNTHETIC_FALLBACK", raising=False)
     attempts = {"count": 0}
 
@@ -456,7 +456,7 @@ def test_half_open_partition_boundaries_and_tz_naive_utc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-25/MW-27: adjacent partitions receive non-overlapping [start, end - 1us] tz-naive UTC bounds."""
+    """Verify adjacent partitions receive non-overlapping [start, end - 1us] tz-naive UTC bounds."""
     recorded_bounds: List[tuple[pd.Timestamp, pd.Timestamp]] = []
 
     class _BoundaryExtractor:
@@ -600,7 +600,7 @@ def test_dagster_materialize_roundtrips_into_dataset(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify MW-09: Dagster canonical disk layout & metadata catalogs load cleanly in MasharikiWeatherDataset."""
+    """Verify Dagster canonical disk layout & metadata catalogs load cleanly in MasharikiWeatherDataset."""
     from masharikiweather.dataset import MasharikiWeatherDataset
 
     class _RoundtripTAHMO:
@@ -663,11 +663,12 @@ def test_dagster_materialize_roundtrips_into_dataset(
     assert res[0].success
 
     resolver = PathResolver(tmp_path)
-    obs_parquet = resolver.obs_partition_path("tahmo", "2023-01-01")
+    obs_parquet = resolver.obs_partition_path("tahmo", "2023-01-01", dataset_tier="controlled")
     inst_parquet = resolver.obs_installation_path("tahmo")
     params_parquet = resolver.obs_parameters_path("tahmo")
 
     assert obs_parquet.is_file()
+    assert (obs_parquet.parent / "manifest.json").is_file()
     assert inst_parquet.is_file()
     assert params_parquet.is_file()
 
@@ -695,7 +696,7 @@ def test_definitions_merge_and_blocking_checks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify MW-60:
+    Verify Dagster factory composition and quality gates:
     - build_mashariki_definitions composes cleanly via dg.Definitions.merge
     - TimeWindowPartitionMapping(start_offset=-7, end_offset=0) delivers rolling MultiIndex DataFrames
     - Blocking @asset_check(..., blocking=True) halts downstream materialization on bad data
@@ -842,7 +843,7 @@ def test_definitions_merge_gridded_rolling_window_and_oob_timestamp_blocking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Verify MW-60 gridded and temporal-boundary E2E composition:
+    Verify gridded and temporal-boundary E2E composition:
     1. ZarrGriddedIOManager.load_input handles TimeWindowPartitionMapping(start_offset=-7, end_offset=0)
        returning lazily chunked multi-partition Datasets sorted ascending in tz-naive UTC time.
     2. Out-of-window timestamps on both gridded Zarr and station Parquet partitions fail
@@ -1095,7 +1096,7 @@ def test_standalone_check_validators_catch_all_defect_classes() -> None:
 
 
 def test_third_party_plugin_works_in_build_mashariki_definitions(tmp_path: Path) -> None:
-    """Verify MW-60: third-party @register_source plugin works in build_mashariki_definitions with zero core edits."""
+    """Verify third-party @register_source plugin works in build_mashariki_definitions with zero core edits."""
     plugin_name = "test_chirps_plugin"
     plugin_spec = SourceSpec(
         name=plugin_name,
@@ -1212,3 +1213,166 @@ def test_format_duration_and_storage_size(tmp_path: Path) -> None:
 
     sz = get_partition_storage_size(tmp_path, "test_asset", "2023-01-01")
     assert sz == 1024
+
+
+def test_dagster_tahmo_raw_and_controlled_coexistence_with_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify Dagster materialize_extraction supports TAHMO dataset='raw' and
+    include_quality_flags=True independently of 'controlled', passes blocking
+    asset checks, writes Parquet schema metadata and manifest.json, and round-trips
+    into MasharikiWeatherDataset(..., tahmo_dataset=...).
+    """
+    import json
+    import pyarrow.parquet as pq
+    from masharikiweather.dataset import MasharikiWeatherDataset
+    from masharikiweather.extract.apis.registry import SourceRegistry
+
+    captured_calls: List[Dict[str, Any]] = []
+
+    class _TieredStubTAHMO:
+        def __init__(
+            self,
+            output_dir: Path,
+            dataset: str = "controlled",
+            include_quality_flags: bool = False,
+            **kwargs: Any,
+        ) -> None:
+            self.output_dir = Path(output_dir)
+            self.dataset = dataset
+            self.include_quality_flags = include_quality_flags
+            captured_calls.append(
+                {
+                    "output_dir": self.output_dir,
+                    "dataset": self.dataset,
+                    "include_quality_flags": self.include_quality_flags,
+                }
+            )
+
+        def get_stations(self, bbox: Any = None) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {
+                        "station_id": "TA00101",
+                        "station_name": "Nyeri Test",
+                        "latitude": -0.42,
+                        "longitude": 36.95,
+                        "elevation": 1765.0,
+                        "country": "KE",
+                        "network": "tahmo",
+                        "source": "tahmo",
+                    }
+                ]
+            )
+
+        def extract(
+            self,
+            start_date: pd.Timestamp,
+            end_date: pd.Timestamp,
+            include_quality_flags: Optional[bool] = None,
+            **kwargs: Any,
+        ) -> Dict[str, pd.DataFrame]:
+            times = pd.date_range(start_date, periods=3, freq="1h", tz="UTC")
+            if self.dataset == "raw":
+                payload: Dict[str, Any] = {
+                    "2m_temperature": [20.0, 42.0, 22.0],
+                    "total_precipitation": [0.0, 1.5, 0.0],
+                }
+            else:
+                payload = {
+                    "2m_temperature": [20.0, np.nan, 22.0],
+                    "total_precipitation": [0.0, 1.5, 0.0],
+                }
+            use_qf = (
+                self.include_quality_flags
+                if include_quality_flags is None
+                else bool(include_quality_flags)
+            )
+            if use_qf:
+                payload["2m_temperature_quality_flag"] = [1.0, 0.0, 1.0]
+            return {"TA00101": pd.DataFrame(payload, index=pd.DatetimeIndex(times, name="time"))}
+
+    monkeypatch.setattr(
+        SourceRegistry,
+        "resolve_extractor_class",
+        classmethod(lambda cls, name: _TieredStubTAHMO),
+    )
+
+    storage_cfg = MasharikiStorageConfig(root_dir=str(tmp_path))
+    mw_defs = build_mashariki_definitions(
+        sources=["tahmo"],
+        partitions_def=tahmo_partitions,
+        storage=storage_cfg,
+        enable_checks=True,
+    )
+    tahmo_asset = next(a for a in mw_defs.assets if a.key == ASSET_KEY_TAHMO)
+    tahmo_checks = [
+        c for c in mw_defs.asset_checks
+        if any(spec.asset_key == ASSET_KEY_TAHMO for spec in c.check_specs)
+    ]
+
+    # 1. Materialize raw tier with quality flags + blocking asset checks
+    res_raw = materialize_extraction(
+        assets=[tahmo_asset, *tahmo_checks],
+        partition_keys=["2023-02-01"],
+        root_dir=tmp_path,
+        dataset="raw",
+        include_quality_flags=True,
+        show_progress=False,
+    )
+    assert res_raw[0].success
+    assert all(ev.passed for ev in res_raw[0].get_asset_check_evaluations())
+
+    # 2. Materialize controlled tier into isolated sibling directory
+    res_ctrl = materialize_extraction(
+        assets=[tahmo_asset, *tahmo_checks],
+        partition_keys=["2023-02-01"],
+        root_dir=tmp_path,
+        dataset="controlled",
+        show_progress=False,
+    )
+    assert res_ctrl[0].success
+    assert all(ev.passed for ev in res_ctrl[0].get_asset_check_evaluations())
+
+    resolver = PathResolver(tmp_path)
+    raw_pq = resolver.obs_partition_path("tahmo", "2023-02-01", dataset_tier="raw")
+    ctrl_pq = resolver.obs_partition_path("tahmo", "2023-02-01", dataset_tier="controlled")
+    assert raw_pq.is_file()
+    assert ctrl_pq.is_file()
+    assert pq.read_schema(raw_pq).metadata[b"mw_dataset"] == b"raw"
+    assert pq.read_schema(raw_pq).metadata[b"mw_include_quality_flags"] == b"True"
+    assert pq.read_schema(ctrl_pq).metadata[b"mw_dataset"] == b"controlled"
+
+    raw_manifest = json.loads((raw_pq.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert raw_manifest["dataset"] == "raw"
+    assert raw_manifest["quality_control_applied"] is False
+    assert raw_manifest["include_quality_flags"] is True
+    assert raw_manifest["artifacts"]["2023-02-01"]["filename"] == "2023-02-01.parquet"
+
+    assert captured_calls[0]["dataset"] == "raw"
+    assert captured_calls[0]["include_quality_flags"] is True
+    assert captured_calls[1]["dataset"] == "controlled"
+
+    # 3. Round-trip into MasharikiWeatherDataset by tier
+    monkeypatch.setattr(MasharikiWeatherDataset, "interpolate_topography", lambda self, *a, **kw: None)
+    ds_raw = MasharikiWeatherDataset(
+        root_dir=str(tmp_path),
+        source_obs=["tahmo"],
+        years=[2023],
+        tahmo_dataset="raw",
+        use_hf=False,
+    )
+    ds_ctrl = MasharikiWeatherDataset(
+        root_dir=str(tmp_path),
+        source_obs=["tahmo"],
+        years=[2023],
+        tahmo_dataset="controlled",
+        use_hf=False,
+    )
+    assert ("TA00101", "2m_temperature_quality_flag") not in ds_raw.observations.columns
+    assert ds_raw.observations.loc[pd.Timestamp("2023-02-01 01:00:00"), ("TA00101", "2m_temperature")] == pytest.approx(42.0)
+    assert np.isnan(ds_ctrl.observations.loc[pd.Timestamp("2023-02-01 01:00:00"), ("TA00101", "2m_temperature")])
+    ds_raw.close()
+    ds_ctrl.close()

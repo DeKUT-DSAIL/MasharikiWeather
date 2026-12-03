@@ -75,7 +75,7 @@ class CHIRPSExtractor(BaseGriddedExtractor):
     extractor_name: str = "chirps"
 
     def __init__(self, output_dir: Optional[Union[str, Path]] = None, **kwargs: Any) -> None:
-        self.output_dir = Path(output_dir) if output_dir is not None else Path("./mashariki_data/gridded/chirps")
+        self.output_dir = Path(output_dir) if output_dir is not None else Path("./mashariki-data/gridded/chirps")
 
     def extract(
         self,
@@ -111,7 +111,7 @@ class CHIRPSExtractor(BaseGriddedExtractor):
         if save_zarr:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             zarr_path = self.output_dir / f"{start_dt.strftime('%Y-%m')}.zarr"
-            ds.to_zarr(zarr_path, mode="w")
+            ds.to_zarr(zarr_path, mode="w", consolidated=False)
             return zarr_path
         return ds
 ```
@@ -183,7 +183,7 @@ class LocalGaugeExtractor(BaseStationExtractor):
     network_name: str = "local_gauge"
 
     def __init__(self, output_dir: Optional[Union[str, Path]] = None, **kwargs: Any) -> None:
-        self.output_dir = Path(output_dir) if output_dir is not None else Path("./mashariki_data/obs/local_gauge")
+        self.output_dir = Path(output_dir) if output_dir is not None else Path("./mashariki-data/obs/local_gauge")
 
     def get_stations(
         self,
@@ -193,8 +193,8 @@ class LocalGaugeExtractor(BaseStationExtractor):
         """Return station inventory filtered to an optional SpatialBoundingBox."""
         stations = pd.DataFrame(
             [
-                {"station_id": "LG001", "station_name": "Nyeri Ridge", "latitude": -0.42, "longitude": 36.95, "elevation": 1759.0},
-                {"station_id": "LG002", "station_name": "Kisumu Basin", "latitude": -0.09, "longitude": 34.76, "elevation": 1131.0},
+                {"station_id": "LG001", "name": "Nyeri Ridge", "latitude": -0.42, "longitude": 36.95, "elevation": 1759.0},
+                {"station_id": "LG002", "name": "Kisumu Basin", "latitude": -0.09, "longitude": 34.76, "elevation": 1131.0},
             ]
         )
         parsed = self.parse_bbox(bbox)
@@ -267,7 +267,7 @@ ea_bbox = SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42
 
 # 1. Inspect or instantiate directly via SourceRegistry
 print("Registered gridded sources:", SourceRegistry.list_sources(modality="gridded"))
-chirps_extractor = SourceRegistry.create_extractor("chirps", output_dir="./mashariki_data/gridded/chirps")
+chirps_extractor = SourceRegistry.create_extractor("chirps", output_dir="./mashariki-data/gridded/chirps")
 
 # 2. Extract through canonical top-level entrypoints
 extract_gridded(
@@ -276,7 +276,7 @@ extract_gridded(
     end_date="2023-01-31",
     bbox=ea_bbox,
     variables=["total_precipitation"],
-    output_dir="./mashariki_data/gridded/chirps",
+    output_dir="./mashariki-data/gridded/chirps",
     save_zarr=True,
 )
 
@@ -285,13 +285,13 @@ extract_stations(
     start_date="2023-01-01",
     end_date="2023-01-07",
     bbox=ea_bbox,
-    output_dir="./mashariki_data/obs/local_gauge",
+    output_dir="./mashariki-data/obs/local_gauge",
     save_parquet=True,
 )
 
 # 3. Query custom station observations through MasharikiWeatherDataset
 dataset = MasharikiWeatherDataset(
-    root="./mashariki_data",
+    root="./mashariki-data",
     years=[2023],
     source_obs=["local_gauge"],
     freq="h",
@@ -307,11 +307,7 @@ obs_df, mask_df = dataset.get_source_observations(
 
 ## Part 2: Operational Dagster Composition
 
-Dagster is an optional dependency isolated from bare `import masharikiweather` imports. Install the orchestration extra before using Dagster definitions, checks, or sensors:
-
-```bash
-pip install "masharikiweather[orchestration]"
-```
+Dagster (`dagster>=1.8.0`) is installed automatically by `pip install masharikiweather` and imported lazily so bare `import masharikiweather` imports do not load Dagster at import time.
 
 ### 2.1 Building Parameterized Definitions with `build_mashariki_definitions`
 
@@ -340,7 +336,7 @@ mw_defs = build_mashariki_definitions(
     },
     automation_condition=INGESTION_CRON_CONDITION("0 2 * * *"),
     storage=MasharikiStorageConfig(
-        root_dir="./mashariki_data",
+        root_dir="./mashariki-data",
         parquet_compression="snappy",
         zarr_format=3,
     ),
@@ -383,7 +379,7 @@ daily_partitions = dg.DailyPartitionsDefinition(start_date="2023-01-01")
 mw_defs = build_mashariki_definitions(
     sources=["tahmo", "era5"],
     partitions_def=daily_partitions,
-    storage=MasharikiStorageConfig(root_dir="./mashariki_data"),
+    storage=MasharikiStorageConfig(root_dir="./mashariki-data"),
     enable_checks=True,
 )
 
@@ -447,7 +443,7 @@ from masharikiweather.extract.apis.dagster_pipeline import materialize_extractio
 results = materialize_extraction(
     sources=["tahmo", "era5"],
     partition_keys=["2023-01-01", "2023-02-01"],
-    root_dir="./mashariki_data",
+    root_dir="./mashariki-data",
     max_workers=4,
     resume=True,
 )

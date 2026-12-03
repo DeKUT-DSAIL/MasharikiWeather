@@ -1,7 +1,7 @@
 """
-Phase 4 QA test suite for auxiliary point-API reanalysis and satellite wrappers.
+QA test suite for auxiliary point-API reanalysis and satellite wrappers.
 
-Covers MW-43, MW-53, MW-54, and MW-60 across all 8 canonical point wrappers:
+Covers shared error/retry resilience, HTTP handling, and plugin registration across all 8 canonical point wrappers:
 - Reanalysis: CAMS, MERRA2, OpenMeteo
 - Satellite: NASAPower, PVGIS, SARAH3, LANDSAF, TROPOMI
 
@@ -1189,7 +1189,7 @@ def test_no_duplicated_safe_request_in_common_modules() -> None:
     """
     Verify neither reanalysis.common nor satellite.common defines _safe_request,
     _parse_date, _normalize_locations, or _BaseDatasetWrapper, and both re-export
-    canonical primitives from base.py and resilience.py without duplication (MW-53, MW-59).
+    canonical primitives from base.py and resilience.py without duplication.
     """
     forbidden_symbols = (
         "_safe_request",

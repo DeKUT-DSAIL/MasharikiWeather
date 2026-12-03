@@ -683,7 +683,7 @@ def test_cds_insitu_to_dataset_excludes_metadata_from_params(
     monkeypatch: Any,
 ) -> None:
     """
-    Verify MW-10 round-trip: CDS In-Situ Parquet tables containing station
+    Verify round-trip: CDS In-Situ Parquet tables containing station
     metadata and QC columns do not leak latitude/longitude/elevation/station_name
     or quality_flag columns into MasharikiWeatherDataset.observations parameters,
     while populating station coordinates in stations_table.
@@ -746,7 +746,7 @@ def test_cds_insitu_real_zip_netcdf_end_to_end_into_dataset(
 ) -> None:
     """
     Verify full real-format E2E round-trip: ZIP-wrapped NetCDF4 -> CDSInSituExtractor ->
-    canonical Parquet + metadata catalogs -> MasharikiWeatherDataset (`MW-56`).
+    canonical Parquet + metadata catalogs -> MasharikiWeatherDataset.
     """
     from masharikiweather.dataset import MasharikiWeatherDataset
 

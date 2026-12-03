@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import gc
+import json
 import logging
 import os
 import re
@@ -24,7 +25,7 @@ import ssl
 import threading
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
@@ -97,6 +98,7 @@ TAHMO_SHORT_TO_CANONICAL: Dict[str, str] = {
     "sd": "sunshine_duration",
     "sm": "soil_moisture",
     "sr": "surface_downwelling_shortwave_flux",
+    "ra": "surface_downwelling_shortwave_flux",
     "tc": "canopy_temperature",
     "td": "2m_dewpoint_temperature",
     "te": "2m_temperature",
@@ -136,8 +138,11 @@ TAHMO_SHORT_TO_CANONICAL: Dict[str, str] = {
     "lightning_distance": "lightning_average_distance",
     "lightning_events": "lightning_strike_count",
     "logger_battery": "logger_battery_voltage",
+    "lb_logger": "logger_battery_voltage",
     "logger_pressure": "logger_internal_pressure",
+    "lp_logger": "logger_internal_pressure",
     "logger_temperature": "logger_internal_temperature",
+    "lt_logger": "logger_internal_temperature",
     "electrical_conductivity": "soil_electrical_conductivity",
     "pore_water_electrical_conductivity": "water_electrical_conductivity",
     "humidity_sensor_temperature": "relative_humidity_sensor_temperature",
@@ -572,6 +577,31 @@ _KNOWN_TAHMO_NAMES: Set[str] = {
 }
 
 
+def _resolve_tahmo_output_dir(
+    output_dir: Optional[Union[str, Path]],
+    dataset: str,
+) -> Tuple[Path, Path]:
+    """
+    Resolve ``(base_output_dir, tiered_output_dir)`` for TAHMO extractions so
+    ``controlled`` and ``raw`` feeds reside in isolated tier subdirectories.
+
+    Mathematical docstring:
+    Input: Optional ``output_dir`` path and normalized ``dataset`` in ``('controlled', 'raw')``.
+    Output: Tuple ``(base_dir, target_dir)`` where ``target_dir`` ends with
+            ``'controlled'`` or ``'raw'`` without duplicating the tier suffix.
+    """
+    base_dir = Path(output_dir) if output_dir is not None else PathResolver().obs_dir("tahmo")
+    tail = base_dir.name.lower()
+    if tail == dataset:
+        return base_dir.parent, base_dir
+    if tail in DATASETS:
+        raise ValueError(
+            f"output_dir tail '{base_dir.name}' conflicts with dataset='{dataset}'. "
+            f"Pass the parent directory or a matching '{dataset}' subdirectory."
+        )
+    return base_dir, base_dir / dataset
+
+
 def _split_sensor_column(col_name: str) -> Tuple[str, Optional[str]]:
     """
     Split a column name into ``(variable_name, sensor_id)`` without corrupting
@@ -670,8 +700,10 @@ def _get_tahmo_aggregation(var_name: str, *, integrate_radiation: bool = False) 
             ('pr', 'cp', 'pd', 'pt', 'le', 'sd'), and 'mean' for intensive state/rate variables.
     """
     base_var, _ = _split_sensor_column(str(var_name))
+    if base_var.lower().endswith("_quality_flag"):
+        return "last"
     short_code = tahmo_canonical_to_short(base_var)
-    if integrate_radiation and short_code == "sr":
+    if integrate_radiation and short_code in ("sr", "ra"):
         return "sum"
     try:
         return SourceRegistry.resolve_variable("tahmo", base_var).aggregation
@@ -802,6 +834,7 @@ class TAHMOExtractor(BaseStationExtractor):
         ca_bundle: Optional[Union[str, Path]] = None,
         max_workers: Optional[int] = 4,
         harmonize: bool = True,
+        include_quality_flags: bool = False,
     ) -> None:
         """
         Initialize TAHMO ground station extraction engine with authentication and output cache.
@@ -809,8 +842,10 @@ class TAHMOExtractor(BaseStationExtractor):
         Parameters
         ----------
         output_dir : Optional[Union[str, Path]], default None
-            Directory path where extracted station observations and metadata will be saved.
-            Defaults to ``PathResolver().obs_dir("tahmo")``.
+            Base or tier-qualified directory path where extracted station observations
+            and metadata will be saved. Defaults to ``PathResolver().obs_dir("tahmo")``,
+            and automatically scopes writes into ``{output_dir}/{dataset}`` unless the
+            supplied path already ends with ``controlled`` or ``raw``.
         api_key : Optional[str]
             TAHMO DataHub API key.
         api_secret : Optional[str]
@@ -840,14 +875,16 @@ class TAHMOExtractor(BaseStationExtractor):
         harmonize : bool, default True
             Whether to convert raw TAHMO units (e.g., hPa -> Pa) to canonical units
             via ``units.py`` on ingestion.
+        include_quality_flags : bool, default False
+            Whether to retain per-observation quality flags in companion
+            ``<variable>_quality_flag`` columns when returned by the TAHMO API.
         """
-        self.output_dir = (
-            Path(output_dir) if output_dir is not None else PathResolver().obs_dir("tahmo")
-        )
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.dataset = dataset
-        if self.dataset not in DATASETS:
+        norm_dataset = str(dataset).strip().lower()
+        if norm_dataset not in DATASETS:
             raise ValueError(f"dataset must be one of {DATASETS}, received: {dataset}")
+        self.dataset = norm_dataset
+        self.base_output_dir, self.output_dir = _resolve_tahmo_output_dir(output_dir, self.dataset)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.credentials = CredentialsManager.get_tahmo_credentials(
             api_key=api_key, api_secret=api_secret, env_file=env_file
@@ -858,6 +895,7 @@ class TAHMOExtractor(BaseStationExtractor):
         self.auth = HTTPBasicAuth(self.credentials["api_key"], self.credentials["api_secret"])
         self.request_delay = max(0.0, float(request_delay))
         self.harmonize = bool(harmonize)
+        self.include_quality_flags = bool(include_quality_flags)
 
         env_retry_delay = os.getenv("TAHMO_RETRY_DELAY", "").strip()
         if env_retry_delay:
@@ -1159,6 +1197,8 @@ class TAHMOExtractor(BaseStationExtractor):
         self,
         payload: Dict[str, Any],
         variables: Optional[Sequence[str]] = None,
+        *,
+        include_quality_flags: Optional[bool] = None,
     ) -> pd.DataFrame:
         """
         Vectorized parser converting raw TAHMO InfluxDB JSON into a non-destructive flat DataFrame.
@@ -1171,9 +1211,11 @@ class TAHMOExtractor(BaseStationExtractor):
             payload: Dict[str, Any] containing InfluxDB measurement series of shape (N_raw_obs, C_fields)
                 where C_fields includes ['time', 'variable', 'sensor', 'value', 'quality'].
             variables: Optional sequence of C_req requested canonical or short parameter codes.
+            include_quality_flags: Optional override to emit companion ``<var>_quality_flag`` rows.
         Output:
             flat_df: pd.DataFrame of shape (N_valid_obs, 3) with columns ['time', 'col', 'value']
-                where 'col' is formatted as '<variable>_<sensor>' or '<variable>'.
+                where 'col' is formatted as '<variable>_<sensor>' or '<variable>' (and
+                '<variable>_quality_flag[_<sensor>]' when quality flags are retained).
         """
         if not isinstance(payload, dict):
             raise ValueError(f"Invalid TAHMO measurements payload type: {type(payload).__name__}")
@@ -1181,6 +1223,12 @@ class TAHMOExtractor(BaseStationExtractor):
             raise RuntimeError(f"TAHMO API returned error payload: {payload['error']}")
         if "results" not in payload:
             return pd.DataFrame(columns=["time", "col", "value"])
+
+        effective_qf = (
+            self.include_quality_flags
+            if include_quality_flags is None
+            else bool(include_quality_flags)
+        )
 
         filter_codes: Optional[Set[str]] = None
         if variables:
@@ -1212,14 +1260,22 @@ class TAHMOExtractor(BaseStationExtractor):
                 if raw_df.empty:
                     continue
 
+                has_quality_col = "quality" in raw_df.columns
+                raw_quality = (
+                    pd.to_numeric(raw_df["quality"], errors="coerce").astype(np.float32)
+                    if (effective_qf and has_quality_col)
+                    else None
+                )
+
                 # Quality control filter: non-quality 1 values set to NaN
-                if self.dataset == "controlled" and "quality" in raw_df.columns:
+                if self.dataset == "controlled" and has_quality_col:
                     raw_df.loc[raw_df["quality"] != 1, "value"] = np.nan
 
                 # Coerce values safely to numeric float32
                 raw_df["value"] = pd.to_numeric(raw_df["value"], errors="coerce").astype(np.float32)
 
                 # Defensive sensor column naming (never create 'pr_None' or 'pr_nan')
+                has_sensor = None
                 if "sensor" in raw_df.columns:
                     has_sensor = (
                         raw_df["sensor"].notna()
@@ -1236,6 +1292,24 @@ class TAHMOExtractor(BaseStationExtractor):
                     raw_df["col"] = raw_df["variable"].astype(str)
 
                 frames.append(raw_df[["time", "col", "value"]])
+                if raw_quality is not None:
+                    if has_sensor is not None:
+                        qf_col = np.where(
+                            has_sensor,
+                            raw_df["variable"].astype(str) + "_quality_flag_" + raw_df["sensor"].astype(str),
+                            raw_df["variable"].astype(str) + "_quality_flag",
+                        )
+                    else:
+                        qf_col = raw_df["variable"].astype(str) + "_quality_flag"
+                    frames.append(
+                        pd.DataFrame(
+                            {
+                                "time": raw_df["time"].values,
+                                "col": qf_col,
+                                "value": raw_quality.to_numpy(dtype=np.float32, copy=False),
+                            }
+                        )
+                    )
 
         if not frames:
             return pd.DataFrame(columns=["time", "col", "value"])
@@ -1267,9 +1341,10 @@ class TAHMOExtractor(BaseStationExtractor):
         """
         Convert raw TAHMO station columns to canonical units via ``units.py``.
 
-        Converts ``ap`` (surface_pressure), ``lp`` (logger_internal_pressure), and
-        ``vp`` (vapor_pressure) from ``hPa`` to ``Pa``, and normalizes ``sr``
-        (``W m-2``) either as intensive ``surface_downwelling_shortwave_flux``
+        Converts ``ap`` (surface_pressure), ``lp`` / ``lp_logger`` (logger_internal_pressure),
+        and ``vp`` (vapor_pressure) from ``kPa`` to ``Pa``, converts dimensionless
+        ``rh`` (relative_humidity in ``[0, 1]``) to ``%``, and normalizes
+        ``sr`` / ``ra`` (``W m-2``) either as intensive ``surface_downwelling_shortwave_flux``
         (``W m**-2``, ``mean``) or integrated ``surface_solar_radiation_downwards``
         (``J m**-2``, ``sum``) when ``integrate_radiation=True``.
 
@@ -1287,16 +1362,23 @@ class TAHMOExtractor(BaseStationExtractor):
             base_low = base_var.lower()
             short_code = tahmo_canonical_to_short(base_low)
 
-            if short_code in ("ap", "lp", "vp"):
-                try:
-                    spec = SourceRegistry.resolve_variable("tahmo", short_code)
-                    canon_name = spec.canonical_name
-                except Exception:
-                    canon_name = canonicalize_tahmo_variable(short_code)
-                converted = convert_series_units(out[col], canon_name, source_unit="hPa")
+            if short_code in ("ap", "lp", "vp") or base_low == "lp_logger":
+                if base_low == "lp_logger":
+                    canon_name = "logger_internal_pressure"
+                else:
+                    try:
+                        spec = SourceRegistry.resolve_variable("tahmo", short_code)
+                        canon_name = spec.canonical_name
+                    except Exception:
+                        canon_name = canonicalize_tahmo_variable(short_code)
+                converted = convert_series_units(out[col], canon_name, source_unit="kPa")
                 out[col] = pd.to_numeric(converted, errors="coerce").astype(np.float32)
                 out[col].attrs = dict(converted.attrs)
-            elif short_code == "sr":
+            elif short_code == "rh":
+                converted = convert_series_units(out[col], "relative_humidity", source_unit="1")
+                out[col] = pd.to_numeric(converted, errors="coerce").astype(np.float32)
+                out[col].attrs = dict(converted.attrs)
+            elif short_code in ("sr", "ra"):
                 if integrate_radiation:
                     if dt_sec is None and isinstance(out.index, pd.DatetimeIndex):
                         dt_sec = cls._infer_step_seconds(out.index, default=300.0)
@@ -1326,6 +1408,7 @@ class TAHMOExtractor(BaseStationExtractor):
         *,
         harmonize: Optional[bool] = None,
         integrate_radiation: bool = False,
+        include_quality_flags: Optional[bool] = None,
         rate_limiter: Optional[RateLimiter] = None,
     ) -> pd.DataFrame:
         """
@@ -1366,10 +1449,16 @@ class TAHMOExtractor(BaseStationExtractor):
                 params["variable"] = filter_vars[0]
 
             resp_json = self._request(endpoint, params=params, rate_limiter=rate_limiter)
-            chunk_df = self._parse_measurements_fast(resp_json, filter_vars)
+            chunk_df = self._parse_measurements_fast(
+                resp_json,
+                filter_vars,
+                include_quality_flags=include_quality_flags,
+            )
             if not chunk_df.empty:
                 flat_frames.append(chunk_df)
-            cur = next_step + timedelta(seconds=1)
+            if next_step >= e_date:
+                break
+            cur = next_step
 
         if not flat_frames:
             return pd.DataFrame()
@@ -1643,11 +1732,13 @@ class TAHMOExtractor(BaseStationExtractor):
         expected_dataset: str,
         expected_harmonize: bool,
         expected_integrate_radiation: bool,
+        expected_include_quality_flags: bool = False,
         req_vars: Optional[Sequence[str]] = None,
     ) -> bool:
         """
         Validate that a legacy per-station cache Parquet is readable and compatible
-        with requested dataset tier, harmonization, radiation integration, and variables.
+        with requested dataset tier, harmonization, radiation integration, quality flags,
+        and variables.
         """
         try:
             import pyarrow.parquet as pq
@@ -1673,6 +1764,14 @@ class TAHMOExtractor(BaseStationExtractor):
                 ):
                     return False
             elif expected_integrate_radiation:
+                return False
+
+            if b"mw_include_quality_flags" in meta:
+                if meta[b"mw_include_quality_flags"].decode("utf-8", errors="ignore") != str(
+                    bool(expected_include_quality_flags)
+                ):
+                    return False
+            elif expected_include_quality_flags:
                 return False
 
             if req_vars:
@@ -1704,6 +1803,7 @@ class TAHMOExtractor(BaseStationExtractor):
         expected_dataset: Optional[str] = None,
         expected_harmonize: Optional[bool] = None,
         expected_integrate_radiation: Optional[bool] = None,
+        expected_include_quality_flags: Optional[bool] = None,
     ) -> Optional[
         Tuple[
             pd.Timestamp,
@@ -1751,6 +1851,13 @@ class TAHMOExtractor(BaseStationExtractor):
                         return None
                 elif expected_integrate_radiation:
                     return None
+            if expected_include_quality_flags is not None:
+                if b"mw_include_quality_flags" in meta:
+                    recorded_qf = meta[b"mw_include_quality_flags"].decode("utf-8", errors="ignore")
+                    if recorded_qf != str(bool(expected_include_quality_flags)):
+                        return None
+                elif expected_include_quality_flags:
+                    return None
 
             read_cols = [c for c in ("time", "station_id") if c in schema_cols]
             if "time" not in read_cols or "station_id" not in read_cols:
@@ -1766,18 +1873,18 @@ class TAHMOExtractor(BaseStationExtractor):
                 return None
 
             meta_df["station_id"] = meta_df["station_id"].astype(str)
-            min_day = pd.Timestamp(meta_df["time"].min()).floor("D")
-            max_day = pd.Timestamp(meta_df["time"].max()).floor("D")
+            min_ts = pd.Timestamp(meta_df["time"].min())
+            max_ts = pd.Timestamp(meta_df["time"].max())
 
             grouped = meta_df.groupby("station_id", sort=False)["time"].agg(["min", "max"])
             per_station_bounds: Dict[str, Tuple[pd.Timestamp, pd.Timestamp]] = {}
             for st_id, row in grouped.iterrows():
-                st_min = pd.Timestamp(row["min"]).floor("D")
-                st_max = pd.Timestamp(row["max"]).floor("D")
+                st_min = pd.Timestamp(row["min"])
+                st_max = pd.Timestamp(row["max"])
                 per_station_bounds[str(st_id)] = (st_min, st_max)
 
             stations_set = set(per_station_bounds.keys())
-            return min_day, max_day, stations_set, schema_cols, per_station_bounds
+            return min_ts, max_ts, stations_set, schema_cols, per_station_bounds
         except Exception:
             return None
 
@@ -1788,23 +1895,37 @@ class TAHMOExtractor(BaseStationExtractor):
         existing_min_day: pd.Timestamp,
         existing_max_day: pd.Timestamp,
     ) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
-        """Return uncovered (start, end) date intervals outside [existing_min_day, existing_max_day]."""
+        """Return uncovered (start, end) intervals outside [existing_min, existing_max] at sub-daily precision."""
         s_ts = parse_utc_naive(req_start)
         e_ts = parse_utc_naive(req_end)
-        s_day = s_ts.floor("D")
-        e_day = e_ts.floor("D")
-        ex_min_d = parse_utc_naive(existing_min_day).floor("D")
-        ex_max_d = parse_utc_naive(existing_max_day).floor("D")
+        ex_min = parse_utc_naive(existing_min_day)
+        ex_max = parse_utc_naive(existing_max_day)
 
         deltas: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
-        if s_day < ex_min_d:
-            left_end = min(e_ts, ex_min_d - pd.Timedelta(microseconds=1))
+        if s_ts < ex_min:
+            left_end = min(e_ts, ex_min - pd.Timedelta(microseconds=1))
             if s_ts <= left_end:
                 deltas.append((s_ts, left_end))
-        if e_day > ex_max_d:
-            right_start = max(s_ts, ex_max_d + pd.Timedelta(days=1))
-            if right_start <= e_ts:
-                deltas.append((right_start, e_ts))
+        if e_ts > ex_max:
+            is_end_of_day = e_ts.hour == 23 and e_ts.minute == 59 and e_ts.second == 59
+            ex_max_is_midnight = ex_max == ex_max.floor("D")
+            if ex_max_is_midnight and is_end_of_day:
+                # Date-aligned coverage ending at 00:00 covers the whole calendar date
+                if e_ts.floor("D") > ex_max.floor("D"):
+                    right_start = max(s_ts, ex_max.floor("D") + pd.Timedelta(days=1))
+                    if right_start <= e_ts:
+                        deltas.append((right_start, e_ts))
+            else:
+                # Treat end-of-day requests ending <= 1h after the last same-day observation as complete
+                same_day_tail_complete = (
+                    is_end_of_day
+                    and ex_max.floor("D") == e_ts.floor("D")
+                    and (e_ts - ex_max) <= pd.Timedelta(hours=1)
+                )
+                if not same_day_tail_complete:
+                    right_start = max(s_ts, ex_max + pd.Timedelta(seconds=1))
+                    if right_start <= e_ts:
+                        deltas.append((right_start, e_ts))
         return deltas
 
     @classmethod
@@ -1817,6 +1938,7 @@ class TAHMOExtractor(BaseStationExtractor):
         dataset_tier: Optional[str] = None,
         harmonize: Optional[bool] = None,
         integrate_radiation: Optional[bool] = None,
+        include_quality_flags: Optional[bool] = None,
     ) -> Optional[Path]:
         """
         Atomically stream semi-wide per-station Parquet files into a single yearly Parquet
@@ -1869,6 +1991,8 @@ class TAHMOExtractor(BaseStationExtractor):
             schema_meta[b"mw_harmonize"] = str(bool(harmonize)).encode("utf-8")
         if integrate_radiation is not None:
             schema_meta[b"mw_integrate_radiation"] = str(bool(integrate_radiation)).encode("utf-8")
+        if include_quality_flags is not None:
+            schema_meta[b"mw_include_quality_flags"] = str(bool(include_quality_flags)).encode("utf-8")
         unified_schema = pa.schema(fields, metadata=schema_meta if schema_meta else None)
 
         dest_path = Path(dest_path)
@@ -1942,12 +2066,13 @@ class TAHMOExtractor(BaseStationExtractor):
         *,
         integrate_radiation: bool = False,
         dataset_tier: str = "controlled",
+        include_quality_flags: bool = False,
     ) -> Optional[Path]:
         """
         Atomically write a multi-station Zarr store using ordinal sensor slots and incremental
         per-variable writes.
 
-        Schema preserved (`MW-11`):
+        Schema preserved:
         - Root dataset attributes: ``source="tahmo"``, ``layout="ordinal_slots"``,
           ``schema_version=1``, ``dataset=dataset_tier``.
         - Single-sensor variables without sensor IDs: ``(time, station)``
@@ -1956,7 +2081,7 @@ class TAHMOExtractor(BaseStationExtractor):
           with per-variable ``slot_dim`` and ``sensor_id_var`` attributes.
 
         Deduplicates overlapping timestamps using physically conservative per-variable
-        aggregation (`MW-33`) and stages into a sibling UUID ``.tmp.zarr`` directory,
+        aggregation and stages into a sibling UUID ``.tmp.zarr`` directory,
         swapping atomically via ``os.replace`` with automatic backup rollback on failure.
         """
         import xarray as xr
@@ -2045,6 +2170,8 @@ class TAHMOExtractor(BaseStationExtractor):
             "layout": "ordinal_slots",
             "schema_version": 1,
             "dataset": str(dataset_tier),
+            "quality_control_applied": str(dataset_tier) == "controlled",
+            "include_quality_flags": bool(include_quality_flags),
         }
 
         backup_zarr: Optional[Path] = None
@@ -2060,37 +2187,41 @@ class TAHMOExtractor(BaseStationExtractor):
                 n_s = len(station_codes)
 
                 var_attrs: Dict[str, Any] = {}
-                short_code = tahmo_canonical_to_short(var)
-                resolved_spec = None
-                if integrate_radiation and short_code == "sr":
-                    try:
-                        resolved_spec = SourceRegistry.resolve_variable(
-                            "tahmo", "surface_solar_radiation_downwards"
-                        )
-                    except Exception:
-                        resolved_spec = resolve_variable_spec("surface_solar_radiation_downwards")
+                if var.lower().endswith("_quality_flag"):
+                    var_attrs["resampling_method"] = "last"
+                    var_attrs["description"] = "TAHMO observation quality control flag."
                 else:
-                    try:
-                        resolved_spec = SourceRegistry.resolve_variable("tahmo", var)
-                    except Exception:
+                    short_code = tahmo_canonical_to_short(var)
+                    resolved_spec = None
+                    if integrate_radiation and short_code in ("sr", "ra"):
                         try:
-                            resolved_spec = SourceRegistry.resolve_variable("tahmo", short_code)
+                            resolved_spec = SourceRegistry.resolve_variable(
+                                "tahmo", "surface_solar_radiation_downwards"
+                            )
                         except Exception:
-                            resolved_spec = resolve_variable_spec(var)
+                            resolved_spec = resolve_variable_spec("surface_solar_radiation_downwards")
+                    else:
+                        try:
+                            resolved_spec = SourceRegistry.resolve_variable("tahmo", var)
+                        except Exception:
+                            try:
+                                resolved_spec = SourceRegistry.resolve_variable("tahmo", short_code)
+                            except Exception:
+                                resolved_spec = resolve_variable_spec(var)
 
-                if resolved_spec is not None:
-                    var_attrs["canonical_name"] = resolved_spec.canonical_name
-                    var_attrs["units"] = resolved_spec.canonical_unit
-                    if resolved_spec.cf_standard_name:
-                        var_attrs["standard_name"] = resolved_spec.cf_standard_name
-                    var_attrs["resampling_method"] = resolved_spec.aggregation
-                else:
-                    p_meta = param_meta_by_code.get(short_code)
-                    if p_meta is not None:
-                        var_attrs["canonical_name"] = p_meta["canonical_name"]
-                        var_attrs["units"] = p_meta["units"]
-                        var_attrs["standard_name"] = p_meta["standard_name"]
-                        var_attrs["resampling_method"] = p_meta["resampling_method"]
+                    if resolved_spec is not None:
+                        var_attrs["canonical_name"] = resolved_spec.canonical_name
+                        var_attrs["units"] = resolved_spec.canonical_unit
+                        if resolved_spec.cf_standard_name:
+                            var_attrs["standard_name"] = resolved_spec.cf_standard_name
+                        var_attrs["resampling_method"] = resolved_spec.aggregation
+                    else:
+                        p_meta = param_meta_by_code.get(short_code)
+                        if p_meta is not None:
+                            var_attrs["canonical_name"] = p_meta["canonical_name"]
+                            var_attrs["units"] = p_meta["units"]
+                            var_attrs["standard_name"] = p_meta["standard_name"]
+                            var_attrs["resampling_method"] = p_meta["resampling_method"]
 
                 if is_2d:
                     matrix = np.full((n_t, n_s), np.nan, dtype=np.float32)
@@ -2193,6 +2324,77 @@ class TAHMOExtractor(BaseStationExtractor):
 
         return target_zarr
 
+    def _update_extraction_manifest(
+        self,
+        *,
+        artifacts: Dict[str, Path],
+        start_date: pd.Timestamp,
+        end_date: pd.Timestamp,
+        variables: Optional[Sequence[str]],
+        stations: Optional[Sequence[str]],
+        harmonize: bool,
+        integrate_radiation: bool,
+        include_quality_flags: bool,
+    ) -> Optional[Path]:
+        """
+        Atomically update ``{self.output_dir}/manifest.json`` with dataset tier and
+        artifact provenance metadata using relative filenames.
+        """
+        if not artifacts:
+            return None
+
+        manifest_path = self.output_dir / "manifest.json"
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        existing: Dict[str, Any] = {}
+        if manifest_path.is_file():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, json.JSONDecodeError):
+                existing = {}
+
+        merged_artifacts: Dict[str, Any] = {}
+        if isinstance(existing.get("artifacts"), dict):
+            merged_artifacts.update(existing["artifacts"])
+
+        qc_applied = self.dataset == "controlled"
+        vars_list = sorted(str(v) for v in variables) if variables is not None else None
+        st_list = sorted(str(s) for s in stations) if stations is not None else None
+
+        for key, path_val in artifacts.items():
+            p = Path(path_val)
+            fmt = "zarr" if (key == "_zarr" or p.suffix.lower() == ".zarr") else "parquet"
+            merged_artifacts[str(key)] = {
+                "filename": p.name,
+                "format": fmt,
+                "dataset": self.dataset,
+                "quality_control_applied": qc_applied,
+                "include_quality_flags": bool(include_quality_flags),
+                "harmonize": bool(harmonize),
+                "integrate_radiation": bool(integrate_radiation),
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
+                "variables": vars_list,
+                "stations": st_list,
+                "updated_at": now_iso,
+            }
+
+        manifest_doc: Dict[str, Any] = {
+            "schema_version": 1,
+            "source": "tahmo",
+            "dataset": self.dataset,
+            "quality_control_applied": qc_applied,
+            "include_quality_flags": bool(include_quality_flags),
+            "harmonize": bool(harmonize),
+            "integrate_radiation": bool(integrate_radiation),
+            "updated_at": now_iso,
+            "artifacts": merged_artifacts,
+        }
+        atomic_write_file(json.dumps(manifest_doc, indent=2, sort_keys=True), manifest_path)
+        return manifest_path
+
     def extract(
         self,
         start_date: Union[str, date, datetime, pd.Timestamp],
@@ -2214,6 +2416,7 @@ class TAHMOExtractor(BaseStationExtractor):
         dry_run: bool = False,
         harmonize: Optional[bool] = None,
         integrate_radiation: bool = False,
+        include_quality_flags: Optional[bool] = None,
     ) -> Union[Dict[str, Union[pd.DataFrame, Path]], ExtractionEstimate]:
         """
         Execute batch station extraction with legacy-server-respecting concurrency.
@@ -2314,6 +2517,11 @@ class TAHMOExtractor(BaseStationExtractor):
 
         effective_keep_cache = keep_cache if keep_cache is not None else keep_station_cache
         effective_harmonize = self.harmonize if harmonize is None else bool(harmonize)
+        effective_include_qf = (
+            self.include_quality_flags
+            if include_quality_flags is None
+            else bool(include_quality_flags)
+        )
 
         stations_df: Optional[pd.DataFrame] = None
         if norm_stations is None:
@@ -2370,12 +2578,13 @@ class TAHMOExtractor(BaseStationExtractor):
             "save_zarr": save_zarr,
             "harmonize": effective_harmonize,
             "integrate_radiation": integrate_radiation,
+            "include_quality_flags": effective_include_qf,
         }
         req_hash = compute_parameter_hash(req_params, length=8)
         is_default_parquet_scope = (
-            self.dataset == "controlled"
-            and effective_harmonize is True
+            effective_harmonize is True
             and integrate_radiation is False
+            and effective_include_qf is False
             and parsed_bbox is None
             and norm_req_vars is None
         )
@@ -2386,6 +2595,7 @@ class TAHMOExtractor(BaseStationExtractor):
                 "dataset": self.dataset,
                 "harmonize": effective_harmonize,
                 "integrate_radiation": integrate_radiation,
+                "include_quality_flags": effective_include_qf,
                 "bbox": parsed_bbox.to_dict() if parsed_bbox is not None else None,
                 "variables": (
                     sorted({tahmo_canonical_to_short(v) for v in norm_req_vars})
@@ -2421,6 +2631,7 @@ class TAHMOExtractor(BaseStationExtractor):
                             expected_dataset=self.dataset,
                             expected_harmonize=effective_harmonize,
                             expected_integrate_radiation=integrate_radiation,
+                            expected_include_quality_flags=effective_include_qf,
                         )
                         if inspected is not None:
                             _, _, _, ex_cols, per_station_bounds = inspected
@@ -2528,6 +2739,7 @@ class TAHMOExtractor(BaseStationExtractor):
                                     expected_dataset=self.dataset,
                                     expected_harmonize=effective_harmonize,
                                     expected_integrate_radiation=integrate_radiation,
+                                    expected_include_quality_flags=effective_include_qf,
                                     req_vars=norm_req_vars,
                                 )
                             ):
@@ -2552,6 +2764,7 @@ class TAHMOExtractor(BaseStationExtractor):
                                         variables=norm_req_vars,
                                         harmonize=effective_harmonize,
                                         integrate_radiation=integrate_radiation,
+                                        include_quality_flags=effective_include_qf,
                                         rate_limiter=rate_limiter,
                                     )
                                     if not df_win.empty:
@@ -2644,6 +2857,7 @@ class TAHMOExtractor(BaseStationExtractor):
                                     dataset_tier=self.dataset,
                                     harmonize=effective_harmonize,
                                     integrate_radiation=integrate_radiation,
+                                    include_quality_flags=effective_include_qf,
                                 )
                                 merge_inputs = (
                                     [written_new, existing_prev_path]
@@ -2661,6 +2875,7 @@ class TAHMOExtractor(BaseStationExtractor):
                                 dataset_tier=self.dataset,
                                 harmonize=effective_harmonize,
                                 integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
                             )
                         if written_year is not None:
                             results[str(year)] = written_year
@@ -2693,6 +2908,7 @@ class TAHMOExtractor(BaseStationExtractor):
                         station_files=all_station_files,
                         integrate_radiation=integrate_radiation,
                         dataset_tier=self.dataset,
+                        include_quality_flags=effective_include_qf,
                     )
                     if written_zarr is not None:
                         results["_zarr"] = written_zarr
@@ -2751,6 +2967,7 @@ class TAHMOExtractor(BaseStationExtractor):
                             variables=norm_req_vars,
                             harmonize=effective_harmonize,
                             integrate_radiation=integrate_radiation,
+                            include_quality_flags=effective_include_qf,
                             rate_limiter=rate_limiter,
                         )
                         if df.empty:
@@ -2767,7 +2984,14 @@ class TAHMOExtractor(BaseStationExtractor):
 
                             tbl = pa.Table.from_pandas(out_df, preserve_index=False)
                             existing_meta = tbl.schema.metadata or {}
-                            merged_meta = {**existing_meta, b"mw_request_hash": cache.request_hash.encode("utf-8")}
+                            merged_meta = {
+                                **existing_meta,
+                                b"mw_request_hash": cache.request_hash.encode("utf-8"),
+                                b"mw_dataset": str(self.dataset).encode("utf-8"),
+                                b"mw_harmonize": str(bool(effective_harmonize)).encode("utf-8"),
+                                b"mw_integrate_radiation": str(bool(integrate_radiation)).encode("utf-8"),
+                                b"mw_include_quality_flags": str(bool(effective_include_qf)).encode("utf-8"),
+                            }
                             tbl = tbl.replace_schema_metadata(merged_meta)
                             atomic_write_file(lambda tmp: pq.write_table(tbl, tmp), parquet_path)
                             saved_p = parquet_path
@@ -2830,10 +3054,29 @@ class TAHMOExtractor(BaseStationExtractor):
                     dataframes=dataframes,
                     integrate_radiation=integrate_radiation,
                     dataset_tier=self.dataset,
+                    include_quality_flags=effective_include_qf,
                 )
                 if written_zarr is not None:
                     results["_zarr"] = written_zarr
                     logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
+
+            if save_parquet or save_zarr:
+                disk_artifacts = {
+                    str(k): Path(v)
+                    for k, v in results.items()
+                    if isinstance(v, (Path, str))
+                }
+                if disk_artifacts:
+                    self._update_extraction_manifest(
+                        artifacts=disk_artifacts,
+                        start_date=s_dt,
+                        end_date=e_dt,
+                        variables=norm_req_vars,
+                        stations=target_codes if norm_stations is not None else None,
+                        harmonize=effective_harmonize,
+                        integrate_radiation=integrate_radiation,
+                        include_quality_flags=effective_include_qf,
+                    )
 
             if not effective_keep_cache:
                 cache.cleanup(keep_on_failure=True)

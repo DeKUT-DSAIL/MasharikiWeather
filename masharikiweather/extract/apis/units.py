@@ -49,7 +49,7 @@ AggregationMethod = Literal["mean", "sum", "min", "max", "last", "static"]
 DEFAULT_SENTINEL_VALUES: Tuple[float, ...] = (-9999.9, -9999.0, -999.9)
 
 _TRAILING_SENSOR_SUFFIX_RE = re.compile(
-    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+)$",
+    r"^(?P<base>.+?)_(?P<suffix>s\d+|\d+|sensor_?\d+|px\d+)$",
     re.IGNORECASE,
 )
 
@@ -513,6 +513,7 @@ CANONICAL_UNITS: Dict[str, VariableSpec] = {
         physical_max=1500.0,
         aliases=(
             "sr",
+            "ra",
             "rad",
             "solar_radiation",
             "ghi",

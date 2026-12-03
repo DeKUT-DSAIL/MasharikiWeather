@@ -1,7 +1,7 @@
 """
 Composable Operational Dagster Control Plane and Programmatic Materialization Runner.
 
-Exposes the unified MasharikiWeather Dagster factory (`MW-60`):
+Exposes the unified MasharikiWeather Dagster factory:
 1. ``build_mashariki_definitions(...) -> dg.Definitions``: Parameterized factory
    constructing partitioned extraction assets, ``BackfillPolicy.multi_run()``,
    blocking ``@asset_check`` gates, ``AutomationCondition`` bindings, trailing
@@ -281,15 +281,27 @@ def get_partition_storage_size(
     root_dir: Union[str, Path],
     asset_name: str,
     partition_key: str,
+    *,
+    dataset_tier: Optional[str] = None,
 ) -> int:
     """
     Locate persisted partition artifact via ``PathResolver`` and return size in bytes.
     """
     resolver = PathResolver(root_dir)
 
+    if dataset_tier is not None:
+        tiered_p = resolver.obs_partition_path(asset_name, partition_key, dataset_tier=dataset_tier)
+        if tiered_p.is_file():
+            return tiered_p.stat().st_size
+
     parquet_p = resolver.obs_partition_path(asset_name, partition_key)
     if parquet_p.is_file():
         return parquet_p.stat().st_size
+
+    for obs_dir in resolver.find_obs_dirs(asset_name, dataset_tier=dataset_tier, warn_legacy=False):
+        cand = obs_dir / f"{partition_key}.parquet"
+        if cand.is_file():
+            return cand.stat().st_size
 
     zarr_p = resolver.gridded_partition_path(asset_name, partition_key)
     if zarr_p.exists():
@@ -300,6 +312,18 @@ def get_partition_storage_size(
         return total
 
     return 0
+
+
+def _safe_single_asset_key(asset_item: Any) -> Optional[dg.AssetKey]:
+    """Safely return the single ``dg.AssetKey`` for an asset definition, or ``None`` for checks/multi-assets."""
+    keys = getattr(asset_item, "keys", None)
+    if keys is not None:
+        key_list = list(keys)
+        return key_list[0] if len(key_list) == 1 else None
+    try:
+        return getattr(asset_item, "key", None)
+    except Exception:
+        return None
 
 
 def materialize_extraction(
@@ -315,6 +339,8 @@ def materialize_extraction(
     max_workers: Optional[int] = None,
     resume: bool = True,
     keep_cache: bool = False,
+    dataset: Optional[str] = None,
+    include_quality_flags: bool = False,
 ) -> List[dg.ExecuteInProcessResult]:
     """
     Programmatically materialize software-defined extraction assets with progress reporting.
@@ -356,15 +382,17 @@ def materialize_extraction(
     effective_run_config: Optional[Dict[str, Any]] = (
         dict(run_config) if run_config is not None else None
     )
-    if max_workers is not None or not resume or keep_cache:
+    if max_workers is not None or not resume or keep_cache or dataset is not None or include_quality_flags:
         effective_run_config = effective_run_config or {}
         ops_cfg = dict(effective_run_config.get("ops", {}))
         for asset_item in resolved_assets:
+            key = _safe_single_asset_key(asset_item)
+            if key is None:
+                continue
             op_obj = getattr(asset_item, "op", None)
             op_name = getattr(op_obj, "name", None)
             if not op_name:
-                key = getattr(asset_item, "key", None)
-                op_name = "__".join(key.path) if key else None
+                op_name = "__".join(key.path)
             if op_name:
                 existing_op = dict(ops_cfg.get(op_name, {}))
                 existing_cfg = dict(existing_op.get("config", {}))
@@ -373,66 +401,108 @@ def materialize_extraction(
                 existing_cfg.setdefault("resume", resume)
                 existing_cfg.setdefault("keep_cache", keep_cache)
                 existing_cfg.setdefault("show_progress", False)
+                is_tahmo_asset = (key is not None and key.path[-1] == "tahmo") or (
+                    "tahmo" in str(op_name).lower()
+                )
+                if is_tahmo_asset:
+                    if dataset is not None and "dataset" not in existing_cfg:
+                        existing_cfg["dataset"] = str(dataset).strip().lower()
+                    if include_quality_flags and "include_quality_flags" not in existing_cfg:
+                        existing_cfg["include_quality_flags"] = True
                 existing_op["config"] = existing_cfg
                 ops_cfg[op_name] = existing_op
         effective_run_config["ops"] = ops_cfg
 
-    asset_obj = resolved_assets[0]
-    asset_key = getattr(asset_obj, "key", None)
-    asset_name_str = asset_key.path[-1] if asset_key else "asset"
+    # Group assets by identical partitions_def so mixed-cadence sources materialize cleanly.
+    partition_groups: List[Tuple[Any, List[Any]]] = []
+    for asset_item in resolved_assets:
+        p_def = getattr(asset_item, "partitions_def", None)
+        placed = False
+        for grp_def, grp_assets in partition_groups:
+            if grp_def == p_def:
+                grp_assets.append(asset_item)
+                placed = True
+                break
+        if not placed:
+            partition_groups.append((p_def, [asset_item]))
 
     results: List[dg.ExecuteInProcessResult] = []
 
-    if resolved_partitions is not None and len(resolved_partitions) > 0:
-        try:
-            from tqdm import tqdm
+    for grp_def, grp_assets in partition_groups:
+        grp_names: List[str] = []
+        for a in grp_assets:
+            k = _safe_single_asset_key(a)
+            grp_names.append(k.path[-1] if k is not None else "asset")
+        grp_label = ", ".join(grp_names)
 
-            iterator: Any = tqdm(
-                resolved_partitions,
-                desc=f"Materializing {asset_name_str}",
-                disable=not show_progress,
-            )
-        except ImportError:
-            iterator = resolved_partitions
+        if grp_def is not None and resolved_partitions is not None and len(resolved_partitions) > 0:
+            try:
+                from tqdm import tqdm
 
-        for pk in iterator:
+                iterator: Any = tqdm(
+                    resolved_partitions,
+                    desc=f"Materializing {grp_label}",
+                    disable=not show_progress,
+                )
+            except ImportError:
+                iterator = resolved_partitions
+
+            for pk in iterator:
+                t0 = time.time()
+                res = dg.materialize(
+                    grp_assets,
+                    partition_key=pk,
+                    resources=effective_resources,
+                    run_config=effective_run_config,
+                )
+                elapsed = max(time.time() - t0, 0.001)
+                results.append(res)
+
+                resolved_tier = str(dataset).strip().lower() if dataset is not None else None
+                size_bytes = sum(
+                    get_partition_storage_size(
+                        root_path,
+                        a_name,
+                        pk,
+                        dataset_tier=resolved_tier if a_name == "tahmo" else None,
+                    )
+                    for a_name in grp_names
+                )
+                size_mb = size_bytes / (1024 * 1024)
+                speed_mb_s = size_mb / elapsed
+
+                has_pq = any(
+                    resolver.obs_partition_path(
+                        a_name,
+                        pk,
+                        dataset_tier=(resolved_tier or "controlled") if a_name == "tahmo" else None,
+                    ).exists()
+                    or resolver.obs_partition_path(a_name, pk).exists()
+                    for a_name in grp_names
+                )
+                ext = "parquet" if has_pq else "zarr"
+                progress_msg = (
+                    f"{pk}.{ext}: {size_mb:.1f}MB [{format_duration(elapsed)}, {speed_mb_s:.2f}MB/s]"
+                )
+
+                if hasattr(iterator, "set_postfix_str"):
+                    iterator.set_postfix_str(progress_msg)
+                else:
+                    logger.info(progress_msg)
+        else:
             t0 = time.time()
             res = dg.materialize(
-                resolved_assets,
-                partition_key=pk,
+                grp_assets,
                 resources=effective_resources,
                 run_config=effective_run_config,
             )
             elapsed = max(time.time() - t0, 0.001)
             results.append(res)
-
-            size_bytes = get_partition_storage_size(root_path, asset_name_str, pk)
-            size_mb = size_bytes / (1024 * 1024)
-            speed_mb_s = size_mb / elapsed
-
-            ext = "parquet" if resolver.obs_partition_path(asset_name_str, pk).exists() else "zarr"
-            progress_msg = (
-                f"{pk}.{ext}: {size_mb:.1f}MB [{format_duration(elapsed)}, {speed_mb_s:.2f}MB/s]"
+            logger.info(
+                "Materialized asset(s) '%s' in %s",
+                grp_label,
+                format_duration(elapsed),
             )
-
-            if hasattr(iterator, "set_postfix_str"):
-                iterator.set_postfix_str(progress_msg)
-            else:
-                logger.info(progress_msg)
-    else:
-        t0 = time.time()
-        res = dg.materialize(
-            resolved_assets,
-            resources=effective_resources,
-            run_config=effective_run_config,
-        )
-        elapsed = max(time.time() - t0, 0.001)
-        results.append(res)
-        logger.info(
-            "Materialized asset(s) '%s' in %s",
-            asset_name_str,
-            format_duration(elapsed),
-        )
 
     return results
 

@@ -1,6 +1,6 @@
 # Step 2: Data Extraction Pipelines (In-Situ Stations & Gridded Products)
 
-The extraction layer in `masharikiweather/extract/apis/` provides data pipelines for downloading, validating, and formatting meteorological data from ground weather stations, satellites, and numerical reanalysis models across Africa.
+The extraction layer in `masharikiweather/extract/pipelines.py` (`extract_stations`, `extract_gridded`, `pull_weather_data`) and `masharikiweather/extract/apis/` provides data pipelines for downloading, validating, and formatting meteorological data from ground weather stations, satellites, and numerical reanalysis models across Africa.
 
 > **Sequential Workflow Position:**
 > 1. **Step 1: Credentials & Environment Setup** ([credentials.md](credentials.md))
@@ -19,43 +19,40 @@ The extraction layer in `masharikiweather/extract/apis/` provides data pipelines
 
 | Source Name | Source Key | Output Format | Default Storage Location | Provider / Service |
 |---|---|---|---|---|
-| TAHMO | `tahmo` | Parquet | `{root_dir}/obs/tahmo/` | Trans-African Hydro-Meteorological Observatory |
+| TAHMO | `tahmo` | Parquet | `{root_dir}/obs/tahmo/{controlled\|raw}/` | Trans-African Hydro-Meteorological Observatory |
 | Copernicus In-Situ | `cds_insitu` | Parquet | `{root_dir}/obs/cds_insitu/` | Copernicus Climate Data Store |
-| NOAA GHCNd | `ghcn` | Parquet | `{root_dir}/obs/ghcn/` | NOAA National Centers for Environmental Information |
+| NOAA GHCN (Daily & Hourly) | `ghcn` | Parquet | `{root_dir}/obs/ghcn/` | NOAA National Centers for Environmental Information |
 
 ### Atmospheric Reanalysis
 
 | Source Name | Source Key | Output Format | Default Storage Location | Provider / Service |
 |---|---|---|---|---|
 | ECMWF ERA5 | `era5` | Zarr / NetCDF4 | `{root_dir}/gridded/era5/` | Google Cloud ARCO / ECMWF CDS / CADL |
-| CAMS Reanalysis | `cams` | Zarr | `{root_dir}/gridded/cams/` | Copernicus Atmosphere Monitoring Service |
-| NASA MERRA-2 | `merra2` | Zarr | `{root_dir}/gridded/merra2/` | NASA Goddard Earth Sciences (GES DISC) |
-| Open-Meteo | `open_meteo` | Zarr | `{root_dir}/gridded/open_meteo/` | Open-Meteo Historical Reanalysis API |
+| CAMS Reanalysis | `cams` | Parquet | `{root_dir}/obs/cams/` | Copernicus Atmosphere Monitoring Service (via Open-Meteo AQ) |
+| NASA MERRA-2 | `merra2` | Parquet | `{root_dir}/obs/merra2/` | NASA Goddard Earth Sciences (GES DISC) |
+| Open-Meteo | `open_meteo` | Parquet | `{root_dir}/obs/open_meteo/` | Open-Meteo Historical Reanalysis API |
 
 ### Satellites
 
 | Source Name | Source Key | Output Format | Default Storage Location | Provider / Instrument |
 |---|---|---|---|---|
 | NASA IMERG | `imerg` | Zarr | `{root_dir}/gridded/imerg/` | NASA Global Precipitation Measurement (GPM) |
-| EUMETSAT LandSAF | `landsaf` | Zarr | `{root_dir}/gridded/landsaf/` | EUMETSAT Satellite Application Facility |
-| NASA POWER | `nasa_power` | Zarr | `{root_dir}/gridded/nasa_power/` | NASA Prediction of Worldwide Energy Resources |
-| EU PVGIS | `pvgis` | Zarr | `{root_dir}/gridded/pvgis/` | European Commission Joint Research Centre |
-| CM SAF SARAH-3 | `sarah3` | Zarr | `{root_dir}/gridded/sarah3/` | EUMETSAT Climate Monitoring SAF |
-| Sentinel-5P TROPOMI | `tropomi` | Zarr | `{root_dir}/gridded/tropomi/` | ESA / Copernicus Sentinel-5 Precursor |
+| EUMETSAT LandSAF | `landsaf` | Parquet | `{root_dir}/obs/landsaf/` | EUMETSAT Satellite Application Facility |
+| NASA POWER | `nasa_power` | Parquet | `{root_dir}/obs/nasa_power/` | NASA Prediction of Worldwide Energy Resources |
+| EU PVGIS | `pvgis` | Parquet | `{root_dir}/obs/pvgis/` | European Commission Joint Research Centre |
+| CM SAF SARAH-3 | `sarah3` | Parquet | `{root_dir}/obs/sarah3/` | EUMETSAT Climate Monitoring SAF |
+| Sentinel-5P TROPOMI | `tropomi` | Parquet | `{root_dir}/obs/tropomi/` | ESA / Copernicus Sentinel-5 Precursor |
 
 ---
 
-## Server Concurrency and Rate Limiting
+## Request Concurrency and Rate Limiting
 
-External meteorological APIs impose fixed rate limits and connection caps. The extraction layer handles these transparently:
+External weather APIs enforce rate limits and connection caps. The extraction layer manages these automatically:
 
-* **Configurable TAHMO Concurrency, Retry Timing & SSL Verification:**
-  TAHMO DataHub legacy endpoints are protected by bounded thread concurrency and configurable retry policies. The default extraction concurrency is `max_workers=4`, backed by an HTTP connection pool (`HTTPAdapter(pool_connections=8, pool_maxsize=8)`), thread-local sessions, and inter-request pacing delays. When HTTP or network failures occur, `TAHMOExtractor` waits `retry_delay=120.0` seconds before retrying (configurable via `retry_delay` or `TAHMO_RETRY_DELAY`, with attempt count tuned via `retries` or `TAHMO_RETRIES`). If the upstream server encounters TLS certificate expiration, certificate verification can be bypassed safely during maintenance windows via `verify_ssl=False` or `TAHMO_VERIFY_SSL=false`. Concurrency can be tuned via `max_workers` in `TAHMOExtractor.extract(...)`, `extract_stations()`, or `pull_weather_data()`: TAHMO is capped at 16 workers and GHCN at 24 workers to prevent server saturation, while high-throughput sources such as IMERG can scale beyond 16.
-* **Canonical Spatial Bounds & Physical Units:** All extractors accept `SpatialBoundingBox(lat_min, lat_max, lon_min, lon_max)` or the canonical sequence `[lat_min, lon_min, lat_max, lon_max]` in WGS 84 (EPSG:4326). Harmonized outputs use canonical physical units: `degC` for air/dewpoint temperatures, `mm` for accumulated precipitation, and `Pa` for atmospheric pressure.
-* **Copernicus CDS Concurrency & Adaptive Chunking:**
-  ECMWF CDS limits simultaneous user requests. In NetCDF4 download mode (`data_format="netcdf4"`), queries start at a maximum 5-day interval. If the server rejects the query due to size limits or request timeouts, MasharikiWeather catches the error, logs a notice, and automatically downsizes the chunk size (4 days, 3 days, down to 1 day).
-* **NASA Earthdata Non-Interactive Authentication:**
-  IMERG and MERRA-2 extractors utilize `earthaccess` to authenticate automatically from `~/.netrc` or environment variables (`EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD`), with automated token refresh.
+* **Station Network Concurrency & Retries:** `TAHMOExtractor` defaults to `max_workers=4` (capped at `16`, and `24` for GHCN) with per-request rate limiting and automatic retries (`retry_delay=120.0` seconds for TAHMO, configurable via `TAHMO_RETRY_DELAY` and `TAHMO_RETRIES`). Temporary TLS inspection bypass is available via `verify_ssl=False` or `TAHMO_VERIFY_SSL=false`.
+* **Coordinates, Cadence & Physical Units:** All extractors accept `SpatialBoundingBox(lat_min, lat_max, lon_min, lon_max)` or `[lat_min, lon_min, lat_max, lon_max]` in WGS 84 (EPSG:4326). `TAHMOExtractor` retrieves observations at TAHMO's native 5-minute resolution (`dataset="controlled"` masks `quality != 1` to `NaN`; `dataset="raw"` keeps unmasked records). Extracts are scoped automatically into `{output_dir}/{dataset}/` alongside a persistent `manifest.json` recording the tier, quality-control status, and artifact provenance; pass `include_quality_flags=True` to retain companion `<variable>_quality_flag` columns. Harmonized outputs (`harmonize=True`) standardize temperature to `degC`, accumulated precipitation to `mm`, pressure to `Pa` (converting TAHMO native `kPa` to `Pa`), TAHMO relative humidity (`[0, 1]`) to `%`, and recognize both `ra` and legacy `sr` for TAHMO shortwave flux.
+* **Copernicus CDS Adaptive Chunking:** Legacy CDS NetCDF4 downloads (`data_format="netcdf4"`) start with 5-day chunks and automatically shrink the chunk size (down to 1 day) if the CDS server rejects a large request.
+* **NASA Earthdata Authentication:** IMERG and MERRA-2 use `earthaccess` to read `~/.netrc` or `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD` environment variables non-interactively.
 
 ---
 
@@ -116,15 +113,7 @@ Users can bypass the automated cascade at any time by supplying direct boolean f
 
 ## CADL ARCO vs CDS GRIB Variable Name Resolution
 
-In ECMWF CADL ARCO Zarr stores, variable identifiers differ from legacy CDS GRIB codes. For example, CADL stores designate 2-metre temperature as `t2m` (not GRIB `2t`), 10-metre winds as `u10`/`v10` (not GRIB `10u`/`10v`), and dewpoint as `d2m` (not GRIB `2d`).
-
-MasharikiWeather solves this with a bidirectional candidate resolver:
-
-$$
-\text{Candidates}(V) = \{V, \text{canonical}(V)\} \cup \{k \mid \text{Registry}[k] = \text{canonical}(V)\} \cup \{\text{short}(V)\}
-$$
-
-Every requested variable is mapped across all possible representations. The extractor slices whichever variable name is present in the target store and standardizes the output `xr.Dataset` to canonical CF names.
+ECMWF CADL ARCO Zarr stores use different short names from legacy CDS GRIB files (for example, `t2m`, `u10`, `v10`, `d2m` in CADL versus `2t`, `10u`, `10v`, `2d` in GRIB). The ERA5 extractor maps any requested canonical name, alias, CADL name, or GRIB code to whichever key is present in the store and standardizes output variables to canonical names when `harmonize=True`.
 
 ### ERA5 Variable Cross-Reference Matrix
 
@@ -183,7 +172,7 @@ All 13 built-in sources are registered in `SourceRegistry` (additional sources s
 | Source Key | Canonical Class | Supported Physical Parameters |
 |---|---|---|
 | `tahmo` | `TAHMOExtractor` | Complete 33-variable TAHMO catalog (`2m_temperature`, `total_precipitation`, `surface_pressure`, `relative_humidity`, `surface_downwelling_shortwave_flux`, etc.) |
-| `ghcn` | `GHCNExtractor` | `2m_temperature`, `2m_temperature_max`, `2m_temperature_min`, `total_precipitation`, `wind_speed`, `surface_pressure`, `relative_humidity` |
+| `ghcn` | `GHCNExtractor` | Daily & hourly: `2m_temperature`, `2m_temperature_max`, `2m_temperature_min`, `2m_dewpoint_temperature`, `total_precipitation`, `wind_speed`, `surface_pressure`, `relative_humidity` |
 | `cds_insitu` | `CDSInSituExtractor` | `2m_temperature`, `2m_dewpoint_temperature`, `total_precipitation`, `surface_pressure`, `mean_sea_level_pressure`, `relative_humidity`, `wind_speed` |
 | `era5` | `ERA5Extractor` | All surface, wave, and pressure level variables listed in the Cross-Reference Matrix |
 | `imerg` | `IMERGExtractor` | `total_precipitation`, `precipitation_rate`, `uncalibrated_precipitation`, `high_quality_precipitation`, `precipitation_error`, `probability_liquid_precipitation` |
@@ -203,7 +192,7 @@ All 13 built-in sources are registered in `SourceRegistry` (additional sources s
 ### 1. Default ERA5 Priority Cascade
 
 ```python
-from masharikiweather.dataset import extract_gridded
+from masharikiweather.extract.pipelines import extract_gridded
 
 # Default cascade: attempts Google Cloud ARCO, falls back to CDS NetCDF4, then CDS ARCO
 ds_era5 = extract_gridded(
@@ -212,7 +201,7 @@ ds_era5 = extract_gridded(
     end_date="2023-01-07",
     bbox=[-5.0, 33.0, 5.0, 42.0],  # [lat_min, lon_min, lat_max, lon_max]
     variables=["2m_temperature", "total_precipitation", "surface_pressure"],
-    output_dir="./mashariki_data/gridded/era5",
+    output_dir="./mashariki-data/gridded/era5",
     save_zarr=True,
 )
 ```
@@ -226,7 +215,7 @@ from masharikiweather.extract.apis.base import SpatialBoundingBox
 from masharikiweather.extract.apis.era5 import ERA5Extractor
 
 ea_bbox = SpatialBoundingBox(lat_min=-5.0, lat_max=5.0, lon_min=33.0, lon_max=42.0)
-era5 = ERA5Extractor(output_dir="./mashariki_data/gridded/era5")
+era5 = ERA5Extractor(output_dir="./mashariki-data/gridded/era5")
 
 # Force Google Cloud ARCO extraction
 ds_google = era5.extract(
@@ -276,16 +265,27 @@ tahmo_files = extract_stations(
     end_date="2023-12-31",
     bbox=EAST_AFRICA_BBOX,
     variables=["2m_temperature", "total_precipitation", "relative_humidity"],
-    output_dir="./mashariki_data/obs/tahmo",
+    output_dir="./mashariki-data/obs/tahmo",
 )
 
 # Option B: Direct single-station or subset extraction via TAHMOExtractor.extract(...)
-tahmo = TAHMOExtractor(output_dir="./mashariki_data/obs/tahmo")
+tahmo = TAHMOExtractor(output_dir="./mashariki-data/obs/tahmo")  # writes into .../controlled/
 station_frames = tahmo.extract(
     start_date="2023-01-01",
     end_date="2023-01-07",
     stations=["TA00001"],
     save_parquet=False,
+)
+
+# Option C: Raw (unmasked) TAHMO extraction with companion quality flags (writes into .../raw/)
+raw_tahmo_files = extract_stations(
+    source="tahmo",
+    dataset="raw",
+    include_quality_flags=True,
+    start_date="2023-01-01",
+    end_date="2023-01-07",
+    bbox=EAST_AFRICA_BBOX,
+    output_dir="./mashariki-data/obs/tahmo",
 )
 ```
 
@@ -299,7 +299,7 @@ from masharikiweather.extract.apis.registry import SourceRegistry
 from masharikiweather.extract.apis.satellite import NASAPower, SARAH3
 
 # Direct canonical class instantiation
-om = OpenMeteo(cache_dir="./mashariki_data/cache/open_meteo")
+om = OpenMeteo(cache_dir="./mashariki-data/cache/open_meteo")
 df_om = om.extract(
     lat=-1.286,
     lon=36.817,
@@ -309,19 +309,19 @@ df_om = om.extract(
 )
 
 # Dynamic instantiation via SourceRegistry
-power = SourceRegistry.create_extractor("nasa_power", cache_dir="./mashariki_data/cache/nasa_power")
+power = SourceRegistry.create_extractor("nasa_power", cache_dir="./mashariki-data/cache/nasa_power")
 ```
 
 ### 5. NASA IMERG Satellite Precipitation
 
 ```python
-# Automatic transition between Final Run (< Nov 2025) and Late Run (>= Nov 2025)
+# Automatic transition between V07 Final Run (< 2025-10-01) and V07 Late Run (>= 2025-10-01)
 ds_imerg = extract_gridded(
     source="imerg",
     start_date="2023-01-01",
     end_date="2023-01-02",
-    bbox=[-5.0, 33.0, 5.0, 42.0],  # Canonical [lat_min, lon_min, lat_max, lon_max]
-    output_dir="./mashariki_data/gridded/imerg",
+    bbox=[-5.0, 33.0, 5.0, 42.0],  # [lat_min, lon_min, lat_max, lon_max]
+    output_dir="./mashariki-data/gridded/imerg",
     save_zarr=True,
 )
 ```
@@ -329,7 +329,7 @@ ds_imerg = extract_gridded(
 ### 6. Combined In-Situ and Reanalysis Extraction
 
 ```python
-from masharikiweather.dataset import pull_weather_data
+from masharikiweather.extract.pipelines import pull_weather_data
 from masharikiweather.extract.apis.base import EAST_AFRICA_BBOX
 
 # Extract ground observations and gridded reanalysis in a single coordinated pipeline
@@ -341,7 +341,7 @@ result = pull_weather_data(
     gridded_source="era5",
     station_variables=["2m_temperature", "total_precipitation"],
     gridded_variables=["2m_temperature", "total_precipitation", "surface_pressure"],
-    output_dir="./mashariki_data",
+    output_dir="./mashariki-data",
 )
 
 print("Station observations saved to:", result["stations"])

@@ -472,18 +472,32 @@ class MERRA2(BasePointAPIWrapper):
                             merra_var = str(meta.get("merra_name", v.upper()))
                             unit = str(meta.get("unit", ""))
                             if merra_var in point_ds:
-                                series = point_ds[merra_var].load().to_pandas()
+                                da = point_ds[merra_var].load()
+                                raw_u = str(da.attrs.get("units", "")).strip().lower()
+                                series = da.to_pandas()
                                 for ts, val in series.items():
                                     if val is not None and not pd.isna(val):
                                         ts_naive = parse_utc_naive(ts)
                                         if s_ts <= ts_naive <= e_ts:
+                                            val_f = float(val)
+                                            if v == "t2m" and (("k" in raw_u and "c" not in raw_u) or (not raw_u and val_f > 150.0)):
+                                                val_f -= 273.15
+                                            elif v == "ps":
+                                                if raw_u in ("pa", "pascals", "n m-2", "n m**-2") or (not raw_u and val_f > 2000.0):
+                                                    val_f /= 100.0
+                                                elif raw_u == "kpa" or (not raw_u and 30.0 <= val_f <= 120.0):
+                                                    val_f *= 10.0
+                                            elif v == "prectot" and ("s-1" in raw_u or "s**-1" in raw_u or "/s" in raw_u or (not raw_u and 0.0 < abs(val_f) < 0.01)):
+                                                val_f *= 3600.0
+                                            elif v == "qv2m" and (raw_u in ("kg kg-1", "kg kg**-1", "kg/kg", "1", "dimensionless") or (not raw_u and 0.0 <= val_f < 0.1)):
+                                                val_f *= 1000.0
                                             records.append(
                                                 {
                                                     "time": ts_naive,
                                                     "lat": float(lat),
                                                     "lon": float(lon),
                                                     "variable": v,
-                                                    "value": float(val),
+                                                    "value": val_f,
                                                     "unit": unit,
                                                 }
                                             )
@@ -575,20 +589,24 @@ class MERRA2(BasePointAPIWrapper):
                         if p_code in param_dict:
                             raw_val = param_dict[p_code].get(ts_str, -999.0)
                             if raw_val is not None and raw_val != -999.0 and not pd.isna(raw_val):
+                                val_f = float(raw_val)
+                                if canon_var == "ps":
+                                    # NASA POWER PS is in kPa; MERRA2_PARAMETERS["ps"] uses hPa.
+                                    val_f *= 10.0
                                 records.append(
                                     {
                                         "time": pd.Timestamp(ts_naive),
                                         "lat": float(lat),
                                         "lon": float(lon),
                                         "variable": canon_var,
-                                        "value": float(raw_val),
+                                        "value": val_f,
                                         "unit": MERRA2_PARAMETERS[canon_var]["unit"],
                                     }
                                 )
                                 fetched_vars.add(canon_var)
 
         # Heuristic proxy path for aerosol speciation / non-POWER MERRA-2 variables:
-        # strictly gated behind synthetic_fallback_allowed() (MW-43).
+        # strictly gated behind synthetic_fallback_allowed().
         aero_vars_needed = [v for v in requested_vars if v.startswith("aod_") and v not in fetched_vars]
         if aero_vars_needed:
             if not synthetic_fallback_allowed():
@@ -676,7 +694,7 @@ class MERRA2(BasePointAPIWrapper):
             dr = pd.date_range(s_ts, e_ts, freq="1h")
             for ts in dr:
                 hour = ts.hour
-                doy = ts.dayofyear
+                doy = ts.day_of_year
                 solar_elevation = max(0.0, math.sin(math.radians((hour - 6) * 15.0)))
                 ghi_val = round(max(0.0, 950.0 * solar_elevation * (0.85 + 0.1 * math.sin(doy / 30.0))), 2)
 

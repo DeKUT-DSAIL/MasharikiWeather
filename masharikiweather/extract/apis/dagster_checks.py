@@ -3,7 +3,7 @@ Blocking Dagster Asset Checks for Meteorological Data Quality Gates.
 
 Dynamically constructs blocking ``@dg.asset_check(..., blocking=True)`` gates
 with ``dg.AssetCheckSeverity.ERROR`` for every registered MasharikiWeather
-source (`MW-60`):
+source:
 
 1. ``check_schema_and_utc_naive``: Validates tz-naive UTC timestamps/coordinates,
    canonical station columns or gridded spatial dimensions, and WGS 84 (EPSG:4326)
@@ -35,7 +35,13 @@ from .base import (
     validate_crs_compliance,
 )
 from .registry import SourceSpec
-from .storage import LEGACY_STATION_COLUMN_ALIASES, PathResolver, resolve_data_root
+from .storage import (
+    LEGACY_STATION_COLUMN_ALIASES,
+    PathResolver,
+    _normalize_dataset_tier,
+    canonicalize_source_key,
+    resolve_data_root,
+)
 from .units import check_physical_bounds, check_sentinel_values
 
 logger = logging.getLogger("MasharikiWeather.DagsterChecks")
@@ -332,7 +338,8 @@ def validate_physical_unit_bounds_and_sentinels(
     if isinstance(data, pd.DataFrame):
         for col in data.columns:
             var_name = str(col[-1]) if isinstance(col, tuple) else str(col)
-            if var_name.lower() in _NON_METEOROLOGICAL_COLUMNS:
+            var_low = var_name.lower()
+            if var_low in _NON_METEOROLOGICAL_COLUMNS or var_low.endswith("_quality_flag"):
                 continue
             series = data[col]
             if not (
@@ -352,7 +359,8 @@ def validate_physical_unit_bounds_and_sentinels(
     elif isinstance(data, xr.Dataset):
         for var_name, da in data.data_vars.items():
             var_str = str(var_name)
-            if var_str.lower() in _NON_METEOROLOGICAL_COLUMNS:
+            var_low = var_str.lower()
+            if var_low in _NON_METEOROLOGICAL_COLUMNS or var_low.endswith("_quality_flag"):
                 continue
             if not np.issubdtype(da.dtype, np.number):
                 continue
@@ -502,12 +510,41 @@ def _resolve_check_root_dir(
     return resolve_data_root(explicit_root)
 
 
+def _resolve_check_dataset_tier(
+    context: AssetCheckExecutionContext,
+    source_key: str,
+    asset_key: dg.AssetKey,
+    explicit_tier: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve optional dataset tier for a check from explicit override or Dagster run_config."""
+    if explicit_tier is not None:
+        return _normalize_dataset_tier(explicit_tier)
+    if canonicalize_source_key(source_key) != "tahmo":
+        return None
+    try:
+        run_obj = getattr(context, "run", None)
+        run_cfg = getattr(run_obj, "run_config", None) if run_obj is not None else None
+        ops_cfg = run_cfg.get("ops", {}) if isinstance(run_cfg, dict) else {}
+        if isinstance(ops_cfg, dict):
+            op_candidates = ("__".join(asset_key.path), asset_key.path[-1], source_key)
+            for op_name in op_candidates:
+                op_entry = ops_cfg.get(op_name)
+                if isinstance(op_entry, dict):
+                    ds_val = (op_entry.get("config") or {}).get("dataset")
+                    if isinstance(ds_val, str) and ds_val.strip():
+                        return _normalize_dataset_tier(ds_val)
+    except Exception:
+        pass
+    return None
+
+
 def _load_partition_payload_for_check(
     context: AssetCheckExecutionContext,
     spec: SourceSpec,
     asset_key: dg.AssetKey,
     io_key: str,
     explicit_root: Optional[Union[str, Path]],
+    dataset_tier: Optional[str] = None,
 ) -> Tuple[Optional[Union[pd.DataFrame, xr.Dataset]], Path]:
     """Load the persisted partition artifact from disk for data-quality verification."""
     root_dir = _resolve_check_root_dir(context, io_key=io_key, explicit_root=explicit_root)
@@ -522,6 +559,22 @@ def _load_partition_payload_for_check(
         with xr.open_zarr(str(target), chunks={}, consolidated=False) as ds:
             return ds.load(), target
 
+    resolved_tier = _resolve_check_dataset_tier(
+        context, source_key, asset_key, explicit_tier=dataset_tier
+    )
+    if canonicalize_source_key(source_key) == "tahmo":
+        tier_order = (
+            [resolved_tier] if resolved_tier is not None else ["controlled", "raw"]
+        )
+        candidates = [
+            resolver.obs_partition_path(source_key, partition_key, dataset_tier=t)
+            for t in tier_order
+        ] + [resolver.obs_partition_path(source_key, partition_key)]
+        for cand in candidates:
+            if cand.is_file():
+                return pd.read_parquet(cand), cand
+        return None, candidates[0]
+
     target = resolver.obs_partition_path(source_key, partition_key)
     if not target.is_file():
         return None, target
@@ -534,6 +587,7 @@ def build_source_asset_checks(
     *,
     partitions_def: Optional[dg.PartitionsDefinition] = None,
     root_dir: Optional[Union[str, Path]] = None,
+    dataset_tier: Optional[str] = None,
 ) -> List[dg.AssetChecksDefinition]:
     """
     Generate the 4 standard blocking ``@dg.asset_check`` quality gates for a
@@ -583,7 +637,9 @@ def build_source_asset_checks(
         **check_kwargs,
     )
     def check_schema_and_utc_naive(context: AssetCheckExecutionContext) -> dg.AssetCheckResult:
-        payload, path = _load_partition_payload_for_check(context, spec, asset_key, io_key, root_dir)
+        payload, path = _load_partition_payload_for_check(
+            context, spec, asset_key, io_key, root_dir, dataset_tier=dataset_tier
+        )
         if payload is None:
             return dg.AssetCheckResult(
                 passed=False,
@@ -606,7 +662,9 @@ def build_source_asset_checks(
         **check_kwargs,
     )
     def check_temporal_boundary_integrity(context: AssetCheckExecutionContext) -> dg.AssetCheckResult:
-        payload, path = _load_partition_payload_for_check(context, spec, asset_key, io_key, root_dir)
+        payload, path = _load_partition_payload_for_check(
+            context, spec, asset_key, io_key, root_dir, dataset_tier=dataset_tier
+        )
         if payload is None:
             return dg.AssetCheckResult(
                 passed=False,
@@ -637,7 +695,9 @@ def build_source_asset_checks(
         **check_kwargs,
     )
     def check_physical_unit_bounds_and_sentinels(context: AssetCheckExecutionContext) -> dg.AssetCheckResult:
-        payload, path = _load_partition_payload_for_check(context, spec, asset_key, io_key, root_dir)
+        payload, path = _load_partition_payload_for_check(
+            context, spec, asset_key, io_key, root_dir, dataset_tier=dataset_tier
+        )
         if payload is None:
             return dg.AssetCheckResult(
                 passed=False,
@@ -660,7 +720,9 @@ def build_source_asset_checks(
         **check_kwargs,
     )
     def check_deduplication_and_non_empty(context: AssetCheckExecutionContext) -> dg.AssetCheckResult:
-        payload, path = _load_partition_payload_for_check(context, spec, asset_key, io_key, root_dir)
+        payload, path = _load_partition_payload_for_check(
+            context, spec, asset_key, io_key, root_dir, dataset_tier=dataset_tier
+        )
         if payload is None:
             return dg.AssetCheckResult(
                 passed=False,

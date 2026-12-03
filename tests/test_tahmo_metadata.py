@@ -535,7 +535,7 @@ class TestTahmoMetadata:
         assert ds.stations_table.loc["TA00002", "dem"] == 1680.0
 
 
-class TestTahmoPhase2Remediation:
+class TestTahmoMetadataAndIngestion:
     """
     Comprehensive test suite for TAHMO API trimming, plugin registration,
     single-layer resilience, InfluxDB/corrupt cache recovery, inclusive dates,
@@ -686,7 +686,7 @@ class TestTahmoPhase2Remediation:
         assert "TA00001" in ext.failed_stations
 
         # Confirm cache recorded 'failed' and NOT 'empty'
-        cache_dirs = list((tmp_path / ".extract_cache" / "tahmo").glob("*"))
+        cache_dirs = list((ext.output_dir / ".extract_cache" / "tahmo").glob("*"))
         assert len(cache_dirs) == 1
         manifest = pd.read_json(cache_dirs[0] / "manifest.json")
         part_entry = manifest["partitions"]["2024/TA00001"]
@@ -708,15 +708,15 @@ class TestTahmoPhase2Remediation:
                 show_progress=False,
                 keep_cache=True,
             )
-        cache_dirs2 = list((tmp_path / "empty_case" / ".extract_cache" / "tahmo").glob("*"))
+        cache_dirs2 = list((ext2.output_dir / ".extract_cache" / "tahmo").glob("*"))
         assert len(cache_dirs2) == 1
         manifest2 = pd.read_json(cache_dirs2[0] / "manifest.json")
         assert manifest2["partitions"]["2024/TA00001"]["status"] == "empty"
 
         # 4. Corrupt existing yearly Parquet triggers rebuild on resume=True
         corrupt_dir = tmp_path / "corrupt_case"
-        corrupt_dir.mkdir(parents=True)
-        corrupt_parquet = corrupt_dir / "2024.parquet"
+        (corrupt_dir / "controlled").mkdir(parents=True)
+        corrupt_parquet = corrupt_dir / "controlled" / "2024.parquet"
         corrupt_parquet.write_bytes(b"NOT_A_VALID_PARQUET")
         assert TAHMOExtractor._inspect_existing_yearly_parquet(corrupt_parquet) is None
 
@@ -863,9 +863,9 @@ class TestTahmoPhase2Remediation:
             ],
             ignore_index=True,
         )
-        seed_df.to_parquet(inc_dir / "2023.parquet", index=False)
+        seed_df.to_parquet(ext_inc.output_dir / "2023.parquet", index=False)
 
-        inspected = TAHMOExtractor._inspect_existing_yearly_parquet(inc_dir / "2023.parquet")
+        inspected = TAHMOExtractor._inspect_existing_yearly_parquet(ext_inc.output_dir / "2023.parquet")
         assert inspected is not None
         _, _, st_set, _, per_st_bounds = inspected
         assert st_set == {"TA00001", "TA00002"}
@@ -916,8 +916,8 @@ class TestTahmoPhase2Remediation:
 
     def test_tahmo_unit_conversion_hpa_to_pa_and_sr_flux(self, tmp_path: Path) -> None:
         """
-        Verify hPa -> Pa conversion for ap, lp, vp and W m-2 flux / J m**-2 integration
-        for sr via units.py.
+        Verify kPa -> Pa conversion for ap, lp, lp_logger, vp, fraction -> % for rh,
+        and W m-2 flux / J m**-2 integration for sr and ra via units.py.
         """
         ext = TAHMOExtractor(output_dir=tmp_path, api_key="k", api_secret="s", request_delay=0.0)
         payload = {
@@ -927,14 +927,20 @@ class TestTahmoPhase2Remediation:
                         {
                             "columns": ["time", "quality", "variable", "sensor", "value"],
                             "values": [
-                                ["2024-04-01T09:00:00Z", 1, "ap", "S1", 850.0],
-                                ["2024-04-01T09:05:00Z", 1, "ap", "S1", 851.0],
-                                ["2024-04-01T09:00:00Z", 1, "lp", None, 845.0],
-                                ["2024-04-01T09:05:00Z", 1, "lp", None, 846.0],
-                                ["2024-04-01T09:00:00Z", 1, "vp", "S2", 15.0],
-                                ["2024-04-01T09:05:00Z", 1, "vp", "S2", 16.0],
+                                ["2024-04-01T09:00:00Z", 1, "ap", "S1", 85.0],
+                                ["2024-04-01T09:05:00Z", 1, "ap", "S1", 85.1],
+                                ["2024-04-01T09:00:00Z", 1, "lp", None, 84.5],
+                                ["2024-04-01T09:05:00Z", 1, "lp", None, 84.6],
+                                ["2024-04-01T09:00:00Z", 1, "lp_logger", None, 84.5],
+                                ["2024-04-01T09:05:00Z", 1, "lp_logger", None, 84.6],
+                                ["2024-04-01T09:00:00Z", 1, "vp", "S2", 1.5],
+                                ["2024-04-01T09:05:00Z", 1, "vp", "S2", 1.6],
+                                ["2024-04-01T09:00:00Z", 1, "rh", None, 0.55],
+                                ["2024-04-01T09:05:00Z", 1, "rh", None, 0.85],
                                 ["2024-04-01T09:00:00Z", 1, "sr", None, 500.0],
                                 ["2024-04-01T09:05:00Z", 1, "sr", None, 600.0],
+                                ["2024-04-01T09:00:00Z", 1, "ra", None, 500.0],
+                                ["2024-04-01T09:05:00Z", 1, "ra", None, 600.0],
                             ],
                         }
                     ]
@@ -946,9 +952,12 @@ class TestTahmoPhase2Remediation:
             df_flux = ext._extract_station("TA00001", "2024-04-01", "2024-04-01")
             np.testing.assert_allclose(df_flux["ap_S1"].to_numpy(), [85000.0, 85100.0], rtol=1e-5)
             np.testing.assert_allclose(df_flux["lp"].to_numpy(), [84500.0, 84600.0], rtol=1e-5)
+            np.testing.assert_allclose(df_flux["lp_logger"].to_numpy(), [84500.0, 84600.0], rtol=1e-5)
             np.testing.assert_allclose(df_flux["vp_S2"].to_numpy(), [1500.0, 1600.0], rtol=1e-5)
-            # sr kept in W m**-2 intensive flux by default
+            np.testing.assert_allclose(df_flux["rh"].to_numpy(), [55.0, 85.0], rtol=1e-5)
+            # sr and ra kept in W m**-2 intensive flux by default
             np.testing.assert_allclose(df_flux["sr"].to_numpy(), [500.0, 600.0], rtol=1e-5)
+            np.testing.assert_allclose(df_flux["ra"].to_numpy(), [500.0, 600.0], rtol=1e-5)
             assert get_aggregation_method("surface_downwelling_shortwave_flux") == "mean"
 
             # Optional integration over inferred 300s step -> J m**-2
@@ -960,6 +969,11 @@ class TestTahmoPhase2Remediation:
             )
             np.testing.assert_allclose(
                 df_energy["sr"].to_numpy(),
+                [500.0 * 300.0, 600.0 * 300.0],
+                rtol=1e-5,
+            )
+            np.testing.assert_allclose(
+                df_energy["ra"].to_numpy(),
                 [500.0 * 300.0, 600.0 * 300.0],
                 rtol=1e-5,
             )
@@ -1054,7 +1068,7 @@ class TestTahmoPhase2Remediation:
 
     def test_tahmo_physical_deduplication_extract_semi_wide_and_zarr(self, tmp_path: Path) -> None:
         """
-        Verify MW-33 physically conservative deduplication (sum with min_count=1 for
+        Verify physically conservative deduplication (sum with min_count=1 for
         extensive precipitation, max for gust, mean for intensive temperature/rain_rate)
         across _extract_station, _station_df_to_semi_wide, and _write_zarr_ordinal_slots.
         """
@@ -1163,7 +1177,7 @@ class TestTahmoPhase2Remediation:
         self, tmp_path: Path
     ) -> None:
         """
-        Verify MW-32 / MW-02 33-variable parity with SourceRegistry.get('tahmo'),
+        Verify 33-variable parity with SourceRegistry.get('tahmo'),
         fallback SourceSpec variable population, tp non-collision with ERA5,
         and case-insensitive SENSOR_COL_PATTERN splitting.
         """
@@ -1190,7 +1204,7 @@ class TestTahmoPhase2Remediation:
             assert param["standard_name"] == reg_var.cf_standard_name
             assert param["physical_type"] == reg_var.physical_type
 
-        # Specific MW-02 / MW-32 canonical alignments and aliases
+        # Specific canonical variable alignments and aliases
         assert canonicalize_tahmo_variable("sr") == "surface_downwelling_shortwave_flux"
         assert canonicalize_tahmo_variable("ssrd") == "surface_solar_radiation_downwards"
         assert tahmo_canonical_to_short("surface_solar_radiation_downwards") == "sr"
@@ -1224,7 +1238,7 @@ class TestTahmoPhase2Remediation:
 
     def test_tahmo_scoped_parquet_filename_hashing(self, tmp_path: Path) -> None:
         """
-        Verify MW-30 scoped Parquet filename hashing: default calls write '{year}.parquet'
+        Verify scoped Parquet filename hashing: default calls write '{year}.parquet'
         and '{code}_{s}_{e}.parquet', while scoped dataset/bbox/variables/harmonize/
         integrate_radiation calls write distinct hashed filenames without overwriting.
         """
@@ -1318,6 +1332,9 @@ class TestTahmoPhase2Remediation:
             )
 
         assert Path(res_default["2024"]).name == "2024.parquet"
+        assert Path(res_default["2024"]).parent.name == "controlled"
+        assert Path(res_raw["2024"]).name == "2024.parquet"
+        assert Path(res_raw["2024"]).parent.name == "raw"
         assert Path(res_default_st["TA00001"]).name == "TA00001_20240101_20240102.parquet"
         assert Path(res_st_scoped["TA00001"]).name.startswith("TA00001_20240101_20240102_")
         assert Path(res_st_scoped["TA00001"]).name != Path(res_default_st["TA00001"]).name
@@ -1330,7 +1347,7 @@ class TestTahmoPhase2Remediation:
             Path(res_var_te["2024"]),
             Path(res_var_pr["2024"]),
         ]
-        assert len({p.name for p in yearly_paths}) == len(yearly_paths)
+        assert len({p.resolve() for p in yearly_paths}) == len(yearly_paths)
         for p in yearly_paths:
             assert p.exists()
 
@@ -1338,7 +1355,7 @@ class TestTahmoPhase2Remediation:
         self, tmp_path: Path
     ) -> None:
         """
-        Verify MW-41 / MW-11:
+        Verify Parquet and Zarr provenance metadata:
         1. b'mw_integrate_radiation' Parquet provenance metadata and Zarr root/slot/sr attrs.
         2. save_parquet=False cache hit restores tz-naive sorted DatetimeIndex(name='time').
         3. Fail-fast on CredentialsError and SSLError across multi-station extract().
@@ -1463,7 +1480,7 @@ class TestTahmoPhase2Remediation:
 
         # 4. Legacy .station_cache guard rejects untagged cache when dataset='raw'
         leg_dir = tmp_path / "legacy_guard"
-        leg_cache = leg_dir / ".station_cache" / "2024"
+        leg_cache = leg_dir / "raw" / ".station_cache" / "2024"
         leg_cache.mkdir(parents=True)
         pd.DataFrame({"time": idx, "te_S1": [10.0, 11.0]}).to_parquet(
             leg_cache / "TA00001.parquet", index=False
@@ -1483,8 +1500,8 @@ class TestTahmoPhase2Remediation:
 
         # 5. existing_prev_path cleanup & original yearly Parquet preservation on unhandled failure
         rb_dir = tmp_path / "prev_rollback"
-        rb_dir.mkdir(parents=True)
-        seed_pq = rb_dir / "2024.parquet"
+        (rb_dir / "controlled").mkdir(parents=True)
+        seed_pq = rb_dir / "controlled" / "2024.parquet"
         pd.DataFrame(
             {
                 "time": pd.date_range("2024-05-01", "2024-05-02", freq="D"),
@@ -1506,12 +1523,12 @@ class TestTahmoPhase2Remediation:
                     show_progress=False,
                 )
         assert seed_pq.exists()
-        assert list(rb_dir.glob("*.prev")) == []
+        assert list((rb_dir / "controlled").glob("*.prev")) == []
         assert len(pd.read_parquet(seed_pq)) == 2
 
     def test_tahmo_mixed_iso8601_timestamps_pandas3(self, tmp_path: Path) -> None:
         """
-        Verify MW-25 / MW-27 mixed ISO8601 timestamp parsing (+03:00, Z, .500Z)
+        Verify mixed ISO8601 timestamp parsing (+03:00, Z, .500Z)
         under pandas 3.0 across _to_utc_naive_series, _extract_station,
         _station_df_to_semi_wide, and _write_zarr_ordinal_slots.
         """
@@ -1575,7 +1592,7 @@ class TestTahmoPhase2Remediation:
 
 def test_dataset_reads_tahmo_ordinal_slot_zarr(tmp_path: Path) -> None:
     """
-    Verify MW-11 round-trip: TAHMOExtractor._write_zarr_ordinal_slots writes
+    Verify round-trip: TAHMOExtractor._write_zarr_ordinal_slots writes
     compact ("time", "station", "{var}_slot") Zarr arrays and MasharikiWeatherDataset
     reads them cleanly without Cartesian product explosion while preserving
     multi-sensor columns and physical values.
@@ -1645,5 +1662,244 @@ def test_dataset_reads_tahmo_ordinal_slot_zarr(tmp_path: Path) -> None:
     assert ds.observations.loc[times[2], ("TA00002", next(p for p in ta2_params if "S301" in p))] == pytest.approx(20.0)
     assert ds.observations.loc[times[2], ("TA00002", next(p for p in ta2_params if "S302" in p))] == pytest.approx(67.0)
     ds.close()
+
+
+def test_tahmo_tiered_output_dir_manifest_and_extract_stations_raw(tmp_path: Path) -> None:
+    """
+    Verify TAHMOExtractor tier directory appending, idempotency, conflict guard,
+    persistent manifest.json generation/merging, and extract_stations(..., dataset='raw').
+    """
+    import json
+    from masharikiweather.extract.pipelines import extract_stations
+
+    base_dir = tmp_path / "obs" / "tahmo"
+
+    ext_ctrl = TAHMOExtractor(output_dir=base_dir, api_key="k", api_secret="s", request_delay=0.0)
+    ext_raw = TAHMOExtractor(
+        output_dir=base_dir, api_key="k", api_secret="s", dataset="raw", request_delay=0.0
+    )
+    assert ext_ctrl.output_dir == base_dir / "controlled"
+    assert ext_raw.output_dir == base_dir / "raw"
+
+    # Idempotent when caller passes a path already ending in the tier name
+    ext_raw_idem = TAHMOExtractor(
+        output_dir=base_dir / "raw", api_key="k", api_secret="s", dataset="raw", request_delay=0.0
+    )
+    assert ext_raw_idem.output_dir == base_dir / "raw"
+
+    # Conflicting tier tail raises ValueError
+    with pytest.raises(ValueError, match="conflicts with dataset='raw'"):
+        TAHMOExtractor(
+            output_dir=base_dir / "controlled", api_key="k", api_secret="s", dataset="raw"
+        )
+
+    # Multi-year extract writes and merges manifest.json with relative filenames
+    raw_endpoints: List[str] = []
+    payload = {
+        "results": [
+            {
+                "series": [
+                    {
+                        "columns": ["time", "quality", "variable", "sensor", "value"],
+                        "values": [
+                            ["2023-06-01T00:00:00Z", 1, "te", "S1", 21.0],
+                            ["2023-06-01T01:00:00Z", 0, "te", "S1", 99.0],
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    payload_2024 = {
+        "results": [
+            {
+                "series": [
+                    {
+                        "columns": ["time", "quality", "variable", "sensor", "value"],
+                        "values": [
+                            ["2024-06-01T00:00:00Z", 1, "te", "S1", 22.0],
+                            ["2024-06-01T01:00:00Z", 0, "te", "S1", 88.0],
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+
+    def _mock_raw_req(endpoint: str, params: Any = None, **kwargs: Any) -> Dict[str, Any]:
+        raw_endpoints.append(endpoint)
+        start_val = (params or {}).get("start", "")
+        return payload_2024 if str(start_val).startswith("2024") else payload
+
+    with patch.object(ext_raw, "_request", side_effect=_mock_raw_req):
+        res1 = ext_raw.extract(
+            start_date="2023-06-01",
+            end_date="2023-06-01",
+            stations=["TA00001"],
+            generate_metadata=False,
+            show_progress=False,
+        )
+        res2 = ext_raw.extract(
+            start_date="2024-06-01",
+            end_date="2024-06-01",
+            stations=["TA00001"],
+            generate_metadata=False,
+            show_progress=False,
+        )
+
+    assert all(ep.endswith("/measurements/raw") for ep in raw_endpoints)
+    assert Path(res1["2023"]) == base_dir / "raw" / "2023.parquet"
+    assert Path(res2["2024"]) == base_dir / "raw" / "2024.parquet"
+    df_2023 = pd.read_parquet(res1["2023"])
+    assert df_2023["te"].tolist() == pytest.approx([21.0, 99.0])
+
+    manifest_path = base_dir / "raw" / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["dataset"] == "raw"
+    assert manifest["quality_control_applied"] is False
+    assert manifest["include_quality_flags"] is False
+    assert manifest["artifacts"]["2023"]["filename"] == "2023.parquet"
+    assert manifest["artifacts"]["2024"]["filename"] == "2024.parquet"
+    assert "/" not in manifest["artifacts"]["2023"]["filename"]
+
+    # High-level extract_stations forwards dataset='raw' and writes to .../raw/
+    pipe_dir = tmp_path / "pipe_obs" / "tahmo"
+    with patch.object(TAHMOExtractor, "_request", return_value=payload), \
+         patch.object(
+             TAHMOExtractor,
+             "get_stations",
+             return_value=pd.DataFrame(
+                 [{"station_code": "TA00001", "name": "St1", "lat": -1.2, "lon": 36.8, "country": "KE"}]
+             ),
+         ):
+        pipe_res = extract_stations(
+            source="tahmo",
+            dataset="raw",
+            start_date="2023-06-01",
+            end_date="2023-06-01",
+            stations=["TA00001"],
+            output_dir=pipe_dir,
+            api_key="k",
+            api_secret="s",
+            request_delay=0.0,
+            show_progress=False,
+        )
+    assert Path(pipe_res["2023"]) == pipe_dir / "raw" / "2023.parquet"
+    assert (pipe_dir / "raw" / "manifest.json").is_file()
+
+
+def test_tahmo_include_quality_flags_and_dataset_isolation(tmp_path: Path) -> None:
+    """
+    Verify include_quality_flags=True retains companion <var>_quality_flag columns in
+    both controlled and raw tiers, stamps Parquet/Zarr provenance, and is excluded
+    from MasharikiWeatherDataset.observations physical parameter matrices.
+    """
+    import json
+    import pyarrow.parquet as pq
+
+    payload = {
+        "results": [
+            {
+                "series": [
+                    {
+                        "columns": ["time", "quality", "variable", "sensor", "value"],
+                        "values": [
+                            ["2024-03-01T00:00:00Z", 1, "te", "S1", 20.0],
+                            ["2024-03-01T01:00:00Z", 0, "te", "S1", 99.0],
+                            ["2024-03-01T00:00:00Z", 1, "pr", None, 0.4],
+                        ],
+                    }
+                ]
+            }
+        ]
+    }
+    mock_st = pd.DataFrame(
+        [{"station_code": "TA00001", "name": "Nairobi", "lat": -1.28, "lon": 36.82, "elevation": 1680.0, "country": "KE"}]
+    )
+
+    ext_ctrl = TAHMOExtractor(
+        output_dir=tmp_path / "obs" / "tahmo",
+        api_key="k",
+        api_secret="s",
+        dataset="controlled",
+        include_quality_flags=True,
+        request_delay=0.0,
+    )
+    ext_raw = TAHMOExtractor(
+        output_dir=tmp_path / "obs" / "tahmo",
+        api_key="k",
+        api_secret="s",
+        dataset="raw",
+        include_quality_flags=True,
+        request_delay=0.0,
+    )
+
+    with patch.object(ext_ctrl, "_request", return_value=payload), \
+         patch.object(ext_ctrl, "get_stations", return_value=mock_st):
+        res_ctrl = ext_ctrl.extract(
+            start_date="2024-03-01",
+            end_date="2024-03-01",
+            stations=["TA00001"],
+            save_zarr=True,
+            show_progress=False,
+        )
+
+    with patch.object(ext_raw, "_request", return_value=payload), \
+         patch.object(ext_raw, "get_stations", return_value=mock_st):
+        res_raw = ext_raw.extract(
+            start_date="2024-03-01",
+            end_date="2024-03-01",
+            stations=["TA00001"],
+            save_zarr=True,
+            show_progress=False,
+        )
+
+    ctrl_pq = Path(res_ctrl["2024"])
+    raw_pq = Path(res_raw["2024"])
+    assert ctrl_pq.parent.name == "controlled"
+    assert raw_pq.parent.name == "raw"
+
+    assert pq.read_schema(ctrl_pq).metadata[b"mw_dataset"] == b"controlled"
+    assert pq.read_schema(ctrl_pq).metadata[b"mw_include_quality_flags"] == b"True"
+    assert pq.read_schema(raw_pq).metadata[b"mw_dataset"] == b"raw"
+    assert pq.read_schema(raw_pq).metadata[b"mw_include_quality_flags"] == b"True"
+
+    df_ctrl = pd.read_parquet(ctrl_pq).sort_values(["time", "sensor_id"])
+    df_ctrl_s1 = df_ctrl[df_ctrl["sensor_id"] == "S1"].reset_index(drop=True)
+    assert np.isnan(df_ctrl_s1.loc[1, "te"])
+    assert df_ctrl_s1["te_quality_flag"].tolist() == pytest.approx([1.0, 0.0])
+
+    df_raw = pd.read_parquet(raw_pq).sort_values(["time", "sensor_id"])
+    df_raw_s1 = df_raw[df_raw["sensor_id"] == "S1"].reset_index(drop=True)
+    assert df_raw_s1["te"].tolist() == pytest.approx([20.0, 99.0])
+    assert df_raw_s1["te_quality_flag"].tolist() == pytest.approx([1.0, 0.0])
+
+    z_ctrl = ext_ctrl.open_zarr(res_ctrl["_zarr"])
+    assert z_ctrl.attrs["include_quality_flags"] is True
+    assert z_ctrl.attrs["quality_control_applied"] is True
+    assert "te_quality_flag" in z_ctrl.data_vars
+
+    ctrl_manifest = json.loads((ctrl_pq.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert ctrl_manifest["include_quality_flags"] is True
+    assert ctrl_manifest["quality_control_applied"] is True
+
+    # MasharikiWeatherDataset loads each tier cleanly and drops *_quality_flag columns
+    ds_ctrl = MasharikiWeatherDataset(
+        root_dir=tmp_path, source_obs=["tahmo"], years=[2024], tahmo_dataset="controlled", use_hf=False
+    )
+    ds_raw = MasharikiWeatherDataset(
+        root_dir=tmp_path, source_obs=["tahmo"], years=[2024], tahmo_dataset="raw", use_hf=False
+    )
+    assert all("quality_flag" not in p for _, p in ds_ctrl.observations.columns)
+    assert all("quality_flag" not in p for _, p in ds_raw.observations.columns)
+    assert np.isnan(
+        ds_ctrl.observations.loc[pd.Timestamp("2024-03-01 01:00:00"), ("TA00001", "2m_temperature_S1")]
+    )
+    assert ds_raw.observations.loc[
+        pd.Timestamp("2024-03-01 01:00:00"), ("TA00001", "2m_temperature_S1")
+    ] == pytest.approx(99.0)
+    ds_ctrl.close()
+    ds_raw.close()
 
 
