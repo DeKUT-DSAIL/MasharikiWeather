@@ -1797,7 +1797,77 @@ class TAHMOExtractor(BaseStationExtractor):
             return False
 
     @staticmethod
+    def _is_readable_parquet(parquet_path: Path) -> bool:
+        """Return True if ``parquet_path`` has a readable Parquet schema footer."""
+        try:
+            import pyarrow.parquet as pq
+
+            pq.read_schema(parquet_path)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _validate_yearly_parquet_provenance(
+        yearly_path: Path,
+        *,
+        expected_dataset: Optional[str] = None,
+        expected_harmonize: Optional[bool] = None,
+        expected_integrate_radiation: Optional[bool] = None,
+        expected_include_quality_flags: Optional[bool] = None,
+    ) -> bool:
+        """
+        Validate schema columns and provenance metadata of an existing yearly TAHMO
+        Parquet without loading data rows.
+
+        Mathematical docstring:
+        Input: Path to yearly Parquet and expected provenance flags.
+        Output: ``True`` if schema contains ``("time", "station_id")`` and matching
+                ``mw_*`` metadata tags, ``False`` otherwise.
+        """
+        try:
+            import pyarrow.parquet as pq
+
+            schema = pq.read_schema(yearly_path)
+            schema_cols = set(schema.names)
+            if "time" not in schema_cols or "station_id" not in schema_cols:
+                return False
+            meta = schema.metadata or {}
+            if expected_dataset is not None:
+                if b"mw_dataset" in meta:
+                    recorded_ds = meta[b"mw_dataset"].decode("utf-8", errors="ignore")
+                    if recorded_ds != expected_dataset:
+                        return False
+                elif expected_dataset != "controlled":
+                    return False
+            if expected_harmonize is not None:
+                if b"mw_harmonize" in meta:
+                    recorded_harm = meta[b"mw_harmonize"].decode("utf-8", errors="ignore")
+                    if recorded_harm != str(bool(expected_harmonize)):
+                        return False
+                elif not expected_harmonize:
+                    return False
+            if expected_integrate_radiation is not None:
+                if b"mw_integrate_radiation" in meta:
+                    recorded_ir = meta[b"mw_integrate_radiation"].decode("utf-8", errors="ignore")
+                    if recorded_ir != str(bool(expected_integrate_radiation)):
+                        return False
+                elif expected_integrate_radiation:
+                    return False
+            if expected_include_quality_flags is not None:
+                if b"mw_include_quality_flags" in meta:
+                    recorded_qf = meta[b"mw_include_quality_flags"].decode("utf-8", errors="ignore")
+                    if recorded_qf != str(bool(expected_include_quality_flags)):
+                        return False
+                elif expected_include_quality_flags:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
     def _inspect_existing_yearly_parquet(
+        cls,
         yearly_path: Path,
         *,
         expected_dataset: Optional[str] = None,
@@ -1827,43 +1897,18 @@ class TAHMOExtractor(BaseStationExtractor):
         try:
             import pyarrow.parquet as pq
 
-            schema = pq.read_schema(yearly_path)
-            schema_cols = set(schema.names)
-            meta = schema.metadata or {}
-            if expected_dataset is not None:
-                if b"mw_dataset" in meta:
-                    recorded_ds = meta[b"mw_dataset"].decode("utf-8", errors="ignore")
-                    if recorded_ds != expected_dataset:
-                        return None
-                elif expected_dataset != "controlled":
-                    return None
-            if expected_harmonize is not None:
-                if b"mw_harmonize" in meta:
-                    recorded_harm = meta[b"mw_harmonize"].decode("utf-8", errors="ignore")
-                    if recorded_harm != str(bool(expected_harmonize)):
-                        return None
-                elif not expected_harmonize:
-                    return None
-            if expected_integrate_radiation is not None:
-                if b"mw_integrate_radiation" in meta:
-                    recorded_ir = meta[b"mw_integrate_radiation"].decode("utf-8", errors="ignore")
-                    if recorded_ir != str(bool(expected_integrate_radiation)):
-                        return None
-                elif expected_integrate_radiation:
-                    return None
-            if expected_include_quality_flags is not None:
-                if b"mw_include_quality_flags" in meta:
-                    recorded_qf = meta[b"mw_include_quality_flags"].decode("utf-8", errors="ignore")
-                    if recorded_qf != str(bool(expected_include_quality_flags)):
-                        return None
-                elif expected_include_quality_flags:
-                    return None
-
-            read_cols = [c for c in ("time", "station_id") if c in schema_cols]
-            if "time" not in read_cols or "station_id" not in read_cols:
+            if not cls._validate_yearly_parquet_provenance(
+                yearly_path,
+                expected_dataset=expected_dataset,
+                expected_harmonize=expected_harmonize,
+                expected_integrate_radiation=expected_integrate_radiation,
+                expected_include_quality_flags=expected_include_quality_flags,
+            ):
                 return None
 
-            meta_df = pd.read_parquet(yearly_path, columns=read_cols)
+            schema = pq.read_schema(yearly_path)
+            schema_cols = set(schema.names)
+            meta_df = pd.read_parquet(yearly_path, columns=["time", "station_id"])
             if meta_df.empty:
                 return None
 
@@ -1887,6 +1932,176 @@ class TAHMOExtractor(BaseStationExtractor):
             return min_ts, max_ts, stations_set, schema_cols, per_station_bounds
         except Exception:
             return None
+
+    @staticmethod
+    def _next_window_start(ts: pd.Timestamp) -> pd.Timestamp:
+        """
+        Return the immediate next timestamp after ``ts`` for contiguous window arithmetic.
+
+        Mathematical docstring:
+        Input: Timestamp ``ts``.
+        Output: ``ts + 1us`` when ``ts.microsecond == 999999``, else ``ts + 1s``.
+        """
+        t = parse_utc_naive(ts)
+        if t.microsecond == 999999:
+            return t + pd.Timedelta(microseconds=1)
+        return t + pd.Timedelta(seconds=1)
+
+    @classmethod
+    def _normalize_and_merge_windows(
+        cls,
+        windows: Sequence[
+            Tuple[
+                Union[str, date, datetime, pd.Timestamp],
+                Union[str, date, datetime, pd.Timestamp],
+            ]
+        ],
+    ) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+        """
+        Parse, sort, and coalesce overlapping or contiguous ``(start, end)`` windows.
+
+        Mathematical docstring:
+        Input: Sequence of ``K`` interval pairs ``[(s_i, e_i)]``.
+        Output: Sorted, disjoint list of ``M <= K`` merged ``(start, end)`` pairs.
+        """
+        parsed: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+        for s_val, e_val in windows:
+            s_ts = parse_utc_naive(s_val)
+            e_ts = parse_utc_naive(e_val)
+            if s_ts <= e_ts:
+                parsed.append((s_ts, e_ts))
+        if not parsed:
+            return []
+        parsed.sort(key=lambda pair: (pair[0], pair[1]))
+        merged: List[Tuple[pd.Timestamp, pd.Timestamp]] = [parsed[0]]
+        for next_s, next_e in parsed[1:]:
+            cur_s, cur_e = merged[-1]
+            if next_s <= cls._next_window_start(cur_e):
+                merged[-1] = (cur_s, max(cur_e, next_e))
+            else:
+                merged.append((next_s, next_e))
+        return merged
+
+    @classmethod
+    def _windows_match(
+        cls,
+        lhs: Sequence[Tuple[pd.Timestamp, pd.Timestamp]],
+        rhs: Sequence[Tuple[pd.Timestamp, pd.Timestamp]],
+    ) -> bool:
+        """
+        Return ``True`` if two interval collections represent identical coverage up to
+        second-level end-of-day precision (treating ``23:59:59`` and ``23:59:59.999999``
+        as equivalent).
+        """
+        norm_lhs = cls._normalize_and_merge_windows(lhs)
+        norm_rhs = cls._normalize_and_merge_windows(rhs)
+        if len(norm_lhs) != len(norm_rhs):
+            return False
+        for (s1, e1), (s2, e2) in zip(norm_lhs, norm_rhs):
+            if s1.floor("s") != s2.floor("s") or e1.floor("s") != e2.floor("s"):
+                return False
+        return True
+
+    @classmethod
+    def _subtract_covered_windows(
+        cls,
+        req_start: Union[str, date, datetime, pd.Timestamp],
+        req_end: Union[str, date, datetime, pd.Timestamp],
+        covered_windows: Sequence[Tuple[pd.Timestamp, pd.Timestamp]],
+    ) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+        """
+        Subtract known covered intervals from ``[req_start, req_end]``.
+
+        Mathematical docstring:
+        Input: Requested bounds ``(req_start, req_end)`` and covered intervals ``C``.
+        Output: Sorted disjoint uncovered intervals ``[req_start, req_end] \\ union(C)``.
+        """
+        s_ts = parse_utc_naive(req_start)
+        e_ts = parse_utc_naive(req_end)
+        if s_ts > e_ts:
+            return []
+        merged = cls._normalize_and_merge_windows(covered_windows)
+        remaining: List[Tuple[pd.Timestamp, pd.Timestamp]] = [(s_ts, e_ts)]
+        for cov_s, cov_e in merged:
+            next_remaining: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+            for r_s, r_e in remaining:
+                if cov_e < r_s or cov_s > r_e:
+                    next_remaining.append((r_s, r_e))
+                    continue
+                if r_s < cov_s:
+                    left_e = cov_s - pd.Timedelta(microseconds=1)
+                    if r_s <= left_e:
+                        next_remaining.append((r_s, left_e))
+                if cov_e.floor("s") < r_e.floor("s"):
+                    right_s = cls._next_window_start(cov_e)
+                    if right_s <= r_e:
+                        next_remaining.append((right_s, r_e))
+            remaining = next_remaining
+        return remaining
+
+    @staticmethod
+    def _build_station_window_cache_key(
+        year: int,
+        station_code: str,
+        w_start: Union[str, date, datetime, pd.Timestamp],
+        w_end: Union[str, date, datetime, pd.Timestamp],
+    ) -> str:
+        """
+        Build a collision-free cache partition key encoding the station and exact window.
+
+        Full calendar years use ``"{year}/{station_code}"``; partial-year or delta
+        windows append ``"/{start}_{end}"`` so partial pulls never masquerade as full years.
+        """
+        s_ts = parse_utc_naive(w_start)
+        e_ts = parse_utc_naive(w_end)
+        is_full_year = (
+            s_ts == pd.Timestamp(int(year), 1, 1, 0, 0, 0)
+            and e_ts.year == int(year)
+            and e_ts.month == 12
+            and e_ts.day == 31
+            and e_ts.hour == 23
+            and e_ts.minute == 59
+            and e_ts.second == 59
+        )
+        if is_full_year:
+            return f"{int(year)}/{station_code}"
+        return (
+            f"{int(year)}/{station_code}/"
+            f"{s_ts.strftime('%Y%m%dT%H%M%S')}_{e_ts.strftime('%Y%m%dT%H%M%S')}"
+        )
+
+    @staticmethod
+    def _yearly_parquet_has_variables(
+        yearly_path: Path,
+        req_vars: Optional[Sequence[str]],
+    ) -> bool:
+        """Return True if ``yearly_path`` schema covers all requested variables."""
+        if not req_vars:
+            return True
+        try:
+            import pyarrow.parquet as pq
+
+            schema_cols = set(pq.read_schema(yearly_path).names)
+            ex_base_vars: Set[str] = set()
+            for c in schema_cols:
+                if c in ("time", "station_id", "station", "sensor_id", "index"):
+                    continue
+                base_c, _ = _split_sensor_column(str(c))
+                ex_base_vars.add(base_c)
+                ex_base_vars.add(base_c.lower())
+                ex_base_vars.add(tahmo_canonical_to_short(base_c))
+            for v in req_vars:
+                v_str = str(v)
+                v_short = tahmo_canonical_to_short(v_str)
+                if (
+                    v_str not in ex_base_vars
+                    and v_str.lower() not in ex_base_vars
+                    and v_short not in ex_base_vars
+                ):
+                    return False
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def _compute_missing_date_windows(
@@ -2324,6 +2539,311 @@ class TAHMOExtractor(BaseStationExtractor):
 
         return target_zarr
 
+    def _load_yearly_coverage_entry(self, filename: str) -> Optional[Dict[str, Any]]:
+        """Read ``yearly_coverage[filename]`` from ``{self.output_dir}/manifest.json`` if present."""
+        manifest_path = self.output_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return None
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        yc = loaded.get("yearly_coverage")
+        if not isinstance(yc, dict):
+            return None
+        entry = yc.get(str(filename))
+        return entry if isinstance(entry, dict) else None
+
+    @staticmethod
+    def _coverage_scope_matches(
+        cov_entry: Dict[str, Any],
+        *,
+        dataset: str,
+        harmonize: bool,
+        integrate_radiation: bool,
+        include_quality_flags: bool,
+        bbox: Optional[SpatialBoundingBox],
+        variables: Optional[Sequence[str]],
+    ) -> bool:
+        """Return True when a manifest ``yearly_coverage`` entry matches the active data scope."""
+        scope = cov_entry.get("scope")
+        if not isinstance(scope, dict):
+            return False
+        expected_bbox = bbox.to_dict() if bbox is not None else None
+        expected_vars = (
+            sorted({tahmo_canonical_to_short(v) for v in variables})
+            if variables is not None
+            else None
+        )
+        return (
+            scope.get("dataset") == dataset
+            and bool(scope.get("harmonize")) is bool(harmonize)
+            and bool(scope.get("integrate_radiation")) is bool(integrate_radiation)
+            and bool(scope.get("include_quality_flags")) is bool(include_quality_flags)
+            and scope.get("bbox") == expected_bbox
+            and scope.get("variables") == expected_vars
+        )
+
+    @classmethod
+    def _get_station_covered_windows(
+        cls,
+        cov_entry: Dict[str, Any],
+        station_code: str,
+    ) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+        """Return the covered ``(start, end)`` windows recorded for ``station_code``."""
+        st_windows_map = cov_entry.get("station_windows")
+        if isinstance(st_windows_map, dict) and station_code in st_windows_map:
+            raw_pairs = st_windows_map.get(station_code)
+            if isinstance(raw_pairs, list):
+                parsed = [
+                    (parse_utc_naive(pair[0]), parse_utc_naive(pair[1]))
+                    for pair in raw_pairs
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ]
+                return cls._normalize_and_merge_windows(parsed)
+
+        completed = set(str(s) for s in (cov_entry.get("completed_stations") or []))
+        empty = set(str(s) for s in (cov_entry.get("empty_stations") or []))
+        if station_code in completed or station_code in empty:
+            default_win = cov_entry.get("default_window")
+            if isinstance(default_win, (list, tuple)) and len(default_win) == 2:
+                return cls._normalize_and_merge_windows(
+                    [(parse_utc_naive(default_win[0]), parse_utc_naive(default_win[1]))]
+                )
+        return []
+
+    @classmethod
+    def _build_yearly_coverage_entry(
+        cls,
+        *,
+        year: int,
+        dataset: str,
+        harmonize: bool,
+        integrate_radiation: bool,
+        include_quality_flags: bool,
+        bbox: Optional[SpatialBoundingBox],
+        variables: Optional[Sequence[str]],
+        default_window: Tuple[pd.Timestamp, pd.Timestamp],
+        completed_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]],
+        empty_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]],
+        failed_stations: Sequence[str],
+        prior_entry: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Construct an authoritative ``yearly_coverage`` manifest record for one yearly Parquet.
+
+        When ``prior_entry`` is supplied (incremental top-up), newly queried windows are merged
+        with prior per-station coverage; otherwise the record reflects only the new build.
+        """
+        prior_completed: Set[str] = set()
+        prior_empty: Set[str] = set()
+        prior_failed: Set[str] = set()
+        station_win_accum: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
+
+        if isinstance(prior_entry, dict):
+            prior_completed = {str(s) for s in (prior_entry.get("completed_stations") or [])}
+            prior_empty = {str(s) for s in (prior_entry.get("empty_stations") or [])}
+            prior_failed = {str(s) for s in (prior_entry.get("failed_stations") or [])}
+            for code in prior_completed | prior_empty:
+                wins = cls._get_station_covered_windows(prior_entry, code)
+                if wins:
+                    station_win_accum[code] = list(wins)
+
+        for code, wins in completed_windows.items():
+            station_win_accum.setdefault(code, []).extend(wins)
+        for code, wins in empty_windows.items():
+            station_win_accum.setdefault(code, []).extend(wins)
+
+        all_failed = set(str(s) for s in failed_stations)
+        resolved_codes = (set(completed_windows.keys()) | set(empty_windows.keys())) - all_failed
+        final_failed = sorted((prior_failed - resolved_codes) | all_failed)
+
+        final_completed: List[str] = []
+        final_empty: List[str] = []
+        custom_station_windows: Dict[str, List[List[str]]] = {}
+
+        norm_default = cls._normalize_and_merge_windows([default_window])
+        default_pair = norm_default[0] if norm_default else (
+            parse_utc_naive(default_window[0]),
+            parse_utc_naive(default_window[1]),
+        )
+
+        for code in sorted(station_win_accum.keys()):
+            merged_wins = cls._normalize_and_merge_windows(station_win_accum[code])
+            if not merged_wins:
+                continue
+            has_data = code in completed_windows or code in prior_completed
+            if has_data:
+                final_completed.append(code)
+            elif code in empty_windows or code in prior_empty:
+                final_empty.append(code)
+            else:
+                continue
+
+            if not cls._windows_match(merged_wins, [default_pair]):
+                custom_station_windows[code] = [
+                    [ws.isoformat(), we.isoformat()] for ws, we in merged_wins
+                ]
+
+        norm_short_vars = (
+            sorted({tahmo_canonical_to_short(v) for v in variables})
+            if variables is not None
+            else None
+        )
+        return {
+            "year": int(year),
+            "scope": {
+                "dataset": str(dataset),
+                "harmonize": bool(harmonize),
+                "integrate_radiation": bool(integrate_radiation),
+                "include_quality_flags": bool(include_quality_flags),
+                "bbox": bbox.to_dict() if bbox is not None else None,
+                "variables": norm_short_vars,
+            },
+            "default_window": [default_pair[0].isoformat(), default_pair[1].isoformat()],
+            "completed_stations": final_completed,
+            "empty_stations": final_empty,
+            "failed_stations": final_failed,
+            "station_windows": custom_station_windows,
+        }
+
+    def _promote_legacy_year_cache_entries(
+        self,
+        *,
+        year_cache: Any,
+        year: int,
+        y_start: pd.Timestamp,
+        y_end: pd.Timestamp,
+        target_codes: Sequence[str],
+        station_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]],
+        effective_harmonize: bool,
+        integrate_radiation: bool,
+        effective_include_qf: bool,
+        norm_short_vars: Optional[List[str]],
+    ) -> int:
+        """
+        Promote compatible completed and empty partitions from legacy request-scoped
+        ``.extract_cache/tahmo/<hash>`` manifests into ``year_cache``.
+
+        Only promotes entries whose data-shaping scope (``dataset``, ``harmonize``,
+        ``integrate_radiation``, ``include_quality_flags``, normalized short ``variables``)
+        and calendar-year slice match ``(y_start, y_end)``. Never promotes ``"failed"`` entries.
+        """
+        cache_root = self.output_dir / ".extract_cache" / "tahmo"
+        if not cache_root.is_dir():
+            return 0
+
+        eligible_codes: List[Tuple[str, str]] = []
+        for code in target_codes:
+            wins = station_windows.get(code, [(y_start, y_end)])
+            if len(wins) != 1 or not self._windows_match(wins, [(y_start, y_end)]):
+                continue
+            target_key = self._build_station_window_cache_key(year, code, wins[0][0], wins[0][1])
+            if not year_cache.is_done(target_key):
+                eligible_codes.append((code, target_key))
+
+        if not eligible_codes:
+            return 0
+
+        promoted_completed = 0
+        promoted_empty = 0
+        for peer_dir in sorted(cache_root.iterdir()):
+            if not peer_dir.is_dir() or peer_dir.name == year_cache.request_hash:
+                continue
+            peer_manifest_path = peer_dir / "manifest.json"
+            if not peer_manifest_path.is_file():
+                continue
+            try:
+                peer_manifest = json.loads(peer_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(peer_manifest, dict):
+                continue
+            ver = peer_manifest.get("schema_version", 1)
+            if not isinstance(ver, int) or isinstance(ver, bool) or ver < 2:
+                continue
+
+            lp = peer_manifest.get("request_params")
+            if not isinstance(lp, dict):
+                continue
+            if lp.get("parquet_layout") not in ("yearly", "both"):
+                continue
+            if lp.get("dataset") != self.dataset:
+                continue
+            if bool(lp.get("harmonize", True)) is not bool(effective_harmonize):
+                continue
+            if bool(lp.get("integrate_radiation", False)) is not bool(integrate_radiation):
+                continue
+            if bool(lp.get("include_quality_flags", False)) is not bool(effective_include_qf):
+                continue
+
+            legacy_vars_raw = lp.get("variables")
+            if isinstance(legacy_vars_raw, list):
+                legacy_short_vars: Optional[List[str]] = sorted(
+                    {tahmo_canonical_to_short(str(v)) for v in legacy_vars_raw if str(v).strip()}
+                )
+            else:
+                legacy_short_vars = None
+            if legacy_short_vars != norm_short_vars:
+                continue
+
+            raw_s = lp.get("start_date")
+            raw_e = lp.get("end_date")
+            if not raw_s or not raw_e:
+                continue
+            try:
+                leg_slices = self._split_date_range_by_year(raw_s, raw_e)
+            except Exception:
+                continue
+            leg_match = [pair for yr_i, leg_s, leg_e in leg_slices if yr_i == int(year) for pair in [(leg_s, leg_e)]]
+            if not leg_match or not self._windows_match(leg_match, [(y_start, y_end)]):
+                continue
+
+            partitions = peer_manifest.get("partitions")
+            if not isinstance(partitions, dict):
+                continue
+
+            remaining_codes: List[Tuple[str, str]] = []
+            for code, target_key in eligible_codes:
+                legacy_key = f"{int(year)}/{code}"
+                entry = partitions.get(legacy_key)
+                if entry is None and target_key != legacy_key:
+                    entry = partitions.get(target_key)
+                if not isinstance(entry, dict):
+                    remaining_codes.append((code, target_key))
+                    continue
+
+                status = entry.get("status")
+                if status == "completed":
+                    rel_path = entry.get("path")
+                    src_file = (peer_dir / rel_path) if rel_path else None
+                    if src_file is not None and src_file.is_file() and src_file.stat().st_size > 0:
+                        year_cache.import_parquet(target_key, src_file)
+                        promoted_completed += 1
+                    else:
+                        remaining_codes.append((code, target_key))
+                elif status == "empty":
+                    year_cache.mark_empty(target_key)
+                    promoted_empty += 1
+                else:
+                    remaining_codes.append((code, target_key))
+            eligible_codes = remaining_codes
+            if not eligible_codes:
+                break
+
+        total_promoted = promoted_completed + promoted_empty
+        if total_promoted > 0:
+            logger.info(
+                "Promoted %d legacy cache partition(s) for TAHMO %d (%d completed, %d empty).",
+                total_promoted,
+                year,
+                promoted_completed,
+                promoted_empty,
+            )
+        return total_promoted
+
     def _update_extraction_manifest(
         self,
         *,
@@ -2335,12 +2855,13 @@ class TAHMOExtractor(BaseStationExtractor):
         harmonize: bool,
         integrate_radiation: bool,
         include_quality_flags: bool,
+        yearly_coverage: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Optional[Path]:
         """
-        Atomically update ``{self.output_dir}/manifest.json`` with dataset tier and
-        artifact provenance metadata using relative filenames.
+        Atomically update ``{self.output_dir}/manifest.json`` with dataset tier,
+        artifact provenance metadata, and per-year coverage records using relative filenames.
         """
-        if not artifacts:
+        if not artifacts and not yearly_coverage:
             return None
 
         manifest_path = self.output_dir / "manifest.json"
@@ -2358,6 +2879,13 @@ class TAHMOExtractor(BaseStationExtractor):
         merged_artifacts: Dict[str, Any] = {}
         if isinstance(existing.get("artifacts"), dict):
             merged_artifacts.update(existing["artifacts"])
+
+        merged_yearly_coverage: Dict[str, Any] = {}
+        if isinstance(existing.get("yearly_coverage"), dict):
+            merged_yearly_coverage.update(existing["yearly_coverage"])
+        if yearly_coverage:
+            for fname, cov in yearly_coverage.items():
+                merged_yearly_coverage[str(fname)] = cov
 
         qc_applied = self.dataset == "controlled"
         vars_list = sorted(str(v) for v in variables) if variables is not None else None
@@ -2392,6 +2920,8 @@ class TAHMOExtractor(BaseStationExtractor):
             "updated_at": now_iso,
             "artifacts": merged_artifacts,
         }
+        if merged_yearly_coverage:
+            manifest_doc["yearly_coverage"] = merged_yearly_coverage
         atomic_write_file(json.dumps(manifest_doc, indent=2, sort_keys=True), manifest_path)
         return manifest_path
 
@@ -2417,6 +2947,7 @@ class TAHMOExtractor(BaseStationExtractor):
         harmonize: Optional[bool] = None,
         integrate_radiation: bool = False,
         include_quality_flags: Optional[bool] = None,
+        incremental: bool = False,
     ) -> Union[Dict[str, Union[pd.DataFrame, Path]], ExtractionEstimate]:
         """
         Execute batch station extraction with legacy-server-respecting concurrency.
@@ -2460,7 +2991,9 @@ class TAHMOExtractor(BaseStationExtractor):
         show_progress : bool, default True
             If True, displays a station-level progress bar during extraction.
         resume : bool, default True
-            If True, resumes from manifest-backed cache partitions when available.
+            If True, resumes interrupted runs from manifest-backed cache partitions and
+            reuses finalized yearly Parquet files only when ``manifest.json`` confirms an
+            exact station and date-window match.
         overwrite : bool, default False
             If True, ignores cached partitions and re-fetches all stations.
         keep_cache : Optional[bool], default None
@@ -2471,6 +3004,12 @@ class TAHMOExtractor(BaseStationExtractor):
             Override instance ``harmonize`` setting for canonical unit conversion.
         integrate_radiation : bool, default False
             If True, integrate ``sr`` (``W m-2``) over step width into ``J m**-2``.
+        include_quality_flags : Optional[bool], default None
+            Override instance ``include_quality_flags`` setting.
+        incremental : bool, default False
+            If True, extends existing yearly Parquet files with only uncovered stations
+            or date deltas (using ``manifest.json`` coverage records, with Parquet
+            timestamp inspection fallback for legacy pre-manifest files).
 
         Returns
         -------
@@ -2605,67 +3144,117 @@ class TAHMOExtractor(BaseStationExtractor):
             }
             parquet_scope_suffix = f"_{compute_parameter_hash(parquet_scope_params, length=8)}"
 
-        cache = self.create_cache(
-            self.output_dir,
-            request_params=req_params,
-            resume=resume,
-            overwrite=overwrite,
-        )
-
         dataframes: Dict[str, pd.DataFrame] = {}
         all_station_files: List[Tuple[str, Path]] = []
+        norm_short_vars = (
+            sorted({tahmo_canonical_to_short(v) for v in norm_req_vars})
+            if norm_req_vars is not None
+            else None
+        )
 
         try:
             if save_parquet and parquet_layout in ("yearly", "both"):
                 year_slices = self._split_date_range_by_year(s_dt, e_dt)
+                deferred_year_caches: List[Any] = []
+                zarr_written_path: Optional[Path] = None
+
                 for year, y_start, y_end in year_slices:
                     yearly_path = self.output_dir / f"{year}{parquet_scope_suffix}.parquet"
                     station_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
                     existing_prev_path: Optional[Path] = None
                     new_tmp_path: Optional[Path] = None
                     is_incremental_delta = False
+                    prior_cov_entry: Optional[Dict[str, Any]] = None
 
-                    if resume and not overwrite and yearly_path.exists() and parquet_layout == "yearly" and not save_zarr:
-                        inspected = self._inspect_existing_yearly_parquet(
-                            yearly_path,
-                            expected_dataset=self.dataset,
-                            expected_harmonize=effective_harmonize,
-                            expected_integrate_radiation=integrate_radiation,
-                            expected_include_quality_flags=effective_include_qf,
-                        )
-                        if inspected is not None:
-                            _, _, _, ex_cols, per_station_bounds = inspected
-                            vars_ok = True
-                            if norm_req_vars is not None:
-                                ex_base_vars: Set[str] = set()
-                                for c in ex_cols:
-                                    if c in ("time", "station_id", "station", "sensor_id", "index"):
+                    if (
+                        not overwrite
+                        and yearly_path.exists()
+                        and parquet_layout == "yearly"
+                        and not save_zarr
+                    ):
+                        if not self._is_readable_parquet(yearly_path):
+                            logger.warning(
+                                "Existing yearly TAHMO Parquet %s is corrupt or unreadable; rebuilding cleanly.",
+                                yearly_path,
+                            )
+                            station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                        else:
+                            cov_entry = self._load_yearly_coverage_entry(yearly_path.name)
+                            scope_and_prov_ok = (
+                                cov_entry is not None
+                                and self._coverage_scope_matches(
+                                    cov_entry,
+                                    dataset=self.dataset,
+                                    harmonize=effective_harmonize,
+                                    integrate_radiation=integrate_radiation,
+                                    include_quality_flags=effective_include_qf,
+                                    bbox=parsed_bbox,
+                                    variables=norm_req_vars,
+                                )
+                                and self._validate_yearly_parquet_provenance(
+                                    yearly_path,
+                                    expected_dataset=self.dataset,
+                                    expected_harmonize=effective_harmonize,
+                                    expected_integrate_radiation=integrate_radiation,
+                                    expected_include_quality_flags=effective_include_qf,
+                                )
+                            )
+                            if not incremental:
+                                if scope_and_prov_ok and cov_entry is not None:
+                                    covered_set = set(str(s) for s in (cov_entry.get("completed_stations") or [])) | set(
+                                        str(s) for s in (cov_entry.get("empty_stations") or [])
+                                    )
+                                    failed_set = set(str(s) for s in (cov_entry.get("failed_stations") or []))
+                                    exact_covered = covered_set == set(target_codes) and all(
+                                        self._windows_match(
+                                            self._get_station_covered_windows(cov_entry, code),
+                                            [(y_start, y_end)],
+                                        )
+                                        for code in target_codes
+                                    )
+                                    if resume and not failed_set and exact_covered:
+                                        logger.info(
+                                            "Yearly TAHMO Parquet already matches requested stations and dates in manifest: %s",
+                                            yearly_path,
+                                        )
+                                        results[str(year)] = yearly_path
                                         continue
-                                    base_c, _ = _split_sensor_column(str(c))
-                                    ex_base_vars.add(base_c)
-                                    ex_base_vars.add(base_c.lower())
-                                    ex_base_vars.add(tahmo_canonical_to_short(base_c))
-                                for v in norm_req_vars:
-                                    v_str = str(v)
-                                    v_short = tahmo_canonical_to_short(v_str)
-                                    if (
-                                        v_str not in ex_base_vars
-                                        and v_str.lower() not in ex_base_vars
-                                        and v_short not in ex_base_vars
-                                    ):
-                                        vars_ok = False
-                                        break
-                            if vars_ok:
+                                    same_request_resume = (
+                                        resume
+                                        and bool(failed_set)
+                                        and (covered_set | failed_set) == set(target_codes)
+                                        and all(
+                                            self._windows_match(
+                                                self._get_station_covered_windows(cov_entry, code),
+                                                [(y_start, y_end)],
+                                            )
+                                            for code in covered_set
+                                        )
+                                    )
+                                    if same_request_resume:
+                                        station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                                    else:
+                                        raise FileExistsError(
+                                            f"Yearly TAHMO Parquet already exists at {yearly_path} with different "
+                                            "stations or date coverage than requested. Pass overwrite=True to replace it, "
+                                            "incremental=True to top up missing deltas, or use a separate output_dir."
+                                        )
+                                else:
+                                    raise FileExistsError(
+                                        f"Yearly TAHMO Parquet already exists at {yearly_path} without matching "
+                                        "manifest coverage/provenance. Pass overwrite=True to replace it, "
+                                        "incremental=True to inspect and top up, or use a separate output_dir."
+                                    )
+                            elif scope_and_prov_ok and cov_entry is not None:
                                 any_missing = False
                                 for code in target_codes:
-                                    if code in per_station_bounds:
-                                        st_min, st_max = per_station_bounds[code]
-                                        deltas = self._compute_missing_date_windows(y_start, y_end, st_min, st_max)
-                                        station_windows[code] = deltas
-                                        if deltas:
-                                            any_missing = True
+                                    cov_wins = self._get_station_covered_windows(cov_entry, code)
+                                    if cov_wins:
+                                        deltas = self._subtract_covered_windows(y_start, y_end, cov_wins)
                                     else:
-                                        station_windows[code] = [(y_start, y_end)]
+                                        deltas = [(y_start, y_end)]
+                                    station_windows[code] = deltas
+                                    if deltas:
                                         any_missing = True
 
                                 if not any_missing:
@@ -2677,20 +3266,167 @@ class TAHMOExtractor(BaseStationExtractor):
                                     continue
 
                                 is_incremental_delta = True
+                                prior_cov_entry = cov_entry
                                 existing_prev_path = yearly_path.with_name(
                                     f"{yearly_path.name}.{uuid.uuid4().hex}.prev"
                                 )
                                 shutil.copy2(yearly_path, existing_prev_path)
+                            elif cov_entry is None:
+                                logger.info(
+                                    "No yearly_coverage manifest entry for %s; falling back to Parquet timestamp inspection.",
+                                    yearly_path,
+                                )
+                                inspected = self._inspect_existing_yearly_parquet(
+                                    yearly_path,
+                                    expected_dataset=self.dataset,
+                                    expected_harmonize=effective_harmonize,
+                                    expected_integrate_radiation=integrate_radiation,
+                                    expected_include_quality_flags=effective_include_qf,
+                                )
+                                if inspected is not None and self._yearly_parquet_has_variables(yearly_path, norm_req_vars):
+                                    _, _, _, _, per_station_bounds = inspected
+                                    any_missing = False
+                                    for code in target_codes:
+                                        if code in per_station_bounds:
+                                            st_min, st_max = per_station_bounds[code]
+                                            deltas = self._compute_missing_date_windows(y_start, y_end, st_min, st_max)
+                                            station_windows[code] = deltas
+                                            if deltas:
+                                                any_missing = True
+                                        else:
+                                            station_windows[code] = [(y_start, y_end)]
+                                            any_missing = True
+
+                                    if not any_missing:
+                                        logger.info(
+                                            "Yearly TAHMO Parquet already covers requested dates and stations: %s",
+                                            yearly_path,
+                                        )
+                                        results[str(year)] = yearly_path
+                                        continue
+
+                                    is_incremental_delta = True
+                                    prior_cov_entry = self._build_yearly_coverage_entry(
+                                        year=year,
+                                        dataset=self.dataset,
+                                        harmonize=effective_harmonize,
+                                        integrate_radiation=integrate_radiation,
+                                        include_quality_flags=effective_include_qf,
+                                        bbox=parsed_bbox,
+                                        variables=norm_req_vars,
+                                        default_window=(y_start, y_end),
+                                        completed_windows={
+                                            st_id: [bounds] for st_id, bounds in per_station_bounds.items()
+                                        },
+                                        empty_windows={},
+                                        failed_stations=[],
+                                    )
+                                    existing_prev_path = yearly_path.with_name(
+                                        f"{yearly_path.name}.{uuid.uuid4().hex}.prev"
+                                    )
+                                    shutil.copy2(yearly_path, existing_prev_path)
+                                else:
+                                    logger.warning(
+                                        "Existing yearly TAHMO Parquet %s is corrupt or mismatched; rebuilding cleanly.",
+                                        yearly_path,
+                                    )
+                                    station_windows = {code: [(y_start, y_end)] for code in target_codes}
                             else:
+                                logger.warning(
+                                    "Existing yearly TAHMO Parquet %s is scope-mismatched; rebuilding cleanly.",
+                                    yearly_path,
+                                )
                                 station_windows = {code: [(y_start, y_end)] for code in target_codes}
-                        else:
-                            logger.warning(
-                                "Existing yearly TAHMO Parquet %s is corrupt or mismatched; rebuilding cleanly.",
-                                yearly_path,
+                    elif (
+                        not overwrite
+                        and not yearly_path.exists()
+                        and parquet_layout == "yearly"
+                        and not save_zarr
+                        and (resume or incremental)
+                    ):
+                        cov_entry = self._load_yearly_coverage_entry(yearly_path.name)
+                        if (
+                            cov_entry is not None
+                            and self._coverage_scope_matches(
+                                cov_entry,
+                                dataset=self.dataset,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                                bbox=parsed_bbox,
+                                variables=norm_req_vars,
                             )
+                            and not cov_entry.get("completed_stations")
+                            and not cov_entry.get("failed_stations")
+                        ):
+                            if not incremental:
+                                empty_set = set(str(s) for s in (cov_entry.get("empty_stations") or []))
+                                exact_empty = empty_set == set(target_codes) and all(
+                                    self._windows_match(
+                                        self._get_station_covered_windows(cov_entry, code),
+                                        [(y_start, y_end)],
+                                    )
+                                    for code in target_codes
+                                )
+                                if exact_empty:
+                                    logger.info(
+                                        "All stations for TAHMO %d are already recorded as empty in manifest.json; skipping.",
+                                        year,
+                                    )
+                                    continue
+                                station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                            else:
+                                any_missing = False
+                                for code in target_codes:
+                                    cov_wins = self._get_station_covered_windows(cov_entry, code)
+                                    if cov_wins:
+                                        deltas = self._subtract_covered_windows(y_start, y_end, cov_wins)
+                                    else:
+                                        deltas = [(y_start, y_end)]
+                                    station_windows[code] = deltas
+                                    if deltas:
+                                        any_missing = True
+                                if not any_missing:
+                                    logger.info(
+                                        "All stations for TAHMO %d are already covered (empty) in manifest.json; skipping.",
+                                        year,
+                                    )
+                                    continue
+                                is_incremental_delta = True
+                                prior_cov_entry = cov_entry
+                        else:
                             station_windows = {code: [(y_start, y_end)] for code in target_codes}
                     else:
                         station_windows = {code: [(y_start, y_end)] for code in target_codes}
+
+                    year_cache_params: Dict[str, Any] = {
+                        "year": int(year),
+                        "dataset": self.dataset,
+                        "harmonize": effective_harmonize,
+                        "integrate_radiation": integrate_radiation,
+                        "include_quality_flags": effective_include_qf,
+                        "variables": norm_short_vars,
+                        "parquet_layout": "yearly_station_parts",
+                    }
+                    year_cache = self.create_cache(
+                        self.output_dir,
+                        request_params=year_cache_params,
+                        resume=resume,
+                        overwrite=overwrite,
+                    )
+                    if resume and not overwrite:
+                        self._promote_legacy_year_cache_entries(
+                            year_cache=year_cache,
+                            year=year,
+                            y_start=y_start,
+                            y_end=y_end,
+                            target_codes=target_codes,
+                            station_windows=station_windows,
+                            effective_harmonize=effective_harmonize,
+                            integrate_radiation=integrate_radiation,
+                            effective_include_qf=effective_include_qf,
+                            norm_short_vars=norm_short_vars,
+                        )
 
                     legacy_cache_dir = self.output_dir / ".station_cache" / str(year)
                     ys_str = y_start.strftime("%Y%m%d")
@@ -2700,6 +3436,9 @@ class TAHMOExtractor(BaseStationExtractor):
                     pending_codes: List[str] = []
                     cached_count = 0
                     fetched_count = 0
+                    year_completed_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
+                    year_empty_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]] = {}
+                    year_failed_codes: Set[str] = set()
 
                     try:
                         for code in target_codes:
@@ -2708,20 +3447,33 @@ class TAHMOExtractor(BaseStationExtractor):
                                 cached_count += 1
                                 continue
 
-                            part_key = f"{year}/{code}"
-                            if not is_incremental_delta and cache.is_done(part_key):
-                                cache.record_hit(part_key)
+                            win_keys = [
+                                (w_s, w_e, self._build_station_window_cache_key(year, code, w_s, w_e))
+                                for w_s, w_e in windows_for_code
+                            ]
+                            if win_keys and all(year_cache.is_done(wk) for _, _, wk in win_keys):
                                 cached_count += 1
-                                cached_p = cache.get_path(part_key)
-                                if cached_p is not None:
-                                    if parquet_layout == "both":
-                                        st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
-                                        if not st_path.exists():
-                                            atomic_write_file(cached_p.read_bytes(), st_path)
-                                        station_files.append((code, st_path))
-                                        results[f"{code}_{year}"] = st_path
+                                hit_data_wins: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+                                hit_empty_wins: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+                                for w_s, w_e, wk in win_keys:
+                                    year_cache.record_hit(wk)
+                                    cached_p = year_cache.get_path(wk)
+                                    if cached_p is not None:
+                                        hit_data_wins.append((w_s, w_e))
+                                        if parquet_layout == "both" and not is_incremental_delta:
+                                            st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                            if not st_path.exists():
+                                                atomic_write_file(cached_p.read_bytes(), st_path)
+                                            station_files.append((code, st_path))
+                                            results[f"{code}_{year}"] = st_path
+                                        else:
+                                            station_files.append((code, cached_p))
                                     else:
-                                        station_files.append((code, cached_p))
+                                        hit_empty_wins.append((w_s, w_e))
+                                if hit_data_wins:
+                                    year_completed_windows.setdefault(code, []).extend(hit_data_wins + hit_empty_wins)
+                                elif hit_empty_wins:
+                                    year_empty_windows.setdefault(code, []).extend(hit_empty_wins)
                                 continue
 
                             legacy_path = (
@@ -2745,18 +3497,45 @@ class TAHMOExtractor(BaseStationExtractor):
                             ):
                                 cached_count += 1
                                 station_files.append((code, legacy_path))
+                                year_completed_windows.setdefault(code, []).append((y_start, y_end))
                                 if parquet_layout == "both":
                                     results[f"{code}_{year}"] = legacy_path
                                 continue
 
                             pending_codes.append(code)
 
-                        def _fetch_station_for_year(code: str) -> Tuple[str, Optional[Path]]:
-                            part_key = f"{year}/{code}"
-                            try:
-                                windows_to_fetch = station_windows.get(code, [(y_start, y_end)])
-                                delta_frames: List[pd.DataFrame] = []
-                                for w_s, w_e in windows_to_fetch:
+                        def _fetch_station_for_year(
+                            code: str,
+                        ) -> Tuple[
+                            str,
+                            List[Path],
+                            List[Tuple[pd.Timestamp, pd.Timestamp]],
+                            List[Tuple[pd.Timestamp, pd.Timestamp]],
+                            Optional[str],
+                        ]:
+                            windows_to_fetch = station_windows.get(code, [(y_start, y_end)])
+                            st_paths: List[Path] = []
+                            st_data_wins: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+                            st_empty_wins: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+                            for w_s, w_e in windows_to_fetch:
+                                win_key = self._build_station_window_cache_key(year, code, w_s, w_e)
+                                if year_cache.is_done(win_key):
+                                    year_cache.record_hit(win_key)
+                                    cached_p = year_cache.get_path(win_key)
+                                    if cached_p is not None:
+                                        st_data_wins.append((w_s, w_e))
+                                        if parquet_layout == "both" and not is_incremental_delta:
+                                            st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                            if not st_path.exists():
+                                                atomic_write_file(cached_p.read_bytes(), st_path)
+                                            st_paths.append(st_path)
+                                        else:
+                                            st_paths.append(cached_p)
+                                    else:
+                                        st_empty_wins.append((w_s, w_e))
+                                    continue
+
+                                try:
                                     df_win = self._extract_station(
                                         station_code=code,
                                         start_date=w_s,
@@ -2767,49 +3546,59 @@ class TAHMOExtractor(BaseStationExtractor):
                                         include_quality_flags=effective_include_qf,
                                         rate_limiter=rate_limiter,
                                     )
-                                    if not df_win.empty:
-                                        delta_frames.append(df_win)
+                                    if df_win.empty:
+                                        logger.info("No data returned for station %s (%d).", code, year)
+                                        year_cache.mark_empty(win_key)
+                                        st_empty_wins.append((w_s, w_e))
+                                        continue
 
-                                if not delta_frames:
-                                    logger.info("No data returned for station %s (%d).", code, year)
-                                    if not is_incremental_delta:
-                                        cache.mark_empty(part_key)
-                                    return code, None
+                                    semi_df = self._station_df_to_semi_wide(
+                                        df_win, code, integrate_radiation=integrate_radiation
+                                    )
+                                    del df_win
+                                    if semi_df.empty:
+                                        logger.info("No data returned for station %s (%d).", code, year)
+                                        year_cache.mark_empty(win_key)
+                                        st_empty_wins.append((w_s, w_e))
+                                        continue
 
-                                df = pd.concat(delta_frames, axis=0) if len(delta_frames) > 1 else delta_frames[0]
-                                del delta_frames
-                                semi_df = self._station_df_to_semi_wide(
-                                    df, code, integrate_radiation=integrate_radiation
-                                )
-                                del df
-                                if semi_df.empty:
-                                    if not is_incremental_delta:
-                                        cache.mark_empty(part_key)
-                                    return code, None
-                                if is_incremental_delta:
-                                    delta_stem = f"{code}_{year}_delta_{uuid.uuid4().hex[:8]}.parquet"
-                                    delta_p = cache.cache_dir / delta_stem
-                                    atomic_write_parquet(semi_df, delta_p, index=False)
+                                    cached_p = year_cache.save_parquet(win_key, semi_df)
+                                    st_data_wins.append((w_s, w_e))
+                                    if parquet_layout == "both" and not is_incremental_delta:
+                                        st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
+                                        atomic_write_parquet(semi_df, st_path, index=False)
+                                        st_paths.append(st_path)
+                                    else:
+                                        st_paths.append(cached_p)
                                     del semi_df
                                     gc.collect()
-                                    return code, delta_p
-                                cached_p = cache.save_parquet(part_key, semi_df)
-                                if parquet_layout == "both":
-                                    st_path = self.output_dir / f"{code}_{ys_str}_{ye_str}{parquet_scope_suffix}.parquet"
-                                    atomic_write_parquet(semi_df, st_path, index=False)
-                                    del semi_df
-                                    gc.collect()
-                                    return code, st_path
-                                del semi_df
-                                gc.collect()
-                                return code, cached_p
-                            except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
-                                raise
-                            except Exception as e:
-                                logger.error("Failed to extract station %s (%d): %s", code, year, e)
-                                self.failed_stations[code] = str(e)
-                                cache.mark_failed(part_key, e)
-                                return code, None
+                                except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
+                                    raise
+                                except Exception as e:
+                                    logger.error("Failed to extract station %s (%d): %s", code, year, e)
+                                    year_cache.mark_failed(win_key, e)
+                                    return code, st_paths, st_data_wins, st_empty_wins, str(e)
+
+                            return code, st_paths, st_data_wins, st_empty_wins, None
+
+                        def _record_station_outcome(
+                            code: str,
+                            st_paths: List[Path],
+                            st_data_wins: List[Tuple[pd.Timestamp, pd.Timestamp]],
+                            st_empty_wins: List[Tuple[pd.Timestamp, pd.Timestamp]],
+                            err_msg: Optional[str],
+                        ) -> None:
+                            for p in st_paths:
+                                station_files.append((code, p))
+                                if parquet_layout == "both" and not is_incremental_delta:
+                                    results[f"{code}_{year}"] = p
+                            if st_data_wins:
+                                year_completed_windows.setdefault(code, []).extend(st_data_wins + st_empty_wins)
+                            elif st_empty_wins and err_msg is None:
+                                year_empty_windows.setdefault(code, []).extend(st_empty_wins)
+                            if err_msg is not None:
+                                self.failed_stations[code] = err_msg
+                                year_failed_codes.add(code)
 
                         with self.progress_bar(
                             total=len(target_codes),
@@ -2823,12 +3612,11 @@ class TAHMOExtractor(BaseStationExtractor):
                                     futures = {executor.submit(_fetch_station_for_year, c): c for c in pending_codes}
                                     try:
                                         for fut in concurrent.futures.as_completed(futures):
-                                            code, p = fut.result()
+                                            code, st_paths, st_data_wins, st_empty_wins, err_msg = fut.result()
                                             fetched_count += 1
-                                            if p is not None:
-                                                station_files.append((code, p))
-                                                if parquet_layout == "both":
-                                                    results[f"{code}_{year}"] = p
+                                            _record_station_outcome(
+                                                code, st_paths, st_data_wins, st_empty_wins, err_msg
+                                            )
                                             pbar.set_postfix(cached=cached_count, fetched=fetched_count)
                                             pbar.update(1)
                                     except (CredentialsError, requests.exceptions.SSLError, ssl.SSLError):
@@ -2837,12 +3625,11 @@ class TAHMOExtractor(BaseStationExtractor):
                                         raise
                             else:
                                 for code in pending_codes:
-                                    code, p = _fetch_station_for_year(code)
+                                    code, st_paths, st_data_wins, st_empty_wins, err_msg = _fetch_station_for_year(code)
                                     fetched_count += 1
-                                    if p is not None:
-                                        station_files.append((code, p))
-                                        if parquet_layout == "both":
-                                            results[f"{code}_{year}"] = p
+                                    _record_station_outcome(
+                                        code, st_paths, st_data_wins, st_empty_wins, err_msg
+                                    )
                                     pbar.set_postfix(cached=cached_count, fetched=fetched_count)
                                     pbar.update(1)
 
@@ -2877,9 +3664,71 @@ class TAHMOExtractor(BaseStationExtractor):
                                 integrate_radiation=integrate_radiation,
                                 include_quality_flags=effective_include_qf,
                             )
+
                         if written_year is not None:
                             results[str(year)] = written_year
                             logger.info("Compiled yearly TAHMO Parquet (%d stations): %s", len(station_files), written_year)
+                            cov_record = self._build_yearly_coverage_entry(
+                                year=year,
+                                dataset=self.dataset,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                                bbox=parsed_bbox,
+                                variables=norm_req_vars,
+                                default_window=(y_start, y_end),
+                                completed_windows=year_completed_windows,
+                                empty_windows=year_empty_windows,
+                                failed_stations=sorted(year_failed_codes),
+                                prior_entry=prior_cov_entry if is_incremental_delta else None,
+                            )
+                            year_artifacts: Dict[str, Path] = {str(year): written_year}
+                            if parquet_layout == "both":
+                                for rk, rv in results.items():
+                                    if rk.endswith(f"_{year}") and isinstance(rv, (Path, str)):
+                                        year_artifacts[str(rk)] = Path(rv)
+                            self._update_extraction_manifest(
+                                artifacts=year_artifacts,
+                                yearly_coverage={yearly_path.name: cov_record},
+                                start_date=y_start,
+                                end_date=y_end,
+                                variables=norm_req_vars,
+                                stations=target_codes if norm_stations is not None else None,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                            )
+                        elif year_empty_windows or year_failed_codes:
+                            cov_record = self._build_yearly_coverage_entry(
+                                year=year,
+                                dataset=self.dataset,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                                bbox=parsed_bbox,
+                                variables=norm_req_vars,
+                                default_window=(y_start, y_end),
+                                completed_windows=year_completed_windows,
+                                empty_windows=year_empty_windows,
+                                failed_stations=sorted(year_failed_codes),
+                                prior_entry=prior_cov_entry if is_incremental_delta else None,
+                            )
+                            self._update_extraction_manifest(
+                                artifacts={},
+                                yearly_coverage={yearly_path.name: cov_record},
+                                start_date=y_start,
+                                end_date=y_end,
+                                variables=norm_req_vars,
+                                stations=target_codes if norm_stations is not None else None,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                            )
+
+                        if save_zarr or (written_year is None and not (year_empty_windows or year_failed_codes)):
+                            deferred_year_caches.append(year_cache)
+                        elif not effective_keep_cache:
+                            year_cache.cleanup(keep_on_failure=True)
                     except BaseException:
                         if existing_prev_path is not None and existing_prev_path.exists():
                             if not yearly_path.exists():
@@ -2912,8 +3761,31 @@ class TAHMOExtractor(BaseStationExtractor):
                     )
                     if written_zarr is not None:
                         results["_zarr"] = written_zarr
+                        zarr_written_path = written_zarr
                         logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
+
+                if zarr_written_path is not None:
+                    self._update_extraction_manifest(
+                        artifacts={"_zarr": zarr_written_path},
+                        start_date=s_dt,
+                        end_date=e_dt,
+                        variables=norm_req_vars,
+                        stations=target_codes if norm_stations is not None else None,
+                        harmonize=effective_harmonize,
+                        integrate_radiation=integrate_radiation,
+                        include_quality_flags=effective_include_qf,
+                    )
+
+                if not effective_keep_cache:
+                    for yc in deferred_year_caches:
+                        yc.cleanup(keep_on_failure=True)
             else:
+                cache = self.create_cache(
+                    self.output_dir,
+                    request_params=req_params,
+                    resume=resume,
+                    overwrite=overwrite,
+                )
                 pending_codes = []
                 cached_count = 0
                 fetched_count = 0
@@ -3046,40 +3918,40 @@ class TAHMOExtractor(BaseStationExtractor):
                             pbar.set_postfix(cached=cached_count, fetched=fetched_count)
                             pbar.update(1)
 
-            if save_zarr and dataframes:
-                name = zarr_name or f"tahmo_stations_{s_str}_{e_str}_{req_hash}.zarr"
-                zarr_path = self.output_dir / name
-                written_zarr = self._write_zarr_ordinal_slots(
-                    zarr_path,
-                    dataframes=dataframes,
-                    integrate_radiation=integrate_radiation,
-                    dataset_tier=self.dataset,
-                    include_quality_flags=effective_include_qf,
-                )
-                if written_zarr is not None:
-                    results["_zarr"] = written_zarr
-                    logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
-
-            if save_parquet or save_zarr:
-                disk_artifacts = {
-                    str(k): Path(v)
-                    for k, v in results.items()
-                    if isinstance(v, (Path, str))
-                }
-                if disk_artifacts:
-                    self._update_extraction_manifest(
-                        artifacts=disk_artifacts,
-                        start_date=s_dt,
-                        end_date=e_dt,
-                        variables=norm_req_vars,
-                        stations=target_codes if norm_stations is not None else None,
-                        harmonize=effective_harmonize,
+                if save_zarr and dataframes:
+                    name = zarr_name or f"tahmo_stations_{s_str}_{e_str}_{req_hash}.zarr"
+                    zarr_path = self.output_dir / name
+                    written_zarr = self._write_zarr_ordinal_slots(
+                        zarr_path,
+                        dataframes=dataframes,
                         integrate_radiation=integrate_radiation,
+                        dataset_tier=self.dataset,
                         include_quality_flags=effective_include_qf,
                     )
+                    if written_zarr is not None:
+                        results["_zarr"] = written_zarr
+                        logger.info("Compiled multi-station TAHMO Zarr store (ordinal slots): %s", written_zarr)
 
-            if not effective_keep_cache:
-                cache.cleanup(keep_on_failure=True)
+                if save_parquet or save_zarr:
+                    disk_artifacts = {
+                        str(k): Path(v)
+                        for k, v in results.items()
+                        if isinstance(v, (Path, str))
+                    }
+                    if disk_artifacts:
+                        self._update_extraction_manifest(
+                            artifacts=disk_artifacts,
+                            start_date=s_dt,
+                            end_date=e_dt,
+                            variables=norm_req_vars,
+                            stations=target_codes if norm_stations is not None else None,
+                            harmonize=effective_harmonize,
+                            integrate_radiation=integrate_radiation,
+                            include_quality_flags=effective_include_qf,
+                        )
+
+                if not effective_keep_cache:
+                    cache.cleanup(keep_on_failure=True)
         finally:
             self.close()
 

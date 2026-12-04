@@ -2781,6 +2781,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
         save_parquet=True,
         parquet_layout="yearly",
         show_progress=False,
+        incremental=True,
     )
     assert calls == []
 
@@ -2794,6 +2795,7 @@ def test_tahmo_yearly_incremental_date_delta_and_new_station(tmp_path: Path, mon
         save_parquet=True,
         parquet_layout="yearly",
         show_progress=False,
+        incremental=True,
     )
     assert ("TA00001", "2023-01-11", "2023-01-15") in calls
     assert ("TA00002", "2023-01-01", "2023-01-15") in calls

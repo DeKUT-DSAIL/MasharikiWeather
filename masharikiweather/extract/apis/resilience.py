@@ -1577,6 +1577,33 @@ class ExtractionCache:
             self._set_partition_locked(key, "completed", rel_path=filename, error=None)
         return target
 
+    def import_parquet(self, key: str, src_path: Union[str, Path]) -> Path:
+        """Atomically import an existing Parquet file into the cache and mark partition completed."""
+        src = Path(src_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Source Parquet file does not exist: {src}")
+        if src.stat().st_size <= 0:
+            raise ValueError(f"Source Parquet file is empty (0 bytes): {src}")
+
+        safe_stem = _sanitize_key(key)
+        filename = f"{safe_stem}.parquet"
+        target = self.cache_dir / filename
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if src.resolve() != target.resolve():
+            tmp_dest = self.cache_dir / f"{filename}.{uuid.uuid4().hex}.tmp"
+            try:
+                try:
+                    os.link(src, tmp_dest)
+                except OSError:
+                    shutil.copy2(src, tmp_dest)
+                os.replace(tmp_dest, target)
+            except BaseException:
+                tmp_dest.unlink(missing_ok=True)
+                raise
+        with self._lock:
+            self._set_partition_locked(key, "completed", rel_path=filename, error=None)
+        return target
+
     def save_dataset(
         self,
         key: str,
