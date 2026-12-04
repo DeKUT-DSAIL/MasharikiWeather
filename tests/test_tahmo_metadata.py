@@ -1525,6 +1525,7 @@ class TestTahmoMetadataAndIngestion:
                     stations=["TA00001", "TA00002"],
                     generate_metadata=False,
                     show_progress=False,
+                    incremental=True,
                 )
         assert seed_pq.exists()
         assert list((rb_dir / "controlled").glob("*.prev")) == []
@@ -2029,7 +2030,10 @@ def test_tahmo_per_year_cache_survives_end_date_change_and_isolates_partial_year
         end_date: Any,
         **kwargs: Any,
     ) -> pd.DataFrame:
+        yr = pd.Timestamp(start_date).year
         calls_1.append(station_code)
+        if yr >= 2019:
+            raise CredentialsError("TAHMO DataHub", "simulated mid-run abort")
         if station_code == "TA00003":
             raise RuntimeError("mid-year failure")
         if station_code == "TA00002":
@@ -2038,15 +2042,16 @@ def test_tahmo_per_year_cache_survives_end_date_change_and_isolates_partial_year
         return pd.DataFrame({"te_S1": np.array([20.0, 21.0], dtype=np.float32)}, index=idx)
 
     with patch.object(ext, "_extract_station", side_effect=_mock_2018_fail):
-        ext.extract(
-            start_date="2018-01-01",
-            end_date="2026-12-02",
-            stations=["TA00001", "TA00002", "TA00003"],
-            generate_metadata=False,
-            show_progress=False,
-        )
+        with pytest.raises(CredentialsError):
+            ext.extract(
+                start_date="2018-01-01",
+                end_date="2026-12-02",
+                stations=["TA00001", "TA00002", "TA00003"],
+                generate_metadata=False,
+                show_progress=False,
+            )
 
-    assert sorted(calls_1) == sorted(["TA00001", "TA00002", "TA00003"] * 9)  # 2018..2026
+    assert sorted(calls_1[:3]) == ["TA00001", "TA00002", "TA00003"]
 
     # Restart with extended end_date='2026-12-04': 2018 completed & empty stations must be cache hits
     calls_2: List[Tuple[str, int]] = []
@@ -2097,7 +2102,7 @@ def test_tahmo_per_year_cache_survives_end_date_change_and_isolates_partial_year
         return pd.DataFrame({"te_S1": np.array([19.0, 20.0], dtype=np.float32)}, index=idx)
 
     with patch.object(ext_iso, "_extract_station", side_effect=_mock_iso):
-        ext_iso.extract(
+        res_part = ext_iso.extract(
             start_date="2024-01-01",
             end_date="2024-01-02",
             stations=["TA00001"],
@@ -2105,6 +2110,18 @@ def test_tahmo_per_year_cache_survives_end_date_change_and_isolates_partial_year
             generate_metadata=False,
             show_progress=False,
         )
+        # Fail-fast when finalized 2024.parquet exists with different date window
+        with pytest.raises(FileExistsError):
+            ext_iso.extract(
+                start_date="2024-01-01",
+                end_date="2024-12-31",
+                stations=["TA00001"],
+                resume=True,
+                generate_metadata=False,
+                show_progress=False,
+            )
+        # Remove finalized Parquet while leaving .extract_cache intact; partial cache must NOT satisfy full year
+        Path(res_part["2024"]).unlink()
         ext_iso.extract(
             start_date="2024-01-01",
             end_date="2024-12-31",
@@ -2168,6 +2185,18 @@ def test_tahmo_default_non_incremental_vs_explicit_incremental_with_checkpointin
         return pd.DataFrame({"te_S1": np.full(len(idx), 25.0, dtype=np.float32)}, index=idx)
 
     with patch.object(ext, "_extract_station", side_effect=_mock_subset):
+        # Non-incremental subset request over existing incompatible 2023.parquet must fail fast
+        with pytest.raises(FileExistsError):
+            ext.extract(
+                start_date="2023-01-01",
+                end_date="2023-01-03",
+                stations=["TA00003"],
+                generate_metadata=False,
+                show_progress=False,
+                resume=True,
+                incremental=False,
+            )
+        # Explicit overwrite=True cleanly replaces 2023.parquet with only TA00003
         res_sub = ext.extract(
             start_date="2023-01-01",
             end_date="2023-01-03",
@@ -2175,6 +2204,7 @@ def test_tahmo_default_non_incremental_vs_explicit_incremental_with_checkpointin
             generate_metadata=False,
             show_progress=False,
             resume=True,
+            overwrite=True,
             incremental=False,
         )
     df_sub = pd.read_parquet(res_sub["2023"])
@@ -2323,5 +2353,240 @@ def test_tahmo_bbox_yearly_filename_and_manifest_coverage_isolation(
     assert ke_path.name in yc and ea_path.name in yc
     assert yc[ke_path.name]["completed_stations"] == ["TA_KE"]
     assert yc[ea_path.name]["completed_stations"] == ["TA_KE", "TA_UG"]
+
+
+def test_tahmo_fail_fast_on_untracked_or_mismatched_yearly_parquet(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify incremental=False, overwrite=False fails fast with FileExistsError when a
+    readable yearly Parquet already exists without matching manifest coverage or with
+    mismatched stations/dates, while overwrite=True succeeds and corrupt Parquets rebuild.
+    """
+    # (a) Untracked pre-manifest Parquet raises FileExistsError unless overwrite=True
+    untracked_dir = tmp_path / "untracked" / "obs" / "tahmo"
+    ext = TAHMOExtractor(
+        output_dir=untracked_dir,
+        api_key="k",
+        api_secret="s",
+        request_delay=0.0,
+    )
+    seed_df = pd.DataFrame(
+        {
+            "time": pd.date_range("2024-01-01", periods=2, freq="D"),
+            "station_id": "TA00001",
+            "sensor_id": "S1",
+            "te": np.array([20.0, 21.0], dtype=np.float32),
+        }
+    )
+    seed_df.to_parquet(ext.output_dir / "2024.parquet", index=False)
+
+    def _mock_station(station_code: str, start_date: Any, end_date: Any, **kwargs: Any) -> pd.DataFrame:
+        idx = pd.date_range("2024-01-01", periods=2, freq="D")
+        return pd.DataFrame({"te_S1": np.array([22.0, 23.0], dtype=np.float32)}, index=idx)
+
+    with patch.object(ext, "_extract_station", side_effect=_mock_station):
+        with pytest.raises(FileExistsError):
+            ext.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-05",
+                stations=["TA00001"],
+                generate_metadata=False,
+                show_progress=False,
+                resume=True,
+                incremental=False,
+            )
+
+        # (b) overwrite=True succeeds and creates manifest tracking
+        res_ow = ext.extract(
+            start_date="2024-01-01",
+            end_date="2024-01-05",
+            stations=["TA00001"],
+            generate_metadata=False,
+            show_progress=False,
+            overwrite=True,
+        )
+        assert Path(res_ow["2024"]).exists()
+
+        # (c) Mismatched station subset raises FileExistsError
+        with pytest.raises(FileExistsError):
+            ext.extract(
+                start_date="2024-01-01",
+                end_date="2024-01-05",
+                stations=["TA00001", "TA00002"],
+                generate_metadata=False,
+                show_progress=False,
+                resume=True,
+                incremental=False,
+            )
+
+    # (d) Corrupt unreadable Parquet still rebuilds cleanly
+    (ext.output_dir / "2024.parquet").write_bytes(b"CORRUPT_PARQUET")
+    with patch.object(ext, "_extract_station", side_effect=_mock_station):
+        res_rebuilt = ext.extract(
+            start_date="2024-01-01",
+            end_date="2024-01-05",
+            stations=["TA00001"],
+            generate_metadata=False,
+            show_progress=False,
+            resume=True,
+            incremental=False,
+        )
+    assert Path(res_rebuilt["2024"]).exists()
+    assert pd.read_parquet(res_rebuilt["2024"])["te"].iloc[0] == pytest.approx(22.0)
+
+
+def test_tahmo_all_empty_year_persisted_in_manifest_and_skipped(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify an all-empty year records yearly_coverage in manifest.json, cleans up its
+    year cache immediately, and makes 0 API calls on subsequent resume=True runs
+    under both incremental=False and incremental=True.
+    """
+    import json
+
+    ext = TAHMOExtractor(
+        output_dir=tmp_path / "obs" / "tahmo",
+        api_key="k",
+        api_secret="s",
+        request_delay=0.0,
+        max_workers=1,
+    )
+    calls: List[str] = []
+
+    def _mock_empty(station_code: str, start_date: Any, end_date: Any, **kwargs: Any) -> pd.DataFrame:
+        calls.append(station_code)
+        return pd.DataFrame()
+
+    with patch.object(ext, "_extract_station", side_effect=_mock_empty):
+        res1 = ext.extract(
+            start_date="2014-01-01",
+            end_date="2014-12-31",
+            stations=["TA00001", "TA00002"],
+            generate_metadata=False,
+            show_progress=False,
+            keep_cache=False,
+        )
+    assert res1 == {}
+    assert not (ext.output_dir / "2014.parquet").exists()
+    assert sorted(calls) == ["TA00001", "TA00002"]
+
+    # Cache was cleaned up immediately because 0 failures occurred
+    assert not list((ext.output_dir / ".extract_cache" / "tahmo").glob("*/manifest.json"))
+
+    manifest = json.loads((ext.output_dir / "manifest.json").read_text(encoding="utf-8"))
+    yc = manifest["yearly_coverage"]["2014.parquet"]
+    assert yc["completed_stations"] == []
+    assert yc["empty_stations"] == ["TA00001", "TA00002"]
+    assert yc["failed_stations"] == []
+
+    # Re-runs with incremental=False and incremental=True both make 0 API calls
+    calls.clear()
+    with patch.object(ext, "_extract_station", side_effect=_mock_empty):
+        ext.extract(
+            start_date="2014-01-01",
+            end_date="2014-12-31",
+            stations=["TA00001", "TA00002"],
+            generate_metadata=False,
+            show_progress=False,
+            resume=True,
+            incremental=False,
+        )
+        ext.extract(
+            start_date="2014-01-01",
+            end_date="2014-12-31",
+            stations=["TA00001", "TA00002"],
+            generate_metadata=False,
+            show_progress=False,
+            resume=True,
+            incremental=True,
+        )
+    assert calls == []
+
+
+def test_tahmo_promotes_legacy_request_scoped_cache_into_year_cache(
+    tmp_path: Path,
+) -> None:
+    """
+    Verify compatible completed and empty partitions from a legacy v2 request-scoped
+    .extract_cache directory are promoted into the new per-year data-scope cache,
+    while failed partitions are retried.
+    """
+    import json
+    import time
+    ext = TAHMOExtractor(
+        output_dir=tmp_path / "obs" / "tahmo",
+        api_key="k",
+        api_secret="s",
+        request_delay=0.0,
+        max_workers=1,
+        include_quality_flags=True,
+    )
+    legacy_dir = ext.output_dir / ".extract_cache" / "tahmo" / "legacyhash123456"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+
+    semi_df = pd.DataFrame(
+        {
+            "time": pd.to_datetime(["2018-06-01 00:00:00", "2018-06-01 01:00:00"]),
+            "station_id": ["TA00001", "TA00001"],
+            "sensor_id": ["S1", "S1"],
+            "te": np.array([21.0, 22.0], dtype=np.float32),
+        }
+    )
+    semi_df.to_parquet(legacy_dir / "2018_TA00001.parquet", index=False)
+
+    legacy_manifest = {
+        "schema_version": 2,
+        "source": "tahmo",
+        "request_hash": "legacyhash123456",
+        "request_params": {
+            "start_date": "2015-01-01T00:00:00",
+            "end_date": "2026-12-02T23:59:59.999999",
+            "bbox": {"lat_min": -18.0, "lon_min": 17.0, "lat_max": 19.0, "lon_max": 52.0},
+            "variables": None,
+            "parquet_layout": "yearly",
+            "stations": None,
+            "dataset": "controlled",
+            "save_zarr": False,
+            "harmonize": True,
+            "integrate_radiation": False,
+            "include_quality_flags": True,
+        },
+        "updated_at": time.time(),
+        "partitions": {
+            "2018/TA00001": {"status": "completed", "path": "2018_TA00001.parquet", "error": None},
+            "2018/TA00002": {"status": "empty", "path": None, "error": None},
+            "2018/TA00003": {"status": "failed", "path": None, "error": "simulated crash"},
+        },
+    }
+    (legacy_dir / "manifest.json").write_text(json.dumps(legacy_manifest), encoding="utf-8")
+
+    fetched: List[str] = []
+
+    def _mock_retry(station_code: str, start_date: Any, end_date: Any, **kwargs: Any) -> pd.DataFrame:
+        fetched.append(station_code)
+        idx = pd.date_range("2018-07-01", periods=2, freq="h")
+        return pd.DataFrame({"te_S2": np.array([24.0, 25.0], dtype=np.float32)}, index=idx)
+
+    with patch.object(ext, "_extract_station", side_effect=_mock_retry):
+        res = ext.extract(
+            start_date="2018-01-01",
+            end_date="2018-12-31",
+            stations=["TA00001", "TA00002", "TA00003"],
+            generate_metadata=False,
+            show_progress=False,
+            resume=True,
+        )
+
+    assert fetched == ["TA00003"]
+    out_df = pd.read_parquet(res["2018"])
+    assert set(out_df["station_id"].unique()) == {"TA00001", "TA00003"}
+    manifest = json.loads((ext.output_dir / "manifest.json").read_text(encoding="utf-8"))
+    yc = manifest["yearly_coverage"][Path(res["2018"]).name]
+    assert yc["completed_stations"] == ["TA00001", "TA00003"]
+    assert yc["empty_stations"] == ["TA00002"]
+    assert yc["failed_stations"] == []
+
 
 

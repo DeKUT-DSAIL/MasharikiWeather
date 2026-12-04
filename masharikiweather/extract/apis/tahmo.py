@@ -1797,6 +1797,17 @@ class TAHMOExtractor(BaseStationExtractor):
             return False
 
     @staticmethod
+    def _is_readable_parquet(parquet_path: Path) -> bool:
+        """Return True if ``parquet_path`` has a readable Parquet schema footer."""
+        try:
+            import pyarrow.parquet as pq
+
+            pq.read_schema(parquet_path)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
     def _validate_yearly_parquet_provenance(
         yearly_path: Path,
         *,
@@ -2698,6 +2709,141 @@ class TAHMOExtractor(BaseStationExtractor):
             "station_windows": custom_station_windows,
         }
 
+    def _promote_legacy_year_cache_entries(
+        self,
+        *,
+        year_cache: Any,
+        year: int,
+        y_start: pd.Timestamp,
+        y_end: pd.Timestamp,
+        target_codes: Sequence[str],
+        station_windows: Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]],
+        effective_harmonize: bool,
+        integrate_radiation: bool,
+        effective_include_qf: bool,
+        norm_short_vars: Optional[List[str]],
+    ) -> int:
+        """
+        Promote compatible completed and empty partitions from legacy request-scoped
+        ``.extract_cache/tahmo/<hash>`` manifests into ``year_cache``.
+
+        Only promotes entries whose data-shaping scope (``dataset``, ``harmonize``,
+        ``integrate_radiation``, ``include_quality_flags``, normalized short ``variables``)
+        and calendar-year slice match ``(y_start, y_end)``. Never promotes ``"failed"`` entries.
+        """
+        cache_root = self.output_dir / ".extract_cache" / "tahmo"
+        if not cache_root.is_dir():
+            return 0
+
+        eligible_codes: List[Tuple[str, str]] = []
+        for code in target_codes:
+            wins = station_windows.get(code, [(y_start, y_end)])
+            if len(wins) != 1 or not self._windows_match(wins, [(y_start, y_end)]):
+                continue
+            target_key = self._build_station_window_cache_key(year, code, wins[0][0], wins[0][1])
+            if not year_cache.is_done(target_key):
+                eligible_codes.append((code, target_key))
+
+        if not eligible_codes:
+            return 0
+
+        promoted_completed = 0
+        promoted_empty = 0
+        for peer_dir in sorted(cache_root.iterdir()):
+            if not peer_dir.is_dir() or peer_dir.name == year_cache.request_hash:
+                continue
+            peer_manifest_path = peer_dir / "manifest.json"
+            if not peer_manifest_path.is_file():
+                continue
+            try:
+                peer_manifest = json.loads(peer_manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(peer_manifest, dict):
+                continue
+            ver = peer_manifest.get("schema_version", 1)
+            if not isinstance(ver, int) or isinstance(ver, bool) or ver < 2:
+                continue
+
+            lp = peer_manifest.get("request_params")
+            if not isinstance(lp, dict):
+                continue
+            if lp.get("parquet_layout") not in ("yearly", "both"):
+                continue
+            if lp.get("dataset") != self.dataset:
+                continue
+            if bool(lp.get("harmonize", True)) is not bool(effective_harmonize):
+                continue
+            if bool(lp.get("integrate_radiation", False)) is not bool(integrate_radiation):
+                continue
+            if bool(lp.get("include_quality_flags", False)) is not bool(effective_include_qf):
+                continue
+
+            legacy_vars_raw = lp.get("variables")
+            if isinstance(legacy_vars_raw, list):
+                legacy_short_vars: Optional[List[str]] = sorted(
+                    {tahmo_canonical_to_short(str(v)) for v in legacy_vars_raw if str(v).strip()}
+                )
+            else:
+                legacy_short_vars = None
+            if legacy_short_vars != norm_short_vars:
+                continue
+
+            raw_s = lp.get("start_date")
+            raw_e = lp.get("end_date")
+            if not raw_s or not raw_e:
+                continue
+            try:
+                leg_slices = self._split_date_range_by_year(raw_s, raw_e)
+            except Exception:
+                continue
+            leg_match = [pair for yr_i, leg_s, leg_e in leg_slices if yr_i == int(year) for pair in [(leg_s, leg_e)]]
+            if not leg_match or not self._windows_match(leg_match, [(y_start, y_end)]):
+                continue
+
+            partitions = peer_manifest.get("partitions")
+            if not isinstance(partitions, dict):
+                continue
+
+            remaining_codes: List[Tuple[str, str]] = []
+            for code, target_key in eligible_codes:
+                legacy_key = f"{int(year)}/{code}"
+                entry = partitions.get(legacy_key)
+                if entry is None and target_key != legacy_key:
+                    entry = partitions.get(target_key)
+                if not isinstance(entry, dict):
+                    remaining_codes.append((code, target_key))
+                    continue
+
+                status = entry.get("status")
+                if status == "completed":
+                    rel_path = entry.get("path")
+                    src_file = (peer_dir / rel_path) if rel_path else None
+                    if src_file is not None and src_file.is_file() and src_file.stat().st_size > 0:
+                        year_cache.import_parquet(target_key, src_file)
+                        promoted_completed += 1
+                    else:
+                        remaining_codes.append((code, target_key))
+                elif status == "empty":
+                    year_cache.mark_empty(target_key)
+                    promoted_empty += 1
+                else:
+                    remaining_codes.append((code, target_key))
+            eligible_codes = remaining_codes
+            if not eligible_codes:
+                break
+
+        total_promoted = promoted_completed + promoted_empty
+        if total_promoted > 0:
+            logger.info(
+                "Promoted %d legacy cache partition(s) for TAHMO %d (%d completed, %d empty).",
+                total_promoted,
+                year,
+                promoted_completed,
+                promoted_empty,
+            )
+        return total_promoted
+
     def _update_extraction_manifest(
         self,
         *,
@@ -3025,52 +3171,81 @@ class TAHMOExtractor(BaseStationExtractor):
                         and yearly_path.exists()
                         and parquet_layout == "yearly"
                         and not save_zarr
-                        and (resume or incremental)
                     ):
-                        cov_entry = self._load_yearly_coverage_entry(yearly_path.name)
-                        if (
-                            cov_entry is not None
-                            and self._coverage_scope_matches(
-                                cov_entry,
-                                dataset=self.dataset,
-                                harmonize=effective_harmonize,
-                                integrate_radiation=integrate_radiation,
-                                include_quality_flags=effective_include_qf,
-                                bbox=parsed_bbox,
-                                variables=norm_req_vars,
-                            )
-                            and self._validate_yearly_parquet_provenance(
+                        if not self._is_readable_parquet(yearly_path):
+                            logger.warning(
+                                "Existing yearly TAHMO Parquet %s is corrupt or unreadable; rebuilding cleanly.",
                                 yearly_path,
-                                expected_dataset=self.dataset,
-                                expected_harmonize=effective_harmonize,
-                                expected_integrate_radiation=integrate_radiation,
-                                expected_include_quality_flags=effective_include_qf,
                             )
-                        ):
-                            if not incremental:
-                                covered_set = set(str(s) for s in (cov_entry.get("completed_stations") or [])) | set(
-                                    str(s) for s in (cov_entry.get("empty_stations") or [])
+                            station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                        else:
+                            cov_entry = self._load_yearly_coverage_entry(yearly_path.name)
+                            scope_and_prov_ok = (
+                                cov_entry is not None
+                                and self._coverage_scope_matches(
+                                    cov_entry,
+                                    dataset=self.dataset,
+                                    harmonize=effective_harmonize,
+                                    integrate_radiation=integrate_radiation,
+                                    include_quality_flags=effective_include_qf,
+                                    bbox=parsed_bbox,
+                                    variables=norm_req_vars,
                                 )
-                                exact_match = (
-                                    not cov_entry.get("failed_stations")
-                                    and covered_set == set(target_codes)
-                                    and all(
+                                and self._validate_yearly_parquet_provenance(
+                                    yearly_path,
+                                    expected_dataset=self.dataset,
+                                    expected_harmonize=effective_harmonize,
+                                    expected_integrate_radiation=integrate_radiation,
+                                    expected_include_quality_flags=effective_include_qf,
+                                )
+                            )
+                            if not incremental:
+                                if scope_and_prov_ok and cov_entry is not None:
+                                    covered_set = set(str(s) for s in (cov_entry.get("completed_stations") or [])) | set(
+                                        str(s) for s in (cov_entry.get("empty_stations") or [])
+                                    )
+                                    failed_set = set(str(s) for s in (cov_entry.get("failed_stations") or []))
+                                    exact_covered = covered_set == set(target_codes) and all(
                                         self._windows_match(
                                             self._get_station_covered_windows(cov_entry, code),
                                             [(y_start, y_end)],
                                         )
                                         for code in target_codes
                                     )
-                                )
-                                if exact_match:
-                                    logger.info(
-                                        "Yearly TAHMO Parquet already matches requested stations and dates in manifest: %s",
-                                        yearly_path,
+                                    if resume and not failed_set and exact_covered:
+                                        logger.info(
+                                            "Yearly TAHMO Parquet already matches requested stations and dates in manifest: %s",
+                                            yearly_path,
+                                        )
+                                        results[str(year)] = yearly_path
+                                        continue
+                                    same_request_resume = (
+                                        resume
+                                        and bool(failed_set)
+                                        and (covered_set | failed_set) == set(target_codes)
+                                        and all(
+                                            self._windows_match(
+                                                self._get_station_covered_windows(cov_entry, code),
+                                                [(y_start, y_end)],
+                                            )
+                                            for code in covered_set
+                                        )
                                     )
-                                    results[str(year)] = yearly_path
-                                    continue
-                                station_windows = {code: [(y_start, y_end)] for code in target_codes}
-                            else:
+                                    if same_request_resume:
+                                        station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                                    else:
+                                        raise FileExistsError(
+                                            f"Yearly TAHMO Parquet already exists at {yearly_path} with different "
+                                            "stations or date coverage than requested. Pass overwrite=True to replace it, "
+                                            "incremental=True to top up missing deltas, or use a separate output_dir."
+                                        )
+                                else:
+                                    raise FileExistsError(
+                                        f"Yearly TAHMO Parquet already exists at {yearly_path} without matching "
+                                        "manifest coverage/provenance. Pass overwrite=True to replace it, "
+                                        "incremental=True to inspect and top up, or use a separate output_dir."
+                                    )
+                            elif scope_and_prov_ok and cov_entry is not None:
                                 any_missing = False
                                 for code in target_codes:
                                     cov_wins = self._get_station_covered_windows(cov_entry, code)
@@ -3096,72 +3271,130 @@ class TAHMOExtractor(BaseStationExtractor):
                                     f"{yearly_path.name}.{uuid.uuid4().hex}.prev"
                                 )
                                 shutil.copy2(yearly_path, existing_prev_path)
-                        elif incremental and cov_entry is None:
-                            logger.info(
-                                "No yearly_coverage manifest entry for %s; falling back to Parquet timestamp inspection.",
-                                yearly_path,
-                            )
-                            inspected = self._inspect_existing_yearly_parquet(
-                                yearly_path,
-                                expected_dataset=self.dataset,
-                                expected_harmonize=effective_harmonize,
-                                expected_integrate_radiation=integrate_radiation,
-                                expected_include_quality_flags=effective_include_qf,
-                            )
-                            if inspected is not None and self._yearly_parquet_has_variables(yearly_path, norm_req_vars):
-                                _, _, _, _, per_station_bounds = inspected
-                                any_missing = False
-                                for code in target_codes:
-                                    if code in per_station_bounds:
-                                        st_min, st_max = per_station_bounds[code]
-                                        deltas = self._compute_missing_date_windows(y_start, y_end, st_min, st_max)
-                                        station_windows[code] = deltas
-                                        if deltas:
+                            elif cov_entry is None:
+                                logger.info(
+                                    "No yearly_coverage manifest entry for %s; falling back to Parquet timestamp inspection.",
+                                    yearly_path,
+                                )
+                                inspected = self._inspect_existing_yearly_parquet(
+                                    yearly_path,
+                                    expected_dataset=self.dataset,
+                                    expected_harmonize=effective_harmonize,
+                                    expected_integrate_radiation=integrate_radiation,
+                                    expected_include_quality_flags=effective_include_qf,
+                                )
+                                if inspected is not None and self._yearly_parquet_has_variables(yearly_path, norm_req_vars):
+                                    _, _, _, _, per_station_bounds = inspected
+                                    any_missing = False
+                                    for code in target_codes:
+                                        if code in per_station_bounds:
+                                            st_min, st_max = per_station_bounds[code]
+                                            deltas = self._compute_missing_date_windows(y_start, y_end, st_min, st_max)
+                                            station_windows[code] = deltas
+                                            if deltas:
+                                                any_missing = True
+                                        else:
+                                            station_windows[code] = [(y_start, y_end)]
                                             any_missing = True
-                                    else:
-                                        station_windows[code] = [(y_start, y_end)]
-                                        any_missing = True
 
-                                if not any_missing:
-                                    logger.info(
-                                        "Yearly TAHMO Parquet already covers requested dates and stations: %s",
+                                    if not any_missing:
+                                        logger.info(
+                                            "Yearly TAHMO Parquet already covers requested dates and stations: %s",
+                                            yearly_path,
+                                        )
+                                        results[str(year)] = yearly_path
+                                        continue
+
+                                    is_incremental_delta = True
+                                    prior_cov_entry = self._build_yearly_coverage_entry(
+                                        year=year,
+                                        dataset=self.dataset,
+                                        harmonize=effective_harmonize,
+                                        integrate_radiation=integrate_radiation,
+                                        include_quality_flags=effective_include_qf,
+                                        bbox=parsed_bbox,
+                                        variables=norm_req_vars,
+                                        default_window=(y_start, y_end),
+                                        completed_windows={
+                                            st_id: [bounds] for st_id, bounds in per_station_bounds.items()
+                                        },
+                                        empty_windows={},
+                                        failed_stations=[],
+                                    )
+                                    existing_prev_path = yearly_path.with_name(
+                                        f"{yearly_path.name}.{uuid.uuid4().hex}.prev"
+                                    )
+                                    shutil.copy2(yearly_path, existing_prev_path)
+                                else:
+                                    logger.warning(
+                                        "Existing yearly TAHMO Parquet %s is corrupt or mismatched; rebuilding cleanly.",
                                         yearly_path,
                                     )
-                                    results[str(year)] = yearly_path
-                                    continue
-
-                                is_incremental_delta = True
-                                prior_cov_entry = self._build_yearly_coverage_entry(
-                                    year=year,
-                                    dataset=self.dataset,
-                                    harmonize=effective_harmonize,
-                                    integrate_radiation=integrate_radiation,
-                                    include_quality_flags=effective_include_qf,
-                                    bbox=parsed_bbox,
-                                    variables=norm_req_vars,
-                                    default_window=(y_start, y_end),
-                                    completed_windows={
-                                        st_id: [bounds] for st_id, bounds in per_station_bounds.items()
-                                    },
-                                    empty_windows={},
-                                    failed_stations=[],
-                                )
-                                existing_prev_path = yearly_path.with_name(
-                                    f"{yearly_path.name}.{uuid.uuid4().hex}.prev"
-                                )
-                                shutil.copy2(yearly_path, existing_prev_path)
+                                    station_windows = {code: [(y_start, y_end)] for code in target_codes}
                             else:
                                 logger.warning(
-                                    "Existing yearly TAHMO Parquet %s is corrupt or mismatched; rebuilding cleanly.",
+                                    "Existing yearly TAHMO Parquet %s is scope-mismatched; rebuilding cleanly.",
                                     yearly_path,
                                 )
                                 station_windows = {code: [(y_start, y_end)] for code in target_codes}
-                        else:
-                            if incremental:
-                                logger.warning(
-                                    "Existing yearly TAHMO Parquet %s is corrupt or scope-mismatched; rebuilding cleanly.",
-                                    yearly_path,
+                    elif (
+                        not overwrite
+                        and not yearly_path.exists()
+                        and parquet_layout == "yearly"
+                        and not save_zarr
+                        and (resume or incremental)
+                    ):
+                        cov_entry = self._load_yearly_coverage_entry(yearly_path.name)
+                        if (
+                            cov_entry is not None
+                            and self._coverage_scope_matches(
+                                cov_entry,
+                                dataset=self.dataset,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                                bbox=parsed_bbox,
+                                variables=norm_req_vars,
+                            )
+                            and not cov_entry.get("completed_stations")
+                            and not cov_entry.get("failed_stations")
+                        ):
+                            if not incremental:
+                                empty_set = set(str(s) for s in (cov_entry.get("empty_stations") or []))
+                                exact_empty = empty_set == set(target_codes) and all(
+                                    self._windows_match(
+                                        self._get_station_covered_windows(cov_entry, code),
+                                        [(y_start, y_end)],
+                                    )
+                                    for code in target_codes
                                 )
+                                if exact_empty:
+                                    logger.info(
+                                        "All stations for TAHMO %d are already recorded as empty in manifest.json; skipping.",
+                                        year,
+                                    )
+                                    continue
+                                station_windows = {code: [(y_start, y_end)] for code in target_codes}
+                            else:
+                                any_missing = False
+                                for code in target_codes:
+                                    cov_wins = self._get_station_covered_windows(cov_entry, code)
+                                    if cov_wins:
+                                        deltas = self._subtract_covered_windows(y_start, y_end, cov_wins)
+                                    else:
+                                        deltas = [(y_start, y_end)]
+                                    station_windows[code] = deltas
+                                    if deltas:
+                                        any_missing = True
+                                if not any_missing:
+                                    logger.info(
+                                        "All stations for TAHMO %d are already covered (empty) in manifest.json; skipping.",
+                                        year,
+                                    )
+                                    continue
+                                is_incremental_delta = True
+                                prior_cov_entry = cov_entry
+                        else:
                             station_windows = {code: [(y_start, y_end)] for code in target_codes}
                     else:
                         station_windows = {code: [(y_start, y_end)] for code in target_codes}
@@ -3181,6 +3414,19 @@ class TAHMOExtractor(BaseStationExtractor):
                         resume=resume,
                         overwrite=overwrite,
                     )
+                    if resume and not overwrite:
+                        self._promote_legacy_year_cache_entries(
+                            year_cache=year_cache,
+                            year=year,
+                            y_start=y_start,
+                            y_end=y_end,
+                            target_codes=target_codes,
+                            station_windows=station_windows,
+                            effective_harmonize=effective_harmonize,
+                            integrate_radiation=integrate_radiation,
+                            effective_include_qf=effective_include_qf,
+                            norm_short_vars=norm_short_vars,
+                        )
 
                     legacy_cache_dir = self.output_dir / ".station_cache" / str(year)
                     ys_str = y_start.strftime("%Y%m%d")
@@ -3452,8 +3698,34 @@ class TAHMOExtractor(BaseStationExtractor):
                                 integrate_radiation=integrate_radiation,
                                 include_quality_flags=effective_include_qf,
                             )
+                        elif year_empty_windows or year_failed_codes:
+                            cov_record = self._build_yearly_coverage_entry(
+                                year=year,
+                                dataset=self.dataset,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                                bbox=parsed_bbox,
+                                variables=norm_req_vars,
+                                default_window=(y_start, y_end),
+                                completed_windows=year_completed_windows,
+                                empty_windows=year_empty_windows,
+                                failed_stations=sorted(year_failed_codes),
+                                prior_entry=prior_cov_entry if is_incremental_delta else None,
+                            )
+                            self._update_extraction_manifest(
+                                artifacts={},
+                                yearly_coverage={yearly_path.name: cov_record},
+                                start_date=y_start,
+                                end_date=y_end,
+                                variables=norm_req_vars,
+                                stations=target_codes if norm_stations is not None else None,
+                                harmonize=effective_harmonize,
+                                integrate_radiation=integrate_radiation,
+                                include_quality_flags=effective_include_qf,
+                            )
 
-                        if save_zarr or written_year is None:
+                        if save_zarr or (written_year is None and not (year_empty_windows or year_failed_codes)):
                             deferred_year_caches.append(year_cache)
                         elif not effective_keep_cache:
                             year_cache.cleanup(keep_on_failure=True)
