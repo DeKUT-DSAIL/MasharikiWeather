@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import pickle
+import threading
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from unittest.mock import patch
 
@@ -23,18 +25,29 @@ import pytest
 import xarray as xr
 
 from masharikiweather.extract.apis.base import (
+    AFRICA_BBOX,
+    EAST_AFRICA_BBOX,
+    KENYA_BBOX,
     BaseGriddedExtractor,
     SpatialBoundingBox,
     VariableNotAvailableError,
     validate_crs_compliance,
 )
+from masharikiweather.extract import extract_gridded
 from masharikiweather.extract.apis.imerg import (
+    DEFAULT_DOWNLOAD_MAX_THREADS,
+    DEFAULT_MAX_CONCURRENT_YEARS,
+    DEFAULT_ZARR_CHUNKS,
     IMERG_RESUME_BBOX_TOLERANCE_DEG,
+    WEEKLY_ZARR_CHUNKS,
     IMERGExtractor,
     IMERGResult,
     _earthaccess_timeout_scope,
+    _extract_imerg_year_subprocess,
     _parse_imerg_granule_timestamp,
     _read_hdf5_granule,
+    allocate_imerg_year_budget,
+    compute_imerg_compile_batch_size,
     harmonize_imerg_dataset,
     open_imerg_zarr,
     resolve_imerg_variables,
@@ -671,3 +684,537 @@ def test_imerg_zarr_cross_batch_deduplication_and_multiyear_handle_closure(tmp_p
         with pytest.raises(VariableNotAvailableError):
             open_imerg_zarr(zdir, "2022-12-31", "2023-12-31", variables=["nonexistent_var"])
     assert closed_stores == 1
+
+
+class _FakeDataGranule:
+    """Minimal DataGranule stub exposing ``data_links()`` for download batching tests."""
+
+    def __init__(self, filename: str) -> None:
+        self.filename = filename
+
+    def data_links(self) -> List[str]:
+        return [f"https://data.gesdisc.earthdata.nasa.gov/data/GPM_L3/GPM_3IMERGHH.07/2023/01/{self.filename}"]
+
+    def __repr__(self) -> str:
+        return f"_FakeDataGranule({self.filename!r})"
+
+
+def test_imerg_monthly_download_batching_and_thread_cap(tmp_path: Path) -> None:
+    """Verify monthly download batching passes all month granules in one call with bounded threads."""
+    bbox = KENYA_BBOX
+    granules = [
+        _FakeDataGranule(f"3B-HHR.MS.MRG.3IMERG.20230101-S000000-E002959.{i:04d}.V07B.HDF5")
+        for i in range(120)
+    ]
+
+    def _materialize_all(batch: Sequence[_FakeDataGranule], local_path: str, threads: int = 8) -> List[str]:
+        out: List[str] = []
+        for idx, g in enumerate(batch):
+            p = _write_synthetic_imerg_hdf5(Path(local_path) / g.filename, time_value=float(idx * 1800))
+            out.append(str(p))
+        return out
+
+    # 1. Default monthly batching with max_workers=16 caps threads at DEFAULT_DOWNLOAD_MAX_THREADS (8)
+    ext_capped = IMERGExtractor(output_dir=tmp_path / "run_capped", username="u", password="p", max_workers=16)
+    calls_capped: List[Tuple[int, Optional[int]]] = []
+
+    def _dl_capped(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        calls_capped.append((len(batch), kw.get("threads")))
+        return _materialize_all(batch, local_path, threads=int(kw.get("threads", 8)))
+
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=granules), \
+         patch("earthaccess.download", side_effect=_dl_capped):
+        mock_login.return_value.authenticated = True
+        res = ext_capped.extract(
+            start_date="2023-01-01",
+            end_date="2023-01-03",
+            bbox=bbox,
+            convert_to_zarr=False,
+            show_progress=False,
+        )
+
+    assert res.ok
+    assert len(res.files) == 120
+    assert calls_capped == [(120, DEFAULT_DOWNLOAD_MAX_THREADS)]
+
+    # 2. Lower max_workers=4 passes threads=4, and explicit download_batch_size=30 splits 120 into 4x30
+    ext_explicit = IMERGExtractor(output_dir=tmp_path / "run_explicit", username="u", password="p", max_workers=4)
+    calls_explicit: List[Tuple[int, Optional[int]]] = []
+
+    def _dl_explicit(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        calls_explicit.append((len(batch), kw.get("threads")))
+        return _materialize_all(batch, local_path, threads=int(kw.get("threads", 4)))
+
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=granules), \
+         patch("earthaccess.download", side_effect=_dl_explicit):
+        mock_login.return_value.authenticated = True
+        res_split = ext_explicit.extract(
+            start_date="2023-01-01",
+            end_date="2023-01-03",
+            bbox=bbox,
+            convert_to_zarr=False,
+            show_progress=False,
+            download_batch_size=30,
+        )
+
+    assert res_split.ok
+    assert len(res_split.files) == 120
+    assert calls_explicit == [(30, 4), (30, 4), (30, 4), (30, 4)]
+
+
+def test_imerg_per_granule_targeted_retry_recovers_corrupt_and_missing(tmp_path: Path) -> None:
+    """Verify corrupt/missing granules trigger targeted retries for only the failed subset."""
+    bbox = KENYA_BBOX
+    filenames = [
+        f"3B-HHR.MS.MRG.3IMERG.20230201-S00{i}000-E00{i}959.{i:04d}.V07B.HDF5"
+        for i in range(5)
+    ]
+    granules = [_FakeDataGranule(fn) for fn in filenames]
+    recorded_batches: List[List[str]] = []
+
+    def _flaky_download(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        recorded_batches.append([g.filename for g in batch])
+        dl_dir = Path(local_path)
+        out: List[str] = []
+        if len(recorded_batches) == 1:
+            # First 3 succeed, index 3 is corrupt HTML, index 4 is omitted (missing)
+            for idx, g in enumerate(batch[:3]):
+                p = _write_synthetic_imerg_hdf5(dl_dir / g.filename, time_value=float(idx * 1800))
+                out.append(str(p))
+            corrupt_p = dl_dir / batch[3].filename
+            corrupt_p.write_text("<html>503 Service Unavailable</html>", encoding="utf-8")
+            out.append(str(corrupt_p))
+            return out
+        # Attempt 2: only the 2 failed granules should be requested; return valid HDF5 for both
+        for idx, g in enumerate(batch):
+            p = _write_synthetic_imerg_hdf5(dl_dir / g.filename, time_value=float((idx + 3) * 1800))
+            out.append(str(p))
+        return out
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=4)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=granules), \
+         patch("earthaccess.download", side_effect=_flaky_download), \
+         patch("time.sleep"):
+        mock_login.return_value.authenticated = True
+        res = ext.extract(
+            start_date="2023-02-01",
+            end_date="2023-02-01",
+            bbox=bbox,
+            convert_to_zarr=False,
+            keep_cache=True,
+            show_progress=False,
+        )
+
+    assert len(recorded_batches) == 2
+    assert recorded_batches[0] == filenames
+    assert recorded_batches[1] == filenames[3:]
+    assert res.ok is True
+    assert res.failed_granules == []
+    assert res.failed_months == []
+    assert len(res.files) == 5
+    for fpath in res.files:
+        assert Path(fpath).is_file()
+        assert h5py.is_hdf5(fpath)
+
+    cache_check = ExtractionCache(
+        tmp_path,
+        source="imerg",
+        request_params={
+            "start_date": "2023-02-01T00:00:00",
+            "end_date": "2023-02-01T23:59:59.999999",
+            "bbox": bbox,
+            "variables": None,
+            "dataset_name": "GPM_3IMERGHH",
+            "version": "07",
+            "harmonize": False,
+            "save_zarr": False,
+        },
+        resume=True,
+    )
+    assert cache_check.is_done("2023_02")
+
+
+def test_imerg_permanent_partial_failure_records_failed_granules_and_resumes_cleanly(tmp_path: Path) -> None:
+    """Verify permanent single-granule failure records failed_granules and resumes with only missing files."""
+    bbox = KENYA_BBOX
+    filenames = [
+        f"3B-HHR.MS.MRG.3IMERG.20230301-S00{i}000-E00{i}959.{i:04d}.V07B.HDF5"
+        for i in range(4)
+    ]
+    granules = [_FakeDataGranule(fn) for fn in filenames]
+    run1_batches: List[List[str]] = []
+
+    def _dl_one_always_fails(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        run1_batches.append([g.filename for g in batch])
+        dl_dir = Path(local_path)
+        out: List[str] = []
+        for idx, g in enumerate(batch):
+            if g.filename == filenames[2]:
+                continue
+            p = _write_synthetic_imerg_hdf5(dl_dir / g.filename, time_value=float(idx * 1800))
+            out.append(str(p))
+        return out
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=4)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=granules), \
+         patch("earthaccess.download", side_effect=_dl_one_always_fails), \
+         patch("time.sleep"):
+        mock_login.return_value.authenticated = True
+        res1 = ext.extract(
+            start_date="2023-03-01",
+            end_date="2023-03-01",
+            bbox=bbox,
+            convert_to_zarr=False,
+            keep_cache=True,
+            show_progress=False,
+        )
+
+    assert len(run1_batches) == 4
+    assert run1_batches[0] == filenames
+    assert all(b == [filenames[2]] for b in run1_batches[1:])
+    assert res1.ok is False
+    assert res1.failed_granules == [filenames[2]]
+    assert res1.failed_months == ["2023-03"]
+    assert len(res1.files) == 3
+    for fpath in res1.files:
+        assert Path(fpath).is_file()
+
+    cache_check = ExtractionCache(
+        tmp_path,
+        source="imerg",
+        request_params={
+            "start_date": "2023-03-01T00:00:00",
+            "end_date": "2023-03-01T23:59:59.999999",
+            "bbox": bbox,
+            "variables": None,
+            "dataset_name": "GPM_3IMERGHH",
+            "version": "07",
+            "harmonize": False,
+            "save_zarr": False,
+        },
+        resume=True,
+    )
+    assert cache_check.get_status("2023_03") == "failed"
+
+    # Second run with resume=True must reuse the 3 valid on-disk files and only download filenames[2]
+    run2_batches: List[List[str]] = []
+
+    def _dl_recover_missing(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        run2_batches.append([g.filename for g in batch])
+        dl_dir = Path(local_path)
+        return [
+            str(_write_synthetic_imerg_hdf5(dl_dir / g.filename, time_value=3600.0))
+            for g in batch
+        ]
+
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=granules), \
+         patch("earthaccess.download", side_effect=_dl_recover_missing):
+        mock_login.return_value.authenticated = True
+        res2 = ext.extract(
+            start_date="2023-03-01",
+            end_date="2023-03-01",
+            bbox=bbox,
+            convert_to_zarr=False,
+            resume=True,
+            keep_cache=True,
+            show_progress=False,
+        )
+
+    assert run2_batches == [[filenames[2]]]
+    assert res2.ok is True
+    assert res2.failed_granules == []
+    assert res2.failed_months == []
+    assert len(res2.files) == 4
+
+
+def test_imerg_compute_compile_batch_size_memory_budgeting() -> None:
+    """Verify memory-budgeted Zarr compilation batch sizing across bboxes, RAM, and chunk sizes."""
+    kenya_1var_8gb = compute_imerg_compile_batch_size(
+        KENYA_BBOX,
+        time_chunk=48,
+        n_vars=1,
+        avail_mb=8192.0,
+    )
+    assert kenya_1var_8gb == 1488
+
+    ea_1var_16gb = compute_imerg_compile_batch_size(
+        EAST_AFRICA_BBOX,
+        time_chunk=48,
+        n_vars=1,
+        avail_mb=16384.0,
+    )
+    assert ea_1var_16gb == 1488
+
+    ea_6var_8gb = compute_imerg_compile_batch_size(
+        EAST_AFRICA_BBOX,
+        time_chunk=48,
+        n_vars=6,
+        avail_mb=8192.0,
+    )
+    assert 48 <= ea_6var_8gb < 1488
+    assert ea_6var_8gb % 48 == 0
+
+    africa_1var_8gb = compute_imerg_compile_batch_size(
+        AFRICA_BBOX,
+        time_chunk=48,
+        n_vars=1,
+        avail_mb=8192.0,
+    )
+    assert 48 <= africa_1var_8gb < 1488
+    assert africa_1var_8gb % 48 == 0
+
+    africa_6var_8gb = compute_imerg_compile_batch_size(
+        AFRICA_BBOX,
+        time_chunk=48,
+        n_vars=6,
+        avail_mb=8192.0,
+    )
+    assert africa_6var_8gb == 48
+
+    kenya_weekly_8gb = compute_imerg_compile_batch_size(
+        KENYA_BBOX,
+        time_chunk=WEEKLY_ZARR_CHUNKS["time"],
+        n_vars=1,
+        avail_mb=8192.0,
+    )
+    assert kenya_weekly_8gb == 1344
+    assert kenya_weekly_8gb % WEEKLY_ZARR_CHUNKS["time"] == 0
+
+    low_ram_africa = compute_imerg_compile_batch_size(
+        AFRICA_BBOX,
+        time_chunk=48,
+        n_vars=6,
+        avail_mb=32.0,
+    )
+    assert low_ram_africa >= 1
+
+
+def test_imerg_weekly_zarr_chunks_and_explicit_compile_batch_size(tmp_path: Path) -> None:
+    """Verify WEEKLY_ZARR_CHUNKS preset and explicit compile_batch_size multi-batch compilation."""
+    assert DEFAULT_ZARR_CHUNKS == {"time": 48, "lat": 100, "lon": 100}
+    assert WEEKLY_ZARR_CHUNKS == {"time": 336, "lat": 100, "lon": 100}
+
+    bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
+    raw_dir = tmp_path / "raw" / "GPM_3IMERGHH" / "2023" / "09"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = pd.Timestamp("2023-09-01 00:00:00")
+    t1 = pd.Timestamp("2023-09-01 00:30:00")
+    t2 = pd.Timestamp("2023-09-01 01:00:00")
+    specs = [
+        ("3B-HHR.MS.MRG.3IMERG.20230901-S000000-E002959.0000.V07A.HDF5", t0),
+        ("3B-HHR.MS.MRG.3IMERG.20230901-S003000-E005959.0030.V07A.HDF5", t1),
+        ("3B-HHR.MS.MRG.3IMERG.20230901-S003000-E005959.0030.V07B.HDF5", t1),
+        ("3B-HHR.MS.MRG.3IMERG.20230901-S010000-E012959.0060.V07B.HDF5", t2),
+    ]
+    paths: List[str] = []
+    for fname, ts in specs:
+        secs = (ts - pd.Timestamp("1980-01-06 00:00:00")).total_seconds()
+        paths.append(str(_write_synthetic_imerg_hdf5(raw_dir / fname, time_value=secs, var_name="precipitation")))
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=2)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", return_value=["g1", "g2", "g3", "g4"]), \
+         patch("earthaccess.download", return_value=paths):
+        mock_login.return_value.authenticated = True
+        res = ext.extract(
+            start_date="2023-09-01 00:00:00",
+            end_date="2023-09-01 01:00:00",
+            bbox=bbox,
+            convert_to_zarr=True,
+            zarr_chunks=WEEKLY_ZARR_CHUNKS,
+            compile_batch_size=2,
+            show_progress=False,
+        )
+
+    assert res.ok
+    with xr.open_zarr(tmp_path / "zarr" / "2023.zarr", consolidated=False) as ds_out:
+        out_times = [pd.Timestamp(t) for t in ds_out.time.values]
+        assert out_times == [t0, t1, t2]
+
+
+def test_imerg_allocate_year_budget() -> None:
+    """Verify multi-year download thread and memory budget partitioning."""
+    assert allocate_imerg_year_budget(3, concurrent_years=2, max_workers=8, avail_mb=8192.0) == (
+        2,
+        4,
+        4096.0,
+    )
+    assert allocate_imerg_year_budget(5, concurrent_years=6, max_workers=16, avail_mb=16384.0) == (
+        DEFAULT_MAX_CONCURRENT_YEARS,
+        2,
+        4096.0,
+    )
+    assert allocate_imerg_year_budget(4, concurrent_years=4, max_workers=4, avail_mb=None) == (
+        4,
+        1,
+        None,
+    )
+    assert allocate_imerg_year_budget(1, concurrent_years=4, max_workers=8, avail_mb=4096.0) == (
+        1,
+        8,
+        4096.0,
+    )
+
+
+def test_imerg_concurrent_years_thread_mode_merges_and_budgets(tmp_path: Path) -> None:
+    """Verify concurrent_years=2 extracts 3 years cleanly, logs in once, and budgets threads."""
+    bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
+    h5_lock = threading.Lock()
+    observed_threads: List[Optional[int]] = []
+
+    def _search(short_name: str, temporal: Tuple[str, str], **kw: Any) -> List[_FakeDataGranule]:
+        yr = int(temporal[0][:4])
+        mo = int(temporal[0][5:7])
+        return [_FakeDataGranule(f"3B-HHR.MS.MRG.3IMERG.{yr}{mo:02d}01-S000000-E002959.0000.V07B.HDF5")]
+
+    def _download(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        with h5_lock:
+            observed_threads.append(kw.get("threads"))
+            out: List[str] = []
+            for g in batch:
+                ymd = g.filename.split(".")[4][:8]
+                ts = pd.Timestamp(f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]} 00:00:00")
+                secs = (ts - pd.Timestamp("1980-01-06 00:00:00")).total_seconds()
+                fp = _write_synthetic_imerg_hdf5(Path(local_path) / g.filename, time_value=secs)
+                out.append(str(fp))
+            return out
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=8)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", side_effect=_search), \
+         patch("earthaccess.download", side_effect=_download):
+        mock_login.return_value.authenticated = True
+        res = ext.extract(
+            start_date="2021-12-01",
+            end_date="2023-01-31",
+            bbox=bbox,
+            convert_to_zarr=True,
+            concurrent_years=2,
+            year_backend="thread",
+            show_progress=False,
+        )
+
+    assert mock_login.call_count == 1
+    assert observed_threads == [4] * 14
+    assert res.ok is True
+    assert len(res.zarr_stores) == 3
+    assert [Path(p).name for p in res.zarr_stores] == ["2021.zarr", "2022.zarr", "2023.zarr"]
+
+    ds = res.open()
+    try:
+        times = [pd.Timestamp(t) for t in ds.time.values]
+        assert len(times) == 14
+        assert times[0] == pd.Timestamp("2021-12-01 00:00:00")
+        assert times[-1] == pd.Timestamp("2023-01-01 00:00:00")
+    finally:
+        ds.close()
+
+
+def test_imerg_concurrent_years_isolates_single_year_failure(tmp_path: Path) -> None:
+    """Verify one failing year does not prevent sibling years from completing cleanly."""
+    bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
+    h5_lock = threading.Lock()
+
+    def _search(short_name: str, temporal: Tuple[str, str], **kw: Any) -> List[_FakeDataGranule]:
+        yr = int(temporal[0][:4])
+        if yr == 2023:
+            raise RuntimeError("Simulated GES DISC outage for 2023")
+        return [_FakeDataGranule(f"3B-HHR.MS.MRG.3IMERG.{yr}0101-S000000-E002959.0000.V07B.HDF5")]
+
+    def _download(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        with h5_lock:
+            out: List[str] = []
+            for g in batch:
+                ts = pd.Timestamp("2022-01-01 00:00:00")
+                secs = (ts - pd.Timestamp("1980-01-06 00:00:00")).total_seconds()
+                fp = _write_synthetic_imerg_hdf5(Path(local_path) / g.filename, time_value=secs)
+                out.append(str(fp))
+            return out
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p", max_workers=4)
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", side_effect=_search), \
+         patch("earthaccess.download", side_effect=_download), \
+         patch("time.sleep"):
+        mock_login.return_value.authenticated = True
+        res = ext.extract(
+            start_date="2022-01-01",
+            end_date="2023-01-01",
+            bbox=bbox,
+            convert_to_zarr=True,
+            concurrent_years=2,
+            show_progress=False,
+        )
+
+    assert res.ok is False
+    assert [Path(p).name for p in res.zarr_stores] == ["2022.zarr"]
+    assert any(m.startswith("2023-") for m in res.failed_months)
+
+
+def test_imerg_extract_gridded_forwards_concurrent_years(tmp_path: Path) -> None:
+    """Verify extract_gridded forwards concurrent_years and returns ordered yearly Zarr paths."""
+    bbox = SpatialBoundingBox(lat_min=-1.5, lat_max=1.5, lon_min=35.5, lon_max=37.5)
+    h5_lock = threading.Lock()
+    observed_threads: List[Optional[int]] = []
+
+    def _search(short_name: str, temporal: Tuple[str, str], **kw: Any) -> List[_FakeDataGranule]:
+        yr = int(temporal[0][:4])
+        mo = int(temporal[0][5:7])
+        return [_FakeDataGranule(f"3B-HHR.MS.MRG.3IMERG.{yr}{mo:02d}01-S000000-E002959.0000.V07B.HDF5")]
+
+    def _download(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        with h5_lock:
+            observed_threads.append(kw.get("threads"))
+            out: List[str] = []
+            for g in batch:
+                ymd = g.filename.split(".")[4][:8]
+                ts = pd.Timestamp(f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]} 00:00:00")
+                secs = (ts - pd.Timestamp("1980-01-06 00:00:00")).total_seconds()
+                fp = _write_synthetic_imerg_hdf5(Path(local_path) / g.filename, time_value=secs)
+                out.append(str(fp))
+            return out
+
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", side_effect=_search), \
+         patch("earthaccess.download", side_effect=_download):
+        mock_login.return_value.authenticated = True
+        out_paths = extract_gridded(
+            source="imerg",
+            start_date="2022-12-01",
+            end_date="2023-01-31",
+            bbox=bbox,
+            variables=["precipitation"],
+            output_dir=tmp_path / "imerg_out",
+            max_workers=8,
+            concurrent_years=2,
+            username="u",
+            password="p",
+            show_progress=False,
+        )
+
+    assert isinstance(out_paths, list)
+    assert [p.name for p in out_paths] == ["2022.zarr", "2023.zarr"]
+    assert all(p.exists() for p in out_paths)
+    assert observed_threads == [4, 4]
+
+
+def test_imerg_concurrent_years_invalid_backend_and_subprocess_picklable(tmp_path: Path) -> None:
+    """Verify invalid year_backend raises ValueError and subprocess worker is picklable."""
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p")
+    with pytest.raises(ValueError, match="year_backend must be 'thread' or 'process'"):
+        ext.extract(
+            start_date="2022-01-01",
+            end_date="2023-01-01",
+            bbox=KENYA_BBOX,
+            concurrent_years=2,
+            year_backend="invalid",  # type: ignore[arg-type]
+        )
+
+    pickled = pickle.dumps(_extract_imerg_year_subprocess)
+    assert pickle.loads(pickled) is _extract_imerg_year_subprocess
