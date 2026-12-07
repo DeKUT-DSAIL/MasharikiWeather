@@ -509,11 +509,17 @@ def extract_gridded(
     overwrite: bool = False,
     keep_cache: bool = False,
     dry_run: bool = False,
+    concurrent_years: int = 1,
     **kwargs: Any,
 ) -> Union[xr.Dataset, Path, List[Path], ExtractionEstimate]:
     """
     Extract gridded atmospheric reanalysis, satellite, and numerical model fields via
     ``SourceRegistry``.
+
+    Args:
+        concurrent_years: Number of calendar years to extract concurrently for
+            multi-year IMERG requests (default ``1``; capped internally by
+            ``DEFAULT_MAX_CONCURRENT_YEARS``).
 
     Returns:
         ``xr.Dataset`` if ``save_zarr=False``, ``Path`` (or ``List[Path]`` for multi-year
@@ -674,7 +680,16 @@ def extract_gridded(
         extract_kwargs = _filter_supported_kwargs(
             extractor.extract,
             kwargs,
-            exclude={"start_date", "end_date", "bbox", "variables", "convert_to_zarr", "username", "password"},
+            exclude={
+                "start_date",
+                "end_date",
+                "bbox",
+                "variables",
+                "convert_to_zarr",
+                "username",
+                "password",
+                "concurrent_years",
+            },
         )
         res = extractor.extract(
             start_date=start_date,
@@ -684,12 +699,14 @@ def extract_gridded(
             convert_to_zarr=save_zarr,
             username=username,
             password=password,
+            concurrent_years=concurrent_years,
             **extract_resilience,
             **extract_kwargs,
         )
         if hasattr(res, "ok") and res.ok is False:
             failed_detail = (
                 getattr(res, "failed_months", None)
+                or getattr(res, "failed_granules", None)
                 or getattr(res, "zarr_errors", None)
                 or getattr(res, "failed_downloads", None)
                 or "unknown error"
