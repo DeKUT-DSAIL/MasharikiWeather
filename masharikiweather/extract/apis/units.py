@@ -1230,6 +1230,17 @@ CANONICAL_UNITS: Dict[str, VariableSpec] = {
         cf_standard_name="surface_altitude",
         physical_type="STATIC",
     ),
+    "geopotential_at_surface": VariableSpec(
+        canonical_name="geopotential_at_surface",
+        canonical_unit="m**2 s**-2",
+        aggregation="static",
+        physical_min=-10000.0,
+        physical_max=100000.0,
+        aliases=("surface_geopotential", "orography_geopotential"),
+        description="Static gravitational potential energy per unit mass at the Earth's surface.",
+        cf_standard_name="geopotential",
+        physical_type="STATIC",
+    ),
     "slope": VariableSpec(
         canonical_name="slope",
         canonical_unit="degrees",

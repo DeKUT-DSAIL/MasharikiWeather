@@ -100,6 +100,101 @@ def test_google_arco_west_africa_negative_longitude_slicing(tmp_path: Path) -> N
     assert res["2m_temperature"].attrs["units"] == "degC"
 
 
+def test_google_arco_surface_vs_pressure_geopotential(tmp_path: Path) -> None:
+    """
+    Verify Google ARCO distinguishes static 'geopotential_at_surface' from 3D
+    pressure-level 'geopotential' depending on variable name and explicit levels.
+    """
+    times = pd.date_range("2023-01-01 00:00:00", "2023-01-01 23:00:00", freq="1h")
+    lats_desc = np.array([2.0, 1.0, 0.0], dtype=np.float32)
+    lons_360 = np.array([35.0, 36.0, 37.0], dtype=np.float32)
+    levels = np.array([850, 500], dtype=np.int32)
+
+    mock_global = xr.Dataset(
+        data_vars={
+            "2m_temperature": (
+                ("time", "latitude", "longitude"),
+                np.full((len(times), len(lats_desc), len(lons_360)), 298.15, dtype=np.float32),
+                {"units": "K"},
+            ),
+            "geopotential_at_surface": (
+                ("latitude", "longitude"),
+                np.full((len(lats_desc), len(lons_360)), 9806.65, dtype=np.float32),
+                {"units": "m**2 s**-2"},
+            ),
+            "geopotential": (
+                ("time", "level", "latitude", "longitude"),
+                np.full((len(times), len(levels), len(lats_desc), len(lons_360)), 54000.0, dtype=np.float32),
+                {"units": "m**2 s**-2"},
+            ),
+        },
+        coords={"time": times, "level": levels, "latitude": lats_desc, "longitude": lons_360},
+    )
+
+    ext = ERA5Extractor(output_dir=tmp_path, use_google_arco=True, use_legacy=False)
+    box = SpatialBoundingBox(lat_min=0.0, lat_max=2.0, lon_min=35.0, lon_max=37.0)
+
+    with patch.object(ext, "_get_arco_dataset", return_value=mock_global):
+        # 1. 'geopotential' with levels=None resolves to static 'geopotential_at_surface'
+        assert ext.check_google_arco_availability("2023-01-01", "2023-01-01", variables=["2m_temperature", "geopotential"], bbox=box)
+        res_sfc = ext.extract(
+            start_date="2023-01-01 00:00",
+            end_date="2023-01-01 03:00",
+            bbox=box,
+            variables=["2m_temperature", "geopotential"],
+            levels=None,
+            save_zarr=False,
+            use_google_arco=True,
+        )
+        assert "geopotential_at_surface" in res_sfc.data_vars
+        assert "geopotential" not in res_sfc.data_vars
+        assert "level" not in res_sfc["geopotential_at_surface"].dims
+        assert "time" not in res_sfc["geopotential_at_surface"].dims
+        np.testing.assert_allclose(res_sfc["geopotential_at_surface"].values, 9806.65, atol=1e-2)
+
+        # 2. Explicit 'geopotential_at_surface' / 'surface_geopotential' pass validation and resolve to static surface field
+        res_explicit = ext.extract(
+            start_date="2023-01-01 00:00",
+            end_date="2023-01-01 03:00",
+            bbox=box,
+            variables=["geopotential_at_surface"],
+            save_zarr=False,
+            use_google_arco=True,
+        )
+        assert [v for v in res_explicit.data_vars if v != "spatial_ref"] == ["geopotential_at_surface"]
+        assert "level" not in res_explicit["geopotential_at_surface"].dims
+
+        # 3. 'geopotential' with explicit levels resolves to 3D pressure-level 'geopotential'
+        res_pl = ext.extract(
+            start_date="2023-01-01 00:00",
+            end_date="2023-01-01 03:00",
+            bbox=box,
+            variables=["geopotential"],
+            levels=[850, 500],
+            save_zarr=False,
+            use_google_arco=True,
+        )
+        assert "geopotential" in res_pl.data_vars
+        assert "level" in res_pl["geopotential"].dims
+        assert list(res_pl["level"].values) == [850, 500]
+        np.testing.assert_allclose(res_pl["geopotential"].values, 54000.0, atol=1e-2)
+
+        # 4. Both can be requested together when levels are specified
+        res_both = ext.extract(
+            start_date="2023-01-01 00:00",
+            end_date="2023-01-01 03:00",
+            bbox=box,
+            variables=["geopotential_at_surface", "geopotential"],
+            levels=[850],
+            save_zarr=False,
+            use_google_arco=True,
+        )
+        assert "geopotential_at_surface" in res_both.data_vars
+        assert "geopotential" in res_both.data_vars
+        assert "level" not in res_both["geopotential_at_surface"].dims
+        assert list(res_both["geopotential"].coords["level"].values) == [850]
+
+
 # ==============================================================================
 # 3. CADS NetCDF4 Schema, expver, pressure_level, & Both-Levels Zarr Streaming
 # ==============================================================================

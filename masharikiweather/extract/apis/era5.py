@@ -394,6 +394,9 @@ def _build_era5_supported_variables() -> Set[str]:
             "pressure_level_temperature",
             "sea_ice_area_fraction",
             "ci",
+            "geopotential_at_surface",
+            "surface_geopotential",
+            "orography_geopotential",
         }
     )
     if SourceRegistry.has("era5"):
@@ -571,6 +574,41 @@ def harmonize_era5_dataset(
         out = convert_dataset_units(out, unit_map=fallback_units)
 
     return out
+
+
+def _resolve_google_arco_variable(
+    var: str,
+    available_vars: Any,
+    levels: Optional[Sequence[int]] = None,
+) -> Optional[str]:
+    """
+    Resolve an ERA5 variable identifier against Google Cloud ARCO ``data_vars``.
+
+    Distinguishes static single-level surface geopotential
+    (``'geopotential_at_surface'``) from time-varying 3D pressure-level
+    ``'geopotential'``: explicit surface geopotential aliases always map to
+    ``'geopotential_at_surface'``, while ``'geopotential'`` / ``'z'`` routes to
+    ``'geopotential_at_surface'`` when ``levels`` is omitted/empty (falling back
+    to ``'geopotential'`` if the store lacks ``'geopotential_at_surface'``) and
+    to 3D ``'geopotential'`` when explicit ``levels`` are requested.
+    """
+    cleaned = str(var).strip()
+    low = cleaned.lower()
+    has_explicit_levels = levels is not None and len(levels) > 0
+
+    if low in ("geopotential_at_surface", "surface_geopotential", "orography_geopotential"):
+        return "geopotential_at_surface" if "geopotential_at_surface" in available_vars else None
+
+    if canonicalize_era5_variable(cleaned) == "geopotential":
+        if not has_explicit_levels and "geopotential_at_surface" in available_vars:
+            return "geopotential_at_surface"
+        if "geopotential" in available_vars:
+            return "geopotential"
+
+    return next(
+        (cand for cand in get_era5_variable_candidates(cleaned) if cand in available_vars),
+        None,
+    )
 
 
 def _infer_chunking(
@@ -1518,12 +1556,14 @@ class ERA5Extractor(BaseGriddedExtractor):
         end_date: Union[str, datetime, date, pd.Timestamp],
         variables: Optional[Sequence[str]] = None,
         bbox: Optional[SpatialBoundingBox] = None,
+        levels: Optional[Sequence[int]] = None,
     ) -> bool:
         """
         Check whether requested temporal interval and variables are available in Google ARCO ERA5.
 
         Mathematical docstring:
-            Input: ``start_date``, ``end_date``, ``variables: Sequence[V]``, ``bbox: SpatialBoundingBox``
+            Input: ``start_date``, ``end_date``, ``variables: Sequence[V]``, ``bbox: SpatialBoundingBox``,
+                   ``levels: Optional[Sequence[int]]``
             Output: ``bool`` (True if all candidates exist in ``ds.data_vars`` and ``[s_dt, e_dt]`` in ``[t_min, t_max]``)
         """
         try:
@@ -1555,8 +1595,8 @@ class ERA5Extractor(BaseGriddedExtractor):
                 and not (isinstance(variables, (list, tuple)) and "all" in variables)
             ):
                 for v in variables:
-                    cands = get_era5_variable_candidates(v)
-                    if not any(c in ds.data_vars for c in cands):
+                    if _resolve_google_arco_variable(v, ds.data_vars, levels=levels) is None:
+                        cands = get_era5_variable_candidates(v)
                         logger.info(
                             "Variable '%s' (candidates: %s) is not present in Google ARCO ERA5 catalog.",
                             v, cands,
@@ -1648,13 +1688,15 @@ class ERA5Extractor(BaseGriddedExtractor):
             or (isinstance(variables, (list, tuple)) and "all" in variables)
         ):
             requested_vars = list(dict.fromkeys(self.single_fields + self.pressure_fields))
+            if "geopotential_at_surface" in ds.data_vars and "geopotential_at_surface" not in requested_vars:
+                requested_vars.append("geopotential_at_surface")
             valid_vars = [v for v in requested_vars if v in ds.data_vars]
             missing_vars: List[str] = []
         else:
             matched: List[str] = []
             missing_vars = []
             for v in variables:
-                found_v = next((cand for cand in get_era5_variable_candidates(v) if cand in ds.data_vars), None)
+                found_v = _resolve_google_arco_variable(v, ds.data_vars, levels=levels)
                 if found_v is not None:
                     matched.append(found_v)
                 else:
@@ -2563,7 +2605,10 @@ class ERA5Extractor(BaseGriddedExtractor):
                         expected_canon = canonicalize_era5_variable(req_v)
                         alt_geopot = (
                             expected_canon == "geopotential"
-                            and "surface_geopotential" in ex_vars
+                            and (
+                                "surface_geopotential" in ex_vars
+                                or (not levels and "geopotential_at_surface" in ex_vars)
+                            )
                         )
                         if expected_canon not in ex_vars and not alt_geopot:
                             vars_ok = False
@@ -2572,6 +2617,10 @@ class ERA5Extractor(BaseGriddedExtractor):
                         cands = list(get_era5_variable_candidates(req_v))
                         if req_v in ("geopotential", "z"):
                             cands.append("surface_geopotential")
+                            if not levels:
+                                cands.append("geopotential_at_surface")
+                        elif req_v in ("geopotential_at_surface", "surface_geopotential", "orography_geopotential"):
+                            cands.extend(["geopotential_at_surface", "surface_geopotential"])
                         if not any(c in ex_vars for c in cands):
                             vars_ok = False
                             break
@@ -2894,6 +2943,7 @@ class ERA5Extractor(BaseGriddedExtractor):
                         end_date=e_dt,
                         variables=None if norm_vars == "all" else norm_vars,
                         bbox=box,
+                        levels=levels,
                     )
                 except Exception as check_err:
                     logger.info("Google ARCO availability check encountered error: %s", check_err)

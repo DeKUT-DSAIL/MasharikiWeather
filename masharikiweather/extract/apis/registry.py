@@ -779,6 +779,7 @@ def _build_era5_variables() -> Dict[str, VariableSpec]:
         ),
         _from_canonical("land_sea_mask", extra_aliases=("lsm",)),
         _from_canonical("soil_type", extra_aliases=("slt",)),
+        _from_canonical("geopotential_at_surface"),
         _from_canonical("leaf_area_index_high_vegetation", extra_aliases=("lai_hv",)),
         _from_canonical("leaf_area_index_low_vegetation", extra_aliases=("lai_lv",)),
         # Pressure-level variables
