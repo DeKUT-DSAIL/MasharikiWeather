@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import calendar
 import gc
+import inspect
 import logging
 import os
 import shutil
+import time
 import uuid
 import warnings
 import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -55,6 +57,7 @@ from .resilience import (
     atomic_write_zarr,
     compute_missing_zarr_windows,
     compute_parameter_hash,
+    get_process_rss_mb,
     inspect_zarr_coverage,
     make_progress_bar,
     retry_with_backoff,
@@ -846,6 +849,55 @@ def _open_zarr_lazy(target: Any, **kwargs: Any) -> xr.Dataset:
         raise
 
 
+def _build_checkpoint_windows(
+    start_ts: Union[str, datetime, date, pd.Timestamp],
+    end_ts: Union[str, datetime, date, pd.Timestamp],
+    checkpoint_days: int,
+) -> List[Tuple[pd.Timestamp, pd.Timestamp]]:
+    """
+    Partition an hourly temporal interval ``[start_ts, end_ts]`` into consecutive,
+    non-overlapping checkpoint windows aligned to whole days (multiples of 24 hours).
+
+    Snaps boundaries to integer UTC hours (``start_hour = ceil(start_ts, 1h)`` and
+    ``end_hour = floor(end_ts, 1h)``) so sub-hour timestamps never drop integer
+    UTC hours straddling checkpoint boundaries.
+
+    Mathematical docstring:
+        Input: tz-naive UTC timestamps ``start_ts <= end_ts`` and integer
+            ``checkpoint_days >= 1``.
+        Output: ``List[Tuple[pd.Timestamp, pd.Timestamp]]`` of length ``K >= 1``
+            where every non-final window spans exactly ``24 * checkpoint_days``
+            integer hourly steps (``t_end_k = t_start_k + checkpoint_days * 24h - 1h``),
+            ``t_start_{k+1} = t_end_k + 1h``, and ``t_end_K = floor(end_ts, 1h)``
+            (or ``[(start_ts, end_ts)]`` when no integer UTC hour lies in
+            ``[start_ts, end_ts]``).
+    """
+    if isinstance(checkpoint_days, bool) or not isinstance(checkpoint_days, int) or checkpoint_days <= 0:
+        raise ValueError(f"checkpoint_days must be a positive integer, got {checkpoint_days!r}")
+
+    s_ts = parse_utc_naive(start_ts)
+    e_ts = parse_utc_naive(end_ts)
+    if s_ts > e_ts:
+        raise ValueError(f"start_ts ({s_ts}) cannot exceed end_ts ({e_ts})")
+
+    cursor = s_ts.ceil("h")
+    end_bound = e_ts.floor("h")
+    if cursor > end_bound:
+        return [(s_ts, e_ts)]
+
+    step = pd.Timedelta(days=checkpoint_days)
+    one_hour = pd.Timedelta(hours=1)
+    windows: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    while cursor <= end_bound:
+        candidate_end = cursor + step - one_hour
+        w_end = min(end_bound, candidate_end)
+        windows.append((cursor, w_end))
+        if w_end >= end_bound:
+            break
+        cursor = w_end + one_hour
+    return windows
+
+
 def _coalesce_expver(ds: xr.Dataset) -> xr.Dataset:
     """
     Coalesce CADS ``expver`` dimension (preferring ERA5 consolidated ``1`` / ``'0001'``
@@ -1481,6 +1533,8 @@ class ERA5Extractor(BaseGriddedExtractor):
         force_cds: Optional[bool] = None,
         max_retries: int = 3,
         request_timeout: float = 60.0,
+        arco_storage_options: Optional[Dict[str, Any]] = None,
+        arco_max_concurrency: Optional[int] = None,
     ) -> None:
         """Initialize ERA5 extractor with multi-backend architecture."""
         resolved_dir = Path(output_dir) if output_dir is not None else PathResolver().gridded_dir("era5")
@@ -1501,6 +1555,17 @@ class ERA5Extractor(BaseGriddedExtractor):
         self.force_cds: bool = bool(force_cds) if force_cds is not None else False
 
         self.arco_url: str = arco_url
+        self.arco_storage_options: Dict[str, Any] = (
+            dict(arco_storage_options) if arco_storage_options is not None else {}
+        )
+        if arco_max_concurrency is not None:
+            if isinstance(arco_max_concurrency, bool) or int(arco_max_concurrency) < 1:
+                raise ValueError(
+                    f"arco_max_concurrency must be an integer >= 1, got {arco_max_concurrency!r}"
+                )
+            self.arco_max_concurrency: Optional[int] = int(arco_max_concurrency)
+        else:
+            self.arco_max_concurrency = None
         self.cds_arco_url: Optional[str] = cds_arco_url
         self.chunking: Optional[str] = chunking
         self.stream: Optional[str] = stream
@@ -1569,16 +1634,28 @@ class ERA5Extractor(BaseGriddedExtractor):
             return False
 
     def _get_arco_dataset(self) -> xr.Dataset:
-        """Lazily initialize anonymous Google Cloud ARCO-ERA5 connection with retry backoff."""
+        """Lazily initialize Google Cloud ARCO-ERA5 connection with configurable storage options and retry backoff."""
         if self._arco_ds is None:
             logger.info("Opening remote Google ARCO ERA5 Zarr store: %s", self.arco_url)
 
+            url_str = str(self.arco_url)
+            storage_options: Dict[str, Any] = {}
+            if url_str.startswith(("gs://", "gcs://")):
+                storage_options["token"] = "anon"
+                storage_options["default_fill_cache"] = False
+            elif "://" in url_str:
+                storage_options["default_fill_cache"] = False
+
+            if self.arco_storage_options:
+                storage_options.update(self.arco_storage_options)
+            if self.arco_max_concurrency is not None:
+                storage_options.setdefault("batch_size", self.arco_max_concurrency)
+
             def _open() -> xr.Dataset:
-                return _open_zarr_lazy(
-                    self.arco_url,
-                    chunks={},
-                    storage_options={"token": "anon"},
-                )
+                open_kwargs: Dict[str, Any] = {"chunks": {}}
+                if storage_options:
+                    open_kwargs["storage_options"] = dict(storage_options)
+                return _open_zarr_lazy(self.arco_url, **open_kwargs)
 
             self._arco_ds = retry_with_backoff(_open, max_retries=self.max_retries)
         return self._arco_ds
@@ -1619,6 +1696,7 @@ class ERA5Extractor(BaseGriddedExtractor):
         variables: Optional[Sequence[str]] = None,
         levels: Optional[Sequence[int]] = None,
         harmonize: bool = True,
+        exclude_static: bool = False,
     ) -> xr.Dataset:
         """
         Extract spatiotemporal tensor slice from Google Cloud ARCO ERA5 lazily.
@@ -1672,7 +1750,15 @@ class ERA5Extractor(BaseGriddedExtractor):
             warnings.warn(msg, UserWarning, stacklevel=2)
 
         def _slice_remote() -> xr.Dataset:
-            sub = ds[valid_vars]
+            selected_vars = valid_vars
+            if exclude_static:
+                selected_vars = [
+                    v for v in valid_vars
+                    if "time" in ds[v].dims or "valid_time" in ds[v].dims
+                ]
+                if not selected_vars:
+                    return xr.Dataset()
+            sub = ds[selected_vars]
             time_dim = "valid_time" if "valid_time" in sub.dims else ("time" if "time" in sub.dims else None)
             if time_dim is not None:
                 sub = sub.sel({time_dim: slice(s_dt.strftime("%Y-%m-%dT%H:00:00"), e_dt.strftime("%Y-%m-%dT%H:00:00"))})
@@ -1690,6 +1776,8 @@ class ERA5Extractor(BaseGriddedExtractor):
             return sub
 
         sliced = retry_with_backoff(_slice_remote, max_retries=self.max_retries)
+        if exclude_static and len(sliced.data_vars) == 0 and len(sliced.dims) == 0:
+            return sliced
         sliced = _normalize_era5_coords_and_time(sliced)
 
         if harmonize:
@@ -2420,6 +2508,7 @@ class ERA5Extractor(BaseGriddedExtractor):
         overwrite: bool = False,
         keep_cache: bool = False,
         dry_run: bool = False,
+        checkpoint_days: Optional[int] = 30,
         **kwargs: Any,
     ) -> Union[xr.Dataset, Path, List[Path], ExtractionEstimate]:
         """
@@ -2449,6 +2538,11 @@ class ERA5Extractor(BaseGriddedExtractor):
 
         s_dt, e_dt = parse_date_bounds(start_date, end_date, inclusive_date_only=True, hourly_end=True)
         t_range = TemporalRange(start=s_dt, end=e_dt)
+        if checkpoint_days is not None:
+            if isinstance(checkpoint_days, bool) or not isinstance(checkpoint_days, int) or checkpoint_days <= 0:
+                raise ValueError(
+                    f"checkpoint_days must be a positive integer or None, got {checkpoint_days!r}"
+                )
 
         if (
             norm_vars is not None
@@ -2526,6 +2620,7 @@ class ERA5Extractor(BaseGriddedExtractor):
                     overwrite=overwrite,
                     keep_cache=keep_cache,
                     dry_run=False,
+                    checkpoint_days=checkpoint_days,
                 )
                 if isinstance(yr_result, list):
                     created_zarrs.extend(yr_result)
@@ -2663,9 +2758,9 @@ class ERA5Extractor(BaseGriddedExtractor):
         total_steps = 2 if save_zarr else 1
 
         def _build_target_chunks(ds_obj: xr.Dataset) -> Dict[str, int]:
-            t_chunks: Dict[str, int] = {
-                "time": min(48, max(1, ds_obj.sizes.get("time", 1))),
-            }
+            t_chunks: Dict[str, int] = {}
+            if "time" in ds_obj.dims:
+                t_chunks["time"] = min(24, max(1, ds_obj.sizes["time"]))
             if "lat" in ds_obj.dims:
                 t_chunks["lat"] = min(256, max(1, ds_obj.sizes["lat"]))
             if "lon" in ds_obj.dims:
@@ -2682,25 +2777,384 @@ class ERA5Extractor(BaseGriddedExtractor):
             pbar.set_postfix(phase="writing Zarr")
             zarr_path = self.output_dir / effective_zarr_name
             clipped = self._clip_and_standardize_output(ds_slice, box, s_dt, e_dt)
-            target_chunks = _build_target_chunks(clipped)
-            chunked = clipped.chunk(target_chunks)
-            _clear_encodings(chunked)
+            chunked: Optional[xr.Dataset] = None
+            has_existing = bool(append_existing_zarr and zarr_path.exists() and any(zarr_path.iterdir()))
 
-            if append_existing_zarr and zarr_path.exists():
-                append_to_zarr(chunked, zarr_path, append_dim="time", chunks=target_chunks)
+            if has_existing and (len(clipped.data_vars) == 0 or "time" not in clipped.dims):
+                logger.debug(
+                    "Skipping append_to_zarr for %s: no time-varying variables remain to append.",
+                    zarr_path.name,
+                )
             else:
-                atomic_write_zarr(chunked, zarr_path, mode="w", zarr_format=3, consolidated=False)
+                target_chunks = _build_target_chunks(clipped)
+                chunked = clipped.chunk(target_chunks) if target_chunks else clipped
+                _clear_encodings(chunked)
 
+                if has_existing:
+                    append_to_zarr(chunked, zarr_path, append_dim="time", chunks=target_chunks)
+                else:
+                    atomic_write_zarr(chunked, zarr_path, mode="w", zarr_format=3, consolidated=False)
+
+            if chunked is not None and chunked is not clipped:
+                chunked.close()
             clipped.close()
             ds_slice.close()
-            chunked.close()
             del clipped, ds_slice, chunked
             gc.collect()
+            stale_staging = zarr_path.parent / f".{zarr_path.name}.staging.zarr"
+            if stale_staging.exists():
+                shutil.rmtree(stale_staging, ignore_errors=True)
+
             if cache is not None:
                 cache.save_bytes("zarr_output", str(zarr_path).encode("utf-8"), suffix=".txt")
                 if not keep_cache:
                     cache.cleanup(keep_on_failure=True)
             pbar.update(1)
+            return zarr_path
+
+        def _extract_arco_to_zarr_checkpointed(
+            backend: Literal["google_arco", "cds_arco"],
+            pbar: Any,
+        ) -> Path:
+            ckpt_windows = (
+                _build_checkpoint_windows(s_dt, e_dt, checkpoint_days)
+                if checkpoint_days is not None
+                else [(s_dt, e_dt)]
+            )
+
+            def _call_google_arco_slice(
+                win_start: pd.Timestamp,
+                win_end: pd.Timestamp,
+                *,
+                exclude_static: bool = False,
+            ) -> xr.Dataset:
+                call_kwargs: Dict[str, Any] = {
+                    "bbox": box,
+                    "start_date": win_start,
+                    "end_date": win_end,
+                    "variables": None if norm_vars == "all" else norm_vars,
+                    "levels": levels,
+                    "harmonize": harmonize,
+                }
+                if exclude_static:
+                    try:
+                        sig = inspect.signature(self._extract_google_arco_slice)
+                        accepts_exclude = (
+                            "exclude_static" in sig.parameters
+                            or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in sig.parameters.values()
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        accepts_exclude = True
+                    if accepts_exclude:
+                        call_kwargs["exclude_static"] = True
+                return self._extract_google_arco_slice(**call_kwargs)
+
+            if len(ckpt_windows) <= 1:
+                single_zarr_path = self.output_dir / effective_zarr_name
+                has_existing_single = bool(
+                    append_existing_zarr
+                    and single_zarr_path.exists()
+                    and any(single_zarr_path.iterdir())
+                )
+                if backend == "google_arco":
+                    ds_single = _call_google_arco_slice(
+                        s_dt,
+                        e_dt,
+                        exclude_static=has_existing_single,
+                    )
+                else:
+                    ds_single = self._extract_cds_arco_slice(
+                        bbox=box,
+                        start_date=s_dt,
+                        end_date=e_dt,
+                        variables=None if norm_vars == "all" else norm_vars,
+                        levels=levels,
+                        stream=effective_stream,
+                        chunking=effective_chunking,
+                        url=effective_cds_arco_url,
+                        cds_key=cds_key or self.cds_key,
+                        harmonize=harmonize,
+                        regrid_wave=regrid_wave,
+                    )
+                pbar.update(1)
+                return _finalize_zarr(ds_single, pbar)
+
+            zarr_path = self.output_dir / effective_zarr_name
+            staging_path = zarr_path.parent / f".{zarr_path.name}.staging.zarr"
+            is_appending_final = bool(
+                append_existing_zarr and zarr_path.exists() and any(zarr_path.iterdir())
+            )
+            if overwrite or not resume:
+                if staging_path.exists():
+                    shutil.rmtree(staging_path, ignore_errors=True)
+
+            write_path = zarr_path if is_appending_final else staging_path
+            written_initial = is_appending_final
+
+            def _promote_staging() -> None:
+                if not staging_path.exists():
+                    return
+                backup_path: Optional[Path] = None
+                try:
+                    if zarr_path.exists():
+                        backup_path = zarr_path.parent / f".{zarr_path.name}.{uuid.uuid4().hex}.bak.zarr"
+                        os.replace(zarr_path, backup_path)
+                    os.replace(staging_path, zarr_path)
+                except BaseException:
+                    if backup_path is not None and backup_path.exists() and not zarr_path.exists():
+                        try:
+                            os.replace(backup_path, zarr_path)
+                        except OSError:
+                            pass
+                    raise
+                if backup_path is not None and backup_path.exists():
+                    shutil.rmtree(backup_path, ignore_errors=True)
+
+            def _staging_vars_compatible(stg_vars: Set[str]) -> bool:
+                if norm_vars is None or norm_vars == "all" or (isinstance(norm_vars, list) and "all" in norm_vars):
+                    return True
+                for req_v in norm_vars:
+                    if harmonize:
+                        expected_canon = canonicalize_era5_variable(req_v)
+                        alt_geopot = expected_canon == "geopotential" and (
+                            "surface_geopotential" in stg_vars or "geopotential_at_surface" in stg_vars
+                        )
+                        if expected_canon not in stg_vars and not alt_geopot:
+                            return False
+                    else:
+                        cands = list(get_era5_variable_candidates(req_v))
+                        if req_v in ("geopotential", "z"):
+                            cands.extend(["surface_geopotential", "geopotential_at_surface"])
+                        elif req_v in ("geopotential_at_surface", "surface_geopotential", "orography_geopotential"):
+                            cands.extend(["geopotential_at_surface", "surface_geopotential"])
+                        if not any(c in stg_vars for c in cands):
+                            return False
+                return True
+
+            if not is_appending_final and resume and not overwrite and staging_path.exists():
+                stg_cov = inspect_zarr_coverage(staging_path, expected_freq="1h")
+                stg_ok = False
+                if stg_cov is not None:
+                    stg_min, stg_max, stg_vars, stg_bbox = stg_cov
+                    bounds_ok = stg_min >= s_dt and stg_max <= e_dt
+                    bbox_ok_stg = (
+                        stg_bbox is None
+                        or (
+                            stg_bbox[0] <= box.lat_min + 0.05
+                            and stg_bbox[1] <= box.lon_min + 0.05
+                            and stg_bbox[2] >= box.lat_max - 0.05
+                            and stg_bbox[3] >= box.lon_max - 0.05
+                        )
+                    )
+                    vars_ok_stg = _staging_vars_compatible(stg_vars)
+                    if bounds_ok and bbox_ok_stg and vars_ok_stg:
+                        stg_deltas, stg_needs_rebuild = compute_missing_zarr_windows(
+                            s_dt,
+                            e_dt,
+                            coverage=stg_cov,
+                            freq=stg_cov.freq or "1h",
+                        )
+                        if not stg_needs_rebuild and not stg_deltas:
+                            _promote_staging()
+                            if cache is not None:
+                                cache.save_bytes("zarr_output", str(zarr_path).encode("utf-8"), suffix=".txt")
+                                if not keep_cache:
+                                    cache.cleanup(keep_on_failure=True)
+                            pbar.update(pbar.total or 1)
+                            return zarr_path
+                        if not stg_needs_rebuild and len(stg_deltas) == 1:
+                            ckpt_windows = (
+                                _build_checkpoint_windows(stg_deltas[0][0], stg_deltas[0][1], checkpoint_days)
+                                if checkpoint_days is not None
+                                else [stg_deltas[0]]
+                            )
+                            written_initial = True
+                            stg_ok = True
+                            logger.info(
+                                "Resuming ERA5 %s checkpointed extraction from staging store %s "
+                                "(%d remaining window(s): %s -> %s).",
+                                backend,
+                                staging_path.name,
+                                len(ckpt_windows),
+                                stg_deltas[0][0].strftime("%Y-%m-%d %H:%M"),
+                                stg_deltas[0][1].strftime("%Y-%m-%d %H:%M"),
+                            )
+                if not stg_ok:
+                    logger.warning(
+                        "Removing incompatible or gapped ERA5 staging store %s and rebuilding from scratch.",
+                        staging_path.name,
+                    )
+                    shutil.rmtree(staging_path, ignore_errors=True)
+
+            total_ckpts = len(ckpt_windows)
+            pbar.total = total_ckpts
+            pbar.refresh()
+
+            try:
+                for ckpt_idx, (w_start, w_end) in enumerate(ckpt_windows, start=1):
+                    t_ckpt0 = time.monotonic()
+                    is_append_step = written_initial
+                    stop_static_only = False
+                    pbar.set_postfix(
+                        phase="checkpoint",
+                        backend=backend,
+                        window=f"{ckpt_idx}/{total_ckpts}",
+                    )
+
+                    ds_win: Optional[xr.Dataset] = None
+                    clipped_win: Optional[xr.Dataset] = None
+                    chunked_win: Optional[xr.Dataset] = None
+                    try:
+                        if backend == "google_arco":
+                            ds_win = _call_google_arco_slice(
+                                w_start,
+                                w_end,
+                                exclude_static=is_append_step,
+                            )
+                        else:
+                            ds_win = self._extract_cds_arco_slice(
+                                bbox=box,
+                                start_date=w_start,
+                                end_date=w_end,
+                                variables=None if norm_vars == "all" else norm_vars,
+                                levels=levels,
+                                stream=effective_stream,
+                                chunking=effective_chunking,
+                                url=effective_cds_arco_url,
+                                cds_key=cds_key or self.cds_key,
+                                harmonize=harmonize,
+                                regrid_wave=regrid_wave,
+                            )
+
+                        clipped_win = self._clip_and_standardize_output(ds_win, box, w_start, w_end)
+                        has_time_dim = "time" in clipped_win.dims
+                        has_data_vars = len(clipped_win.data_vars) > 0
+
+                        if not has_time_dim:
+                            if not has_data_vars:
+                                if is_append_step:
+                                    logger.debug(
+                                        "ERA5 %s checkpoint %d/%d [%s -> %s]: no time-varying variables remain after excluding static fields; stopping.",
+                                        backend,
+                                        ckpt_idx,
+                                        total_ckpts,
+                                        w_start.strftime("%Y-%m-%d %H:%M"),
+                                        w_end.strftime("%Y-%m-%d %H:%M"),
+                                    )
+                                    stop_static_only = True
+                                else:
+                                    logger.warning(
+                                        "ERA5 %s checkpoint %d/%d [%s -> %s] returned 0 timesteps; skipping.",
+                                        backend,
+                                        ckpt_idx,
+                                        total_ckpts,
+                                        w_start.strftime("%Y-%m-%d %H:%M"),
+                                        w_end.strftime("%Y-%m-%d %H:%M"),
+                                    )
+                            else:
+                                if not is_append_step:
+                                    target_chunks = _build_target_chunks(clipped_win)
+                                    chunked_win = clipped_win.chunk(target_chunks) if target_chunks else clipped_win
+                                    _clear_encodings(chunked_win)
+                                    atomic_write_zarr(
+                                        chunked_win,
+                                        write_path,
+                                        mode="w",
+                                        zarr_format=3,
+                                        consolidated=False,
+                                    )
+                                    written_initial = True
+                                else:
+                                    logger.debug(
+                                        "ERA5 %s checkpoint %d/%d [%s -> %s]: static-only dataset has no time axis to append; stopping.",
+                                        backend,
+                                        ckpt_idx,
+                                        total_ckpts,
+                                        w_start.strftime("%Y-%m-%d %H:%M"),
+                                        w_end.strftime("%Y-%m-%d %H:%M"),
+                                    )
+                                stop_static_only = True
+                        elif clipped_win.sizes.get("time", 0) == 0:
+                            logger.warning(
+                                "ERA5 %s checkpoint %d/%d [%s -> %s] returned 0 timesteps; skipping.",
+                                backend,
+                                ckpt_idx,
+                                total_ckpts,
+                                w_start.strftime("%Y-%m-%d %H:%M"),
+                                w_end.strftime("%Y-%m-%d %H:%M"),
+                            )
+                        else:
+                            target_chunks = _build_target_chunks(clipped_win)
+                            chunked_win = clipped_win.chunk(target_chunks) if target_chunks else clipped_win
+                            _clear_encodings(chunked_win)
+
+                            if is_append_step:
+                                append_to_zarr(chunked_win, write_path, append_dim="time", chunks=target_chunks)
+                            else:
+                                atomic_write_zarr(
+                                    chunked_win,
+                                    write_path,
+                                    mode="w",
+                                    zarr_format=3,
+                                    consolidated=False,
+                                )
+                                written_initial = True
+                    finally:
+                        if chunked_win is not None and chunked_win is not clipped_win:
+                            chunked_win.close()
+                        if clipped_win is not None:
+                            clipped_win.close()
+                        if ds_win is not None:
+                            ds_win.close()
+                        del chunked_win, clipped_win, ds_win
+                        gc.collect()
+
+                    elapsed_s = time.monotonic() - t_ckpt0
+                    rss_mb = get_process_rss_mb()
+                    rss_str = f"{rss_mb:.1f} MB" if rss_mb is not None else "unavailable"
+                    logger.info(
+                        "ERA5 %s checkpoint %d/%d [%s -> %s] written to %s in %.2fs (RSS: %s)",
+                        backend,
+                        ckpt_idx,
+                        total_ckpts,
+                        w_start.strftime("%Y-%m-%d %H:%M"),
+                        w_end.strftime("%Y-%m-%d %H:%M"),
+                        write_path.name,
+                        elapsed_s,
+                        rss_str,
+                    )
+                    if stop_static_only:
+                        pbar.update(total_ckpts - ckpt_idx + 1)
+                        break
+                    pbar.update(1)
+            except BaseException:
+                if not is_appending_final and staging_path.exists():
+                    if resume and written_initial:
+                        logger.info(
+                            "Preserving ERA5 staging store %s for resume.",
+                            staging_path.name,
+                        )
+                    else:
+                        shutil.rmtree(staging_path, ignore_errors=True)
+                raise
+
+            if not written_initial:
+                if not is_appending_final and staging_path.exists():
+                    shutil.rmtree(staging_path, ignore_errors=True)
+                raise RuntimeError(
+                    f"No ERA5 timesteps fell within requested period [{s_dt}, {e_dt}] for {zarr_path.name}."
+                )
+
+            if not is_appending_final and staging_path.exists():
+                _promote_staging()
+
+            if cache is not None:
+                cache.save_bytes("zarr_output", str(zarr_path).encode("utf-8"), suffix=".txt")
+                if not keep_cache:
+                    cache.cleanup(keep_on_failure=True)
             return zarr_path
 
         def _stream_legacy_files_to_zarr(
@@ -2858,6 +3312,10 @@ class ERA5Extractor(BaseGriddedExtractor):
                             shutil.rmtree(write_target, ignore_errors=True)
                         raise
 
+            stale_staging = zarr_path.parent / f".{zarr_path.name}.staging.zarr"
+            if stale_staging.exists():
+                shutil.rmtree(stale_staging, ignore_errors=True)
+
             if cache is not None:
                 cache.save_bytes("zarr_output", str(zarr_path).encode("utf-8"), suffix=".txt")
                 if not keep_cache:
@@ -2903,6 +3361,8 @@ class ERA5Extractor(BaseGriddedExtractor):
                     try:
                         logger.info("Priority cascade [1]: Extracting from Google Cloud ARCO...")
                         pbar.set_postfix(phase="downloading", backend="google_arco")
+                        if save_zarr:
+                            return _extract_arco_to_zarr_checkpointed("google_arco", pbar)
                         ds_slice = self._extract_google_arco_slice(
                             bbox=box,
                             start_date=s_dt,
@@ -2912,14 +3372,28 @@ class ERA5Extractor(BaseGriddedExtractor):
                             harmonize=harmonize,
                         )
                         pbar.update(1)
-                        if save_zarr:
-                            return _finalize_zarr(ds_slice, pbar)
                         return _finalize_dataset(ds_slice)
                     except Exception as arco_err:
                         logger.warning(
                             "Google ARCO extraction failed despite availability check: %s. Falling back...",
                             arco_err,
                         )
+                        if save_zarr and append_existing_zarr:
+                            cascade_zarr = self.output_dir / effective_zarr_name
+                            cov_after = inspect_zarr_coverage(cascade_zarr, expected_freq="1h")
+                            if cov_after is not None:
+                                rem_deltas, rem_rebuild = compute_missing_zarr_windows(
+                                    s_dt,
+                                    e_dt,
+                                    coverage=cov_after,
+                                    freq=cov_after.freq or "1h",
+                                )
+                                if not rem_rebuild and not rem_deltas:
+                                    return cascade_zarr
+                                if not rem_rebuild and len(rem_deltas) == 1:
+                                    s_dt, e_dt = rem_deltas[0]
+                                    s_str = s_dt.strftime("%Y%m%d")
+                                    e_str = e_dt.strftime("%Y%m%d")
                 else:
                     logger.info(
                         "Google ARCO ERA5 is unavailable or lagging for requested range [%s, %s].",
@@ -2967,6 +3441,13 @@ class ERA5Extractor(BaseGriddedExtractor):
                 try:
                     logger.info("Priority cascade [3]: Attempting CDS ARCO Zarr extraction...")
                     pbar.set_postfix(phase="downloading", backend="cds_arco")
+                    if save_zarr:
+                        if not append_existing_zarr:
+                            cascade_zarr = self.output_dir / effective_zarr_name
+                            stale_google_staging = cascade_zarr.parent / f".{cascade_zarr.name}.staging.zarr"
+                            if stale_google_staging.exists():
+                                shutil.rmtree(stale_google_staging, ignore_errors=True)
+                        return _extract_arco_to_zarr_checkpointed("cds_arco", pbar)
                     ds_slice = self._extract_cds_arco_slice(
                         bbox=box,
                         start_date=s_dt,
@@ -2981,8 +3462,6 @@ class ERA5Extractor(BaseGriddedExtractor):
                         regrid_wave=regrid_wave,
                     )
                     pbar.update(1)
-                    if save_zarr:
-                        return _finalize_zarr(ds_slice, pbar)
                     return _finalize_dataset(ds_slice)
                 except Exception as arco_err:
                     if cache is not None:
@@ -3004,6 +3483,8 @@ class ERA5Extractor(BaseGriddedExtractor):
                 logger.info("Executing ERA5 extraction via CDS ARCO Zarr backend...")
                 pbar.set_postfix(phase="downloading", backend="cds_arco")
                 try:
+                    if save_zarr:
+                        return _extract_arco_to_zarr_checkpointed("cds_arco", pbar)
                     ds_slice = self._extract_cds_arco_slice(
                         bbox=box,
                         start_date=s_dt,
@@ -3018,8 +3499,6 @@ class ERA5Extractor(BaseGriddedExtractor):
                         regrid_wave=regrid_wave,
                     )
                     pbar.update(1)
-                    if save_zarr:
-                        return _finalize_zarr(ds_slice, pbar)
                     return _finalize_dataset(ds_slice)
                 except Exception as err:
                     if cache is not None:
@@ -3031,6 +3510,8 @@ class ERA5Extractor(BaseGriddedExtractor):
                 logger.info("Executing ERA5 extraction via Google Cloud ARCO backend...")
                 pbar.set_postfix(phase="downloading", backend="google_arco")
                 try:
+                    if save_zarr:
+                        return _extract_arco_to_zarr_checkpointed("google_arco", pbar)
                     ds_slice = self._extract_google_arco_slice(
                         bbox=box,
                         start_date=s_dt,
@@ -3040,8 +3521,6 @@ class ERA5Extractor(BaseGriddedExtractor):
                         harmonize=harmonize,
                     )
                     pbar.update(1)
-                    if save_zarr:
-                        return _finalize_zarr(ds_slice, pbar)
                     return _finalize_dataset(ds_slice)
                 except Exception as err:
                     if cache is not None:

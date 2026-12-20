@@ -1960,15 +1960,219 @@ def _get_windows_available_memory_mb() -> Optional[float]:
     return None
 
 
-def get_available_memory_mb() -> Optional[float]:
+def get_process_rss_mb() -> Optional[float]:
     """
-    Return currently available system RAM in megabytes, or None if unavailable.
+    Return the current process Resident Set Size (RSS) in megabytes, or None if unavailable.
 
-    Checks Linux ``/proc/meminfo``, falls back to ``psutil.virtual_memory()``
-    when installed, and uses native macOS (``vm_stat``), Windows
-    (``GlobalMemoryStatusEx``), or POSIX ``os.sysconf`` fallbacks so macOS and
-    Windows hosts operate cleanly without requiring ``psutil``.
+    Reads ``VmRSS`` from Linux ``/proc/self/status`` without requiring external
+    dependencies, falling back to ``psutil.Process().memory_info().rss`` when
+    ``/proc/self/status`` is unavailable.
+
+    Returns:
+        Process RSS in MiB (1 MiB = 1024^2 bytes), or ``None`` on failure.
     """
+    proc_status = Path("/proc/self/status")
+    if proc_status.is_file():
+        try:
+            with open(proc_status, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            val = float(parts[1])
+                            unit = parts[2].lower() if len(parts) >= 3 else "kb"
+                            if unit in ("kb", "kib"):
+                                return val / 1024.0
+                            if unit in ("mb", "mib"):
+                                return val
+                            if unit in ("gb", "gib"):
+                                return val * 1024.0
+                            if unit == "b":
+                                return val / (1024.0 * 1024.0)
+                            return val / 1024.0
+        except (OSError, ValueError):
+            pass
+
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return float(psutil.Process().memory_info().rss) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+
+
+def _read_cgroup_int(path: Path) -> Optional[int]:
+    """Read a non-negative integer from a cgroup control file, returning None for 'max' or errors."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw or raw.lower() == "max":
+            return None
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _get_cgroup_available_memory_mb(
+    *,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+) -> Optional[float]:
+    """
+    Return remaining memory headroom in megabytes enforced by Linux cgroup v2 or v1,
+    or ``None`` if no bounded cgroup memory limit applies.
+
+    Inspects the current process cgroup hierarchy via ``/proc/self/cgroup``:
+    - cgroup v2: walks from the process unified cgroup (``0::<rel_path>``) up to
+      ``cgroup_root``, reading ``memory.max`` and ``memory.current`` (treating
+      ``"max"`` as unlimited).
+    - cgroup v1: inspects ``memory.limit_in_bytes`` and ``memory.usage_in_bytes``
+      under ``cgroup_root / "memory"`` (and the process memory controller subpath
+      if present), ignoring kernel unlimited sentinel values (``>= 1 << 60``).
+
+    Returns:
+        Minimum bounded cgroup headroom in MiB (clamped to ``>= 0.0``), or ``None``.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+
+    estimates: List[float] = []
+    v2_rel_paths: List[str] = []
+    v1_mem_rel_paths: List[str] = []
+
+    if proc_cgroup_path.is_file():
+        try:
+            for line in proc_cgroup_path.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split(":", 2)
+                if len(parts) != 3:
+                    continue
+                hier_id, controllers, rel_raw = parts
+                rel_clean = rel_raw.strip().lstrip("/")
+                if ".." in Path(rel_clean).parts:
+                    continue
+                if hier_id == "0" and controllers == "":
+                    v2_rel_paths.append(rel_clean)
+                else:
+                    ctrl_list = [c.strip() for c in controllers.split(",") if c.strip()]
+                    if "memory" in ctrl_list:
+                        v1_mem_rel_paths.append(rel_clean)
+        except OSError:
+            pass
+
+    # cgroup v2: check process cgroup directory, its ancestors, and cgroup_root fallback
+    v2_dirs: List[Path] = []
+    seen_v2: Set[Path] = set()
+    for rel in v2_rel_paths:
+        cur = cgroup_root / rel if rel else cgroup_root
+        while True:
+            if cur not in seen_v2:
+                seen_v2.add(cur)
+                v2_dirs.append(cur)
+            if cur == cgroup_root or cur.parent == cur:
+                break
+            cur = cur.parent
+    if cgroup_root not in seen_v2:
+        v2_dirs.append(cgroup_root)
+
+    for cg_dir in v2_dirs:
+        limit_bytes = _read_cgroup_int(cg_dir / "memory.max")
+        current_bytes = _read_cgroup_int(cg_dir / "memory.current")
+        if limit_bytes is not None and current_bytes is not None and limit_bytes > 0:
+            avail_mb = max(0.0, float(limit_bytes - current_bytes) / (1024.0 * 1024.0))
+            estimates.append(avail_mb)
+
+    # cgroup v1: check process memory controller hierarchy and root fallback
+    v1_root = cgroup_root / "memory"
+    v1_dirs: List[Path] = []
+    seen_v1: Set[Path] = set()
+    for rel in v1_mem_rel_paths:
+        cur = v1_root / rel if rel else v1_root
+        while True:
+            if cur not in seen_v1:
+                seen_v1.add(cur)
+                v1_dirs.append(cur)
+            if cur == v1_root or cur.parent == cur:
+                break
+            cur = cur.parent
+    if v1_root not in seen_v1:
+        v1_dirs.append(v1_root)
+
+    unlimited_sentinel = 1 << 60
+    for cg_dir in v1_dirs:
+        limit_bytes = _read_cgroup_int(cg_dir / "memory.limit_in_bytes")
+        usage_bytes = _read_cgroup_int(cg_dir / "memory.usage_in_bytes")
+        if (
+            limit_bytes is not None
+            and usage_bytes is not None
+            and 0 < limit_bytes < unlimited_sentinel
+        ):
+            avail_mb = max(0.0, float(limit_bytes - usage_bytes) / (1024.0 * 1024.0))
+            estimates.append(avail_mb)
+
+    return min(estimates) if estimates else None
+
+
+def _parse_slurm_memory_mb(raw: Optional[str]) -> Optional[float]:
+    """Parse a Slurm memory environment variable value into megabytes (MiB)."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([kmgt]i?b?)?", text, flags=re.IGNORECASE)
+    if not match:
+        return None
+    val = float(match.group(1))
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    suffix = (match.group(2) or "").lower()
+    if not suffix or suffix.startswith("m"):
+        return val
+    if suffix.startswith("k"):
+        return val / 1024.0
+    if suffix.startswith("g"):
+        return val * 1024.0
+    if suffix.startswith("t"):
+        return val * 1024.0 * 1024.0
+    return val
+
+
+def _get_slurm_available_memory_mb() -> Optional[float]:
+    """
+    Return remaining Slurm job memory headroom in megabytes, or ``None`` if unset.
+
+    Reads ``SLURM_MEM_PER_NODE`` (in MB, with optional K/M/G/T suffixes); if
+    absent, computes ``SLURM_MEM_PER_CPU * SLURM_CPUS_PER_TASK`` (defaulting CPU
+    count to ``SLURM_CPUS_ON_NODE`` or ``1``). Subtracts current process RSS
+    from ``get_process_rss_mb()`` when available and clamps the result to ``>= 0.0``.
+    """
+    alloc_mb = _parse_slurm_memory_mb(os.environ.get("SLURM_MEM_PER_NODE"))
+    if alloc_mb is None:
+        mem_per_cpu = _parse_slurm_memory_mb(os.environ.get("SLURM_MEM_PER_CPU"))
+        if mem_per_cpu is None:
+            return None
+        cpus = 1
+        for cpu_var in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+            raw_cpus = os.environ.get(cpu_var)
+            if raw_cpus is not None and str(raw_cpus).strip():
+                try:
+                    parsed_cpus = int(str(raw_cpus).strip().split("(")[0])
+                    if parsed_cpus >= 1:
+                        cpus = parsed_cpus
+                        break
+                except ValueError:
+                    pass
+        alloc_mb = mem_per_cpu * float(cpus)
+
+    rss_mb = get_process_rss_mb()
+    if rss_mb is not None and math.isfinite(rss_mb) and rss_mb >= 0.0:
+        return max(0.0, alloc_mb - rss_mb)
+    return max(0.0, alloc_mb)
+
+
+def _get_host_available_memory_mb() -> Optional[float]:
+    """Return host-level available RAM in megabytes across Linux, macOS, Windows, and POSIX."""
     proc_meminfo = Path("/proc/meminfo")
     if proc_meminfo.is_file():
         try:
@@ -2024,6 +2228,27 @@ def get_available_memory_mb() -> Optional[float]:
             pass
 
     return None
+
+
+def get_available_memory_mb() -> Optional[float]:
+    """
+    Return currently available RAM in megabytes, respecting container cgroup and
+    Slurm job memory limits, or ``None`` if unavailable.
+
+    Evaluates host-level availability (Linux ``/proc/meminfo``, ``psutil``,
+    macOS ``vm_stat``, Windows ``GlobalMemoryStatusEx``, POSIX ``os.sysconf``),
+    Linux cgroup v2/v1 memory headroom, and Slurm job allocation headroom, and
+    returns the minimum across all available finite estimates.
+    """
+    estimates: List[float] = []
+    for est in (
+        _get_host_available_memory_mb(),
+        _get_cgroup_available_memory_mb(),
+        _get_slurm_available_memory_mb(),
+    ):
+        if est is not None and math.isfinite(est) and est >= 0.0:
+            estimates.append(float(est))
+    return min(estimates) if estimates else None
 
 
 def allocate_worker_budget(
@@ -2202,39 +2427,317 @@ def _open_zarr_v3_first(zarr_path: Union[str, Path], **kwargs: Any) -> xr.Datase
             raise
 
 
+def _extract_zarr_array_dims(
+    arr_name: str,
+    arr_obj: Any,
+    store_dims: Dict[str, Tuple[str, ...]],
+) -> Tuple[str, ...]:
+    """Resolve dimension names for a Zarr array across Zarr v3 and Zarr v2 stores."""
+    if arr_name in store_dims:
+        return store_dims[arr_name]
+    meta = getattr(arr_obj, "metadata", None)
+    dim_names = getattr(meta, "dimension_names", None)
+    if dim_names:
+        return tuple(str(d) for d in dim_names)
+    raw_v2_dims = getattr(arr_obj, "attrs", {}).get("_ARRAY_DIMENSIONS")
+    if raw_v2_dims:
+        return tuple(str(d) for d in raw_v2_dims)
+    return ()
+
+
 def append_to_zarr(
     ds: xr.Dataset,
     store_path: Union[str, Path],
     *,
     append_dim: str = "time",
     chunks: Optional[Dict[str, int]] = None,
+    realign_partial_chunk: bool = True,
 ) -> Path:
     """
-    Write (atomically on initial creation) or append an xarray Dataset to a Zarr store.
+    Write (atomically on initial creation) or transactionally append an xarray
+    Dataset to a Zarr store.
 
-    Uses ``zarr_format=3`` with ``consolidated=False`` on creation to avoid
-    Zarr v3 consolidated metadata warnings.
+    Mathematical specification:
+        Given an existing Zarr store with array shapes ``(T_0, *S)`` along
+        ``(append_dim, *other_dims)`` and chunk size ``C_t`` along ``append_dim``,
+        and an incoming dataset of shape ``(T_1, *S)``:
+        1. Static variables (lacking ``append_dim`` in ``da.dims``) that already
+           exist in the target store are filtered out without mutating ``ds``.
+        2. Schema compatibility (variable presence, non-append dimensions/shapes,
+           and non-append chunk alignment) is verified before any mutation.
+        3. If ``r = T_0 mod C_t != 0``:
+           - ``realign_partial_chunk=False`` raises ``ValueError`` before mutation.
+           - ``realign_partial_chunk=True`` loads the trailing ``r`` steps,
+             truncates ``append_dim``-bearing arrays to ``T_0 - r``, concatenates
+             ``[trailing, ds_filtered]`` of length ``r + T_1``, and appends cleanly
+             on a chunk boundary.
+        4. Pre-append array shapes (and any truncated trailing slice) are
+           snapshotted and restored inside an ``except BaseException`` rollback
+           block so interrupted appends never corrupt the target store.
 
     Args:
         ds: Dataset to write or append.
         store_path: Target Zarr store directory path.
         append_dim: Dimension along which to append when the store already exists.
         chunks: Optional chunking dictionary applied before writing.
+        realign_partial_chunk: If True, realigns trailing partial chunks along
+            ``append_dim`` prior to appending; if False, raises ``ValueError``.
 
     Returns:
         Path to the target Zarr store.
+
+    Raises:
+        ValueError: On schema, dimension, shape, chunk-size, or partial-chunk
+            incompatibility prior to mutating the store.
     """
     target = Path(store_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    ds_to_write = ds.chunk(chunks) if chunks else ds
 
     if not target.exists() or not any(target.iterdir()):
+        ds_to_write = ds.chunk(chunks) if chunks else ds
         return atomic_write_zarr(ds_to_write, target, mode="w", zarr_format=3, consolidated=False)
 
+    import zarr
+
+    # 1. Read-only inspection of target store metadata
+    with _open_zarr_v3_first(target, chunks={}) as existing_ds:
+        if append_dim not in existing_ds.dims:
+            raise ValueError(
+                f"Target Zarr store {target} does not contain append_dim '{append_dim}' "
+                f"(available dims: {list(existing_ds.dims)})."
+            )
+        existing_len = int(existing_ds.sizes[append_dim])
+        store_all_vars: Set[str] = {str(k) for k in existing_ds.variables}
+        store_data_vars: Set[str] = {str(k) for k in existing_ds.data_vars}
+        store_dims: Dict[str, Tuple[str, ...]] = {
+            str(k): tuple(str(d) for d in existing_ds.variables[k].dims)
+            for k in existing_ds.variables
+        }
+        store_shapes: Dict[str, Tuple[int, ...]] = {
+            str(k): tuple(int(s) for s in existing_ds.variables[k].shape)
+            for k in existing_ds.variables
+        }
+
+    z_ro = zarr.open_group(str(target), mode="r")
+    z_shapes: Dict[str, Tuple[int, ...]] = {}
+    z_chunks: Dict[str, Tuple[int, ...]] = {}
+    z_dims: Dict[str, Tuple[str, ...]] = {}
+    for arr_name in z_ro.array_keys():
+        arr_obj = z_ro[arr_name]
+        z_shapes[arr_name] = tuple(int(s) for s in arr_obj.shape)
+        z_chunks[arr_name] = tuple(int(c) for c in arr_obj.chunks)
+        z_dims[arr_name] = _extract_zarr_array_dims(arr_name, arr_obj, store_dims)
+
+    # 2. Static-field filtering: drop incoming data_vars and non-dim coords lacking append_dim
+    #    that already exist in the target store.
+    static_to_drop: List[str] = []
+    for var_name in list(ds.data_vars) + [c for c in ds.coords if c not in ds.dims]:
+        v_str = str(var_name)
+        if append_dim not in ds[var_name].dims and v_str in store_all_vars:
+            static_to_drop.append(v_str)
+    ds_filtered = ds.drop_vars(static_to_drop) if static_to_drop else ds
+
+    incoming_data_vars: Set[str] = {str(v) for v in ds_filtered.data_vars}
+    if not incoming_data_vars:
+        logger.debug(
+            "Skipping append_to_zarr for %s: no '%s'-bearing data variables remain after filtering static fields %s.",
+            target,
+            append_dim,
+            static_to_drop,
+        )
+        return target
+
+    if append_dim in ds_filtered.dims and int(ds_filtered.sizes.get(append_dim, 0)) == 0:
+        logger.debug("Skipping append_to_zarr for %s: incoming dataset has 0 steps along '%s'.", target, append_dim)
+        return target
+
+    # 3. Pre-flight schema compatibility validation (strictly before any mutation)
+    store_append_data_vars: Set[str] = {
+        v for v in store_data_vars if append_dim in store_dims.get(v, ())
+    }
+
+    for var_name in sorted(incoming_data_vars):
+        if var_name not in store_all_vars or var_name not in z_shapes:
+            raise ValueError(
+                f"Schema mismatch appending to {target}: incoming variable '{var_name}' "
+                f"does not exist in target store (existing data_vars: {sorted(store_data_vars)})."
+            )
+        in_dims = tuple(str(d) for d in ds_filtered[var_name].dims)
+        if append_dim not in in_dims:
+            raise ValueError(
+                f"Schema mismatch appending to {target}: incoming variable '{var_name}' "
+                f"does not have append_dim '{append_dim}' (dims: {in_dims})."
+            )
+        exp_dims = store_dims[var_name]
+        if in_dims != exp_dims:
+            raise ValueError(
+                f"Dimension mismatch for variable '{var_name}' appending to {target}: "
+                f"incoming dims {in_dims} != store dims {exp_dims}."
+            )
+        exp_shape = store_shapes[var_name]
+        in_shape = tuple(int(s) for s in ds_filtered[var_name].shape)
+        exp_chunks = z_chunks[var_name]
+        in_dask_chunks = ds_filtered[var_name].chunks
+
+        for axis_idx, dim_name in enumerate(exp_dims):
+            if dim_name == append_dim:
+                continue
+            dim_len = exp_shape[axis_idx]
+            if in_shape[axis_idx] != dim_len:
+                raise ValueError(
+                    f"Shape mismatch for variable '{var_name}' along dim '{dim_name}' "
+                    f"appending to {target}: incoming {in_shape[axis_idx]} != store {dim_len}."
+                )
+            store_c = min(exp_chunks[axis_idx], dim_len)
+            if chunks is not None and dim_name in chunks:
+                in_c = min(int(chunks[dim_name]), dim_len)
+                if in_c != store_c and (store_c <= 0 or in_c % store_c != 0):
+                    raise ValueError(
+                        f"Chunk size mismatch for variable '{var_name}' along dim '{dim_name}' "
+                        f"appending to {target}: requested chunk {in_c} is incompatible with "
+                        f"store chunk {store_c}."
+                    )
+            elif in_dask_chunks is not None:
+                dim_dask_chunks = in_dask_chunks[axis_idx]
+                if len(dim_dask_chunks) > 1 or (len(dim_dask_chunks) == 1 and int(dim_dask_chunks[0]) != dim_len):
+                    in_c = int(dim_dask_chunks[0])
+                    if in_c != store_c and (store_c <= 0 or in_c % store_c != 0):
+                        raise ValueError(
+                            f"Chunk size mismatch for variable '{var_name}' along dim '{dim_name}' "
+                            f"appending to {target}: incoming dask chunk {in_c} is incompatible with "
+                            f"store chunk {store_c}."
+                        )
+
+    missing_store_vars = store_append_data_vars - incoming_data_vars
+    if missing_store_vars:
+        raise ValueError(
+            f"Schema mismatch appending to {target}: incoming dataset is missing "
+            f"'{append_dim}'-bearing store variable(s): {sorted(missing_store_vars)}."
+        )
+
+    # 4. Determine target store chunk size along append_dim and check trailing partial chunk
+    time_chunk_candidates: List[int] = []
+    for var_name in sorted(store_append_data_vars):
+        if var_name in z_dims and var_name in z_chunks and append_dim in z_dims[var_name]:
+            t_axis = z_dims[var_name].index(append_dim)
+            c_val = z_chunks[var_name][t_axis]
+            if c_val > 0:
+                time_chunk_candidates.append(c_val)
+    if not time_chunk_candidates and append_dim in z_chunks and len(z_chunks[append_dim]) > 0:
+        if z_chunks[append_dim][0] > 0:
+            time_chunk_candidates.append(z_chunks[append_dim][0])
+
+    store_time_chunk = 0
+    if time_chunk_candidates:
+        store_time_chunk = math.lcm(*set(time_chunk_candidates))
+
+    remainder = (existing_len % store_time_chunk) if (store_time_chunk > 0 and existing_len > 0) else 0
+    if remainder != 0 and not realign_partial_chunk:
+        raise ValueError(
+            f"Target Zarr store {target} has a partial trailing chunk along '{append_dim}': "
+            f"existing length {existing_len} is not a multiple of chunk size {store_time_chunk} "
+            f"(remainder={remainder}). Pass realign_partial_chunk=True to realign before appending."
+        )
+
+    # 5. Snapshot pre-append shapes of ALL append_dim-bearing arrays in the Zarr group
+    z_grp = zarr.open_group(str(target), mode="r+")
+    append_arrays: Dict[str, Tuple[int, Tuple[int, ...]]] = {}
+    for arr_name in z_grp.array_keys():
+        arr_dims = z_dims.get(arr_name, ())
+        if append_dim in arr_dims:
+            t_axis = arr_dims.index(append_dim)
+            append_arrays[arr_name] = (t_axis, tuple(int(s) for s in z_grp[arr_name].shape))
+
+    saved_trailing_raw: Dict[str, np.ndarray] = {}
+    if remainder != 0:
+        realign_len = existing_len - remainder
+        with _open_zarr_v3_first(target, chunks={}) as existing_ds:
+            trailing_ds = existing_ds.isel({append_dim: slice(realign_len, existing_len)}).load()
+        trailing_static = [
+            str(v)
+            for v in list(trailing_ds.data_vars) + [c for c in trailing_ds.coords if c not in trailing_ds.dims]
+            if append_dim not in trailing_ds[v].dims
+        ]
+        if trailing_static:
+            trailing_ds = trailing_ds.drop_vars(trailing_static)
+        for arr_name, (t_axis, orig_shape) in append_arrays.items():
+            slc = tuple(
+                slice(realign_len, existing_len) if i == t_axis else slice(None)
+                for i in range(len(orig_shape))
+            )
+            saved_trailing_raw[arr_name] = np.asarray(z_grp[arr_name][slc]).copy()
+        combined_ds = xr.concat([trailing_ds, ds_filtered], dim=append_dim).drop_encoding()
+    else:
+        combined_ds = ds_filtered.drop_encoding()
+
+    # Align chunks on combined_ds to match the target store's chunk layout
+    needs_chunking = bool(chunks) or remainder != 0 or any(
+        combined_ds[v].chunks is not None for v in combined_ds.data_vars
+    )
+    if needs_chunking:
+        dim_store_chunks: Dict[str, int] = {}
+        for var_name in sorted(store_append_data_vars):
+            for axis_idx, dim_name in enumerate(z_dims.get(var_name, ())):
+                if dim_name == append_dim:
+                    continue
+                if dim_name not in dim_store_chunks and axis_idx < len(z_chunks.get(var_name, ())):
+                    dim_store_chunks[dim_name] = z_chunks[var_name][axis_idx]
+        aligned_chunks: Dict[str, int] = {}
+        if chunks:
+            for dim_name, c_size in chunks.items():
+                if dim_name in combined_ds.dims:
+                    aligned_chunks[dim_name] = int(c_size)
+        if store_time_chunk > 0 and append_dim in combined_ds.dims:
+            aligned_chunks[append_dim] = store_time_chunk
+        for dim_name, store_c in dim_store_chunks.items():
+            if dim_name in combined_ds.dims and dim_name not in aligned_chunks and store_c > 0:
+                aligned_chunks[dim_name] = store_c
+        if aligned_chunks:
+            combined_ds = combined_ds.chunk(aligned_chunks)
+
+    # 6. Transactional resize (if realigning) + append with BaseException rollback
+    is_v3_store = (target / "zarr.json").is_file()
+    is_v2_store = (not is_v3_store) and (target / ".zgroup").is_file()
     append_kwargs: Dict[str, Any] = {"mode": "a", "append_dim": append_dim}
-    if (target / "zarr.json").is_file():
+    if is_v3_store:
         append_kwargs["consolidated"] = False
-    ds_to_write.to_zarr(target, **append_kwargs)
+    elif is_v2_store:
+        append_kwargs["zarr_format"] = 2
+
+    resized_for_realign = False
+    try:
+        if remainder != 0:
+            realign_len = existing_len - remainder
+            resized_for_realign = True
+            for arr_name, (t_axis, orig_shape) in append_arrays.items():
+                shrunk_shape = list(orig_shape)
+                shrunk_shape[t_axis] = realign_len
+                z_grp[arr_name].resize(tuple(shrunk_shape))
+
+        combined_ds.to_zarr(target, **append_kwargs)
+    except BaseException:
+        try:
+            rollback_grp = zarr.open_group(str(target), mode="r+")
+            for arr_name, (t_axis, orig_shape) in append_arrays.items():
+                if arr_name in rollback_grp:
+                    arr_obj = rollback_grp[arr_name]
+                    if tuple(int(s) for s in arr_obj.shape) != orig_shape:
+                        arr_obj.resize(orig_shape)
+                    if resized_for_realign and arr_name in saved_trailing_raw:
+                        realign_len = existing_len - remainder
+                        slc = tuple(
+                            slice(realign_len, existing_len) if i == t_axis else slice(None)
+                            for i in range(len(orig_shape))
+                        )
+                        arr_obj[slc] = saved_trailing_raw[arr_name]
+        except Exception as rollback_err:
+            logger.error(
+                "Failed to roll back Zarr store %s after append error: %s",
+                target,
+                rollback_err,
+            )
+        raise
+
     return target
 
 
@@ -2557,6 +3060,7 @@ __all__ = [
     "DEFAULT_EARTHACCESS_TIMEOUT",
     "get_default_user_agent",
     "clamp_max_workers",
+    "get_process_rss_mb",
     "get_available_memory_mb",
     "allocate_worker_budget",
     "stream_merge_parquet",
