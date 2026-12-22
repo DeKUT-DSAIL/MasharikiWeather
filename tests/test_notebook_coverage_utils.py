@@ -95,3 +95,26 @@ def test_environment_watermark_shape():
     wm = cu.environment_watermark()
     assert list(wm.columns) == ["Component", "Version / Value"]
     assert "masharikiweather" in set(wm["Component"])
+
+
+def test_auto_label_distance_hotspots_unique_regions():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    gxx, gyy = np.meshgrid(np.linspace(0, 600, 7), np.linspace(0, 600, 7))
+    dist = np.full_like(gxx, 50.0)
+    regions = np.full(gxx.shape, "RegionB", dtype=object)
+    # Two far-apart peaks in the same region ("RegionA") plus a lower peak in "RegionB"
+    regions[:, :4] = "RegionA"
+    dist[0, 0] = 250.0
+    dist[6, 0] = 220.0
+    dist[3, 6] = 150.0
+
+    fig, ax = plt.subplots()
+    peaks = cu.auto_label_distance_hotspots(ax, gxx, gyy, dist, regions, n_peaks=3, min_sep_km=100.0)
+    plt.close(fig)
+
+    names = [p[0] for p in peaks]
+    assert len(names) == len(set(names)), f"Duplicate region labels found: {names}"
+    assert names[:2] == ["RegionA", "RegionB"]

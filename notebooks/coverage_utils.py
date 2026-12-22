@@ -2,9 +2,10 @@
 Reusable, 100% data-driven geospatial and cartographic utilities for
 MasharikiWeather station coverage and ERA5/IMERG grid-gap notebooks.
 
-Supports both continental Africa analysis and any single-country ADM1
-deep-dive (e.g., Kenya 'KEN', Ghana 'GHA', Tanzania 'TZA', Nigeria 'NGA')
-using pinned external boundary releases and automatic equal-area projections.
+Supports both continental Africa analysis and any single-country
+Administrative Level 1 (first-level sub-national) deep-dive (e.g., Kenya
+'KEN', Ghana 'GHA', Tanzania 'TZA', Nigeria 'NGA') using pinned external
+boundary releases and automatic equal-area projections.
 """
 
 from __future__ import annotations
@@ -328,8 +329,9 @@ def load_africa_context(cache_dir: Path) -> Dict[str, Any]:
 
 def load_country_context(country_name: str, iso3: str, cache_dir: Path) -> Dict[str, Any]:
     """
-    Load & cache pinned geoBoundaries ADM1 polygons for any country (e.g. 'KEN', 'GHA', 'TZA')
-    and automatically center a local Lambert Azimuthal Equal-Area projection on it.
+    Load & cache pinned geoBoundaries Administrative Level 1 polygons for any
+    country (e.g. 'KEN', 'GHA', 'TZA') and automatically center a local Lambert
+    Azimuthal Equal-Area projection on it.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
     iso3_u = iso3.strip().upper()
@@ -385,7 +387,7 @@ def load_country_context(country_name: str, iso3: str, cache_dir: Path) -> Dict[
         "scale_km": scale_km,
         "density_area": 10_000.0,
         "density_label": "10k km²",
-        "boundary_source": f"geoBoundaries ADM1 ({iso3_u})",
+        "boundary_source": f"geoBoundaries Administrative Level 1 ({iso3_u})",
     }
 
 
@@ -593,7 +595,7 @@ def auto_annotate_regions(
 def auto_label_distance_hotspots(
     ax, gxx: np.ndarray, gyy: np.ndarray, dist_grid: np.ndarray, region_grid: np.ndarray, *, n_peaks: int = 5, min_sep_km: float = 1200.0
 ) -> List[Tuple[str, float, float, float]]:
-    """Discover deepest coverage gaps via non-maximum suppression on the distance grid."""
+    """Discover deepest distinct-region coverage gaps via non-maximum suppression on the distance grid."""
     work = np.where(np.isfinite(dist_grid), dist_grid, -1.0).copy()
     peaks: List[Tuple[str, float, float, float]] = []
     for _ in range(n_peaks):
@@ -603,8 +605,11 @@ def auto_label_distance_hotspots(
             break
         r_i, c_i = np.unravel_index(idx, work.shape)
         px, py = float(gxx[r_i, c_i]), float(gyy[r_i, c_i])
-        peaks.append((str(region_grid[r_i, c_i] or ""), px, py, val))
+        reg_name = str(region_grid[r_i, c_i] or "")
+        peaks.append((reg_name, px, py, val))
         work[np.hypot(gxx - px, gyy - py) < min_sep_km] = -1.0
+        if reg_name:
+            work[region_grid == reg_name] = -1.0
     for reg_name, px, py, val in peaks:
         ax.text(
             px, py, f"{reg_name}\n({val:.0f} km)", ha="center", va="center", fontsize=7.8, fontweight="bold",
@@ -768,8 +773,11 @@ def plot_distance_map(
         ax_in.spines[sp].set_visible(False)
 
     add_scale_bar(ax, ctx["scale_km"])
+    has_dist = bool(np.isfinite(d).any())
+    med_str = f"{np.nanmedian(d):.0f} km" if has_dist else "N/A"
+    over_str = f"{100 * np.nanmean(d > threshold_km):.1f}%" if has_dist else "100.0%"
     ax.text(0.0, 1.045, title, transform=ax.transAxes, fontsize=14.0, fontweight="bold")
-    ax.text(0.0, 1.015, f"Median distance: {np.nanmedian(d):.0f} km  |  {100 * (d > threshold_km).mean():.1f}% of {ctx['label']} is over {int(threshold_km)} km from an active station", transform=ax.transAxes, fontsize=9.1, color=PALETTE["muted"])
+    ax.text(0.0, 1.015, f"Median distance: {med_str}  |  {over_str} of {ctx['label']} is over {int(threshold_km)} km from an active station", transform=ax.transAxes, fontsize=9.1, color=PALETTE["muted"])
     save_fig(fig, out_dir, stem)
     return fig, peaks
 
@@ -1063,8 +1071,12 @@ def plot_era5_vs_imerg_map(ctx: Dict[str, Any], res: Dict[str, Any], grd: Dict[s
     lo0, la0, lo1, la1 = ctx["bbox_ll"]
     win_deg = min(2.4, 0.45 * min(lo1 - lo0, la1 - la0))
     best_score, best_box = -1.0, (0.5 * (lo0 + lo1) - 0.5 * win_deg, 0.5 * (lo0 + lo1) + 0.5 * win_deg, 0.5 * (la0 + la1) - 0.5 * win_deg, 0.5 * (la0 + la1) + 0.5 * win_deg)
-    for lat_s in np.arange(la0 + 0.25, max(la1 - win_deg, la0 + 0.3), 0.25):
-        for lon_s in np.arange(lo0 + 0.25, max(lo1 - win_deg, lo0 + 0.3), 0.25):
+    lat_hi = la1 - win_deg
+    lon_hi = lo1 - win_deg
+    lat_grid = np.arange(la0 + 0.25, lat_hi + 1e-6, 0.25) if lat_hi >= la0 + 0.25 else np.array([0.5 * (la0 + la1) - 0.5 * win_deg])
+    lon_grid = np.arange(lo0 + 0.25, lon_hi + 1e-6, 0.25) if lon_hi >= lo0 + 0.25 else np.array([0.5 * (lo0 + lo1) - 0.5 * win_deg])
+    for lat_s in lat_grid:
+        for lon_s in lon_grid:
             n_st = int(((res["active"]["lat"].between(lat_s, lat_s + win_deg)) & (res["active"]["lon"].between(lon_s, lon_s + win_deg))).sum())
             rm = grd["e_mask"] & (grd["E_LAT_C"] >= lat_s) & (grd["E_LAT_C"] <= lat_s + win_deg) & (grd["E_LON_C"] >= lon_s) & (grd["E_LON_C"] <= lon_s + win_deg)
             mean_r = float(np.nanmean(grd["e_prcp"][rm])) if rm.any() else 0.0
@@ -1089,7 +1101,11 @@ def plot_era5_vs_imerg_map(ctx: Dict[str, Any], res: Dict[str, Any], grd: Dict[s
     for r in ctx["regions"]:
         ax1.add_patch(PathPatch(r["path"], fc="none", ec="#3A3F4B", lw=0.65, zorder=4))
     ax1.plot(zx, zy, color=PALETTE["alert"], lw=1.8, zorder=12)
-    ax1.text(zx[0], zy[2] + 0.018 * span, "Auto-Selected Zoom (Panel B)", color=PALETTE["alert"], fontsize=8.2, fontweight="bold", zorder=13)
+    ax1.text(
+        zx[0], zy[2] + 0.022 * span, "Auto-Selected Zoom (Panel B)", color=PALETTE["alert"],
+        fontsize=8.0, fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.18", fc="white", ec=PALETTE["alert"], lw=0.75, alpha=0.92), zorder=13,
+    )
 
     n_i, n_ia = grd["n_i"], int(((grd["i_any"] > 0) & grd["i_mask"]).sum())
     ax1.text(
