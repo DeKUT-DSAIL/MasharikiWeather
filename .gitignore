@@ -244,8 +244,9 @@ tests/verify_all_extractions.py
 *_task.txt
 /extract
 
-# Notebooks (local validation and tutorial workflows - do not commit yet)
-notebooks/
+# Notebooks (keep local validation/data/outputs untracked; track published research notebooks explicitly)
+notebooks/*
+!notebooks/african_station_coverage_and_gaps.ipynb
 build_validation_notebook.py
 tests/test_extraction_workflow.ipynb
 tests/test_notebook_extraction.py
