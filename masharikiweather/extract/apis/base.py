@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import calendar
 import difflib
+import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 import warnings
@@ -793,6 +795,73 @@ WGS84_CF_ATTRIBUTES: Dict[str, Any] = {
     "crs_wkt": WGS84_WKT,
 }
 
+_CRS_LOCK: threading.Lock = threading.Lock()
+_PYPROJ_CRS_FAILED: bool = False
+_RIOXARRAY_CRS_FAILED: bool = False
+
+
+@functools.lru_cache(maxsize=1)
+def _get_wgs84_cf_attributes() -> Dict[str, Any]:
+    """
+    Return cached CF-1.8 WGS 84 (EPSG:4326) grid-mapping attributes.
+
+    Queries ``pyproj.CRS.from_epsg(4326)`` at most once per process. If ``pyproj``
+    is unavailable or fails (for example, due to a missing or incompatible
+    ``proj.db``), emits a single ``WARNING`` log, trips the process-wide
+    ``_PYPROJ_CRS_FAILED`` circuit breaker, and returns the static CF-1.8
+    ``WGS84_CF_ATTRIBUTES`` dictionary. Callers must copy the returned dictionary
+    before mutating it.
+
+    Returns
+    -------
+    Dict[str, Any]
+        CF-1.8 grid-mapping attribute dictionary for EPSG:4326.
+    """
+    global _PYPROJ_CRS_FAILED
+
+    cf_attrs: Dict[str, Any] = dict(WGS84_CF_ATTRIBUTES)
+    if not HAS_PYPROJ or pyproj is None:
+        return cf_attrs
+
+    with _CRS_LOCK:
+        if _PYPROJ_CRS_FAILED:
+            return cf_attrs
+
+    try:
+        proj_crs = pyproj.CRS.from_epsg(4326)
+        cf_attrs.update(proj_crs.to_cf())
+        wkt = proj_crs.to_wkt()
+        cf_attrs["epsg_code"] = "EPSG:4326"
+        cf_attrs["spatial_ref"] = wkt
+        cf_attrs["crs_wkt"] = wkt
+        return cf_attrs
+    except Exception as exc:
+        should_warn = False
+        with _CRS_LOCK:
+            if not _PYPROJ_CRS_FAILED:
+                _PYPROJ_CRS_FAILED = True
+                should_warn = True
+        if should_warn:
+            logger.warning(
+                "pyproj EPSG:4326 CRS lookup failed (%s); falling back to static CF-1.8 "
+                "WGS 84 attributes and disabling further pyproj CRS queries for this process.",
+                exc,
+            )
+        return dict(WGS84_CF_ATTRIBUTES)
+
+
+def _reset_crs_circuit_breakers() -> None:
+    """
+    Reset process-wide CRS failure circuit breakers and clear the WGS 84 CF attribute cache.
+
+    Intended primarily for unit testing and diagnostics after environment reconfiguration.
+    """
+    global _PYPROJ_CRS_FAILED, _RIOXARRAY_CRS_FAILED
+    with _CRS_LOCK:
+        _PYPROJ_CRS_FAILED = False
+        _RIOXARRAY_CRS_FAILED = False
+    _get_wgs84_cf_attributes.cache_clear()
+
 GLOBAL_EXTRACTOR_VARIABLE_REGISTRY: Dict[str, Dict[str, Any]] = {
     "imerg": {
         "description": "NASA GPM IMERG Half-Hourly & Daily Satellite Precipitation",
@@ -1445,22 +1514,15 @@ def enforce_wgs84_crs(
         "axis": "X",
     })
 
-    # 6. Build CF grid_mapping attributes (Multi-tier: pyproj -> static dictionary)
-    cf_attrs: Dict[str, Any] = dict(WGS84_CF_ATTRIBUTES)
-    if HAS_PYPROJ:
-        try:
-            proj_crs = pyproj.CRS.from_epsg(4326)
-            cf_attrs = proj_crs.to_cf()
-            cf_attrs["epsg_code"] = "EPSG:4326"
-            cf_attrs["spatial_ref"] = proj_crs.to_wkt()
-            cf_attrs["crs_wkt"] = proj_crs.to_wkt()
-        except Exception as exc:
-            logger.debug("pyproj CRS generation fallback: %s", exc)
+    global _RIOXARRAY_CRS_FAILED
+
+    # 6. Build CF grid_mapping attributes (cached once per process with static fallback)
+    cf_attrs: Dict[str, Any] = _get_wgs84_cf_attributes().copy()
 
     # 7. Inject CF grid mapping scalar container
     if grid_mapping_name in ds_out.coords:
         ds_out = ds_out.drop_vars(grid_mapping_name)
-    ds_out[grid_mapping_name] = xr.DataArray(np.int32(0), attrs=cf_attrs)
+    ds_out[grid_mapping_name] = xr.DataArray(np.int32(0), attrs=cf_attrs.copy())
 
     # 8. Tag all multi-dimensional spatial data variables with grid_mapping
     for var_name, da in ds_out.data_vars.items():
@@ -1468,13 +1530,27 @@ def enforce_wgs84_crs(
             if lat_dim in da.dims and lon_dim in da.dims:
                 da.attrs["grid_mapping"] = grid_mapping_name
 
-    # 9. rioxarray integration if available
+    # 9. rioxarray integration if available (bypassed after first failure via circuit breaker)
     if HAS_RIOXARRAY:
-        try:
-            ds_out = ds_out.rio.write_crs("EPSG:4326", grid_mapping_name=grid_mapping_name, inplace=False)
-            ds_out = ds_out.rio.set_spatial_dims(x_dim=lon_dim, y_dim=lat_dim, inplace=False)
-        except Exception as exc:
-            logger.debug("rioxarray write_crs skipped: %s", exc)
+        with _CRS_LOCK:
+            rio_disabled = _RIOXARRAY_CRS_FAILED
+        if not rio_disabled:
+            crs_input = str(cf_attrs.get("crs_wkt") or "").strip() or "EPSG:4326"
+            try:
+                ds_out = ds_out.rio.write_crs(crs_input, grid_mapping_name=grid_mapping_name, inplace=False)
+                ds_out = ds_out.rio.set_spatial_dims(x_dim=lon_dim, y_dim=lat_dim, inplace=False)
+            except Exception as exc:
+                should_warn = False
+                with _CRS_LOCK:
+                    if not _RIOXARRAY_CRS_FAILED:
+                        _RIOXARRAY_CRS_FAILED = True
+                        should_warn = True
+                if should_warn:
+                    logger.warning(
+                        "rioxarray write_crs failed for EPSG:4326 (%s); falling back to native "
+                        "CF-1.8 spatial_ref metadata and disabling rioxarray CRS calls for this process.",
+                        exc,
+                    )
 
     if grid_mapping_name in ds_out.variables:
         for attr_k, attr_v in cf_attrs.items():

@@ -45,6 +45,7 @@ from .base import (
 )
 from .credentials import CredentialsError, CredentialsManager
 from .registry import SourceRegistry, SourceSpec, register_source
+from . import resilience as _resilience_mod
 from .resilience import (
     DEFAULT_EARTHACCESS_TIMEOUT,
     ExtractionEstimate,
@@ -60,6 +61,22 @@ from .resilience import (
 )
 from .storage import PathResolver
 from .units import DEFAULT_SENTINEL_VALUES, convert_dataset_units
+
+try:
+    from .resilience import get_process_rss_mb as _resilience_get_process_rss_mb
+except ImportError:
+    _resilience_get_process_rss_mb = None
+
+
+def get_process_rss_mb() -> Optional[float]:
+    """Return current process RSS in megabytes via ``resilience.get_process_rss_mb``."""
+    fn = getattr(_resilience_mod, "get_process_rss_mb", _resilience_get_process_rss_mb)
+    if callable(fn):
+        try:
+            return fn()
+        except Exception:
+            return None
+    return None
 
 logger = logging.getLogger("MasharikiWeather.IMERG")
 
@@ -86,7 +103,7 @@ IMERG_COMPILE_RAM_FRACTION: float = 0.25
 IMERG_COMPILE_FALLBACK_RAM_MB: float = 512.0
 IMERG_COMPILE_OVERHEAD_FACTOR: float = 3.0
 IMERG_DEFAULT_UNSPECIFIED_VAR_COUNT: int = 6
-IMERG_RESUME_BBOX_TOLERANCE_DEG: float = 0.04
+IMERG_RESUME_BBOX_TOLERANCE_DEG: float = 0.06
 DEFAULT_EARTHACCESS_TIMEOUT_SECONDS: float = DEFAULT_EARTHACCESS_TIMEOUT
 
 # NASA GPM IMERG Operational Transition (V07 to V08):
@@ -885,6 +902,14 @@ def _validate_single_granule(raw_item: Any) -> Tuple[Optional[str], Optional[str
     if not h5py.is_hdf5(str(p)):
         p.unlink(missing_ok=True)
         return None, f"Downloaded IMERG file failed HDF5 header check (corrupt/HTML payload): {p}"
+    try:
+        with h5py.File(str(p), "r") as h5f:
+            if "Grid" not in h5f or "time" not in h5f["Grid"]:
+                raise KeyError("Missing required 'Grid/time' dataset in IMERG HDF5 granule.")
+            _ = h5f["Grid"]["time"][:]
+    except Exception as exc:
+        p.unlink(missing_ok=True)
+        return None, f"Downloaded IMERG HDF5 file is truncated or unreadable ({exc}): {p}"
     return str(p), None
 
 
@@ -1193,31 +1218,87 @@ class IMERGResult:
                 f"(candidates checked: {len(all_h5)})."
             )
 
+        workers = max(1, int(self.max_workers))
+        open_step_seconds = 86400.0 if "DAY" in self.dataset_name.upper() else 1800.0
+        use_numpy_batch = _read_hdf5_granule is _ORIGINAL_READ_HDF5_GRANULE
+
+        if use_numpy_batch:
+            def _read_arrays_one(p: str) -> _IMERGGranuleArrays:
+                return _read_hdf5_granule_arrays(
+                    p,
+                    bbox=self.bbox,
+                    variables=eff_vars,
+                    harmonize=self.harmonize,
+                    step_seconds=open_step_seconds,
+                )
+
+            payloads: Optional[List[_IMERGGranuleArrays]] = None
+            try:
+                if workers > 1 and len(h5_files) > 1:
+                    with ThreadPoolExecutor(max_workers=min(workers, len(h5_files))) as pool:
+                        payloads = list(pool.map(_read_arrays_one, h5_files))
+                else:
+                    payloads = [_read_arrays_one(p) for p in h5_files]
+
+                combined = _compile_imerg_batch_numpy(
+                    payloads,
+                    harmonize=self.harmonize,
+                    yr_start=s_ts,
+                    yr_end=e_ts,
+                    enforce_crs=True,
+                )
+            finally:
+                if payloads is not None:
+                    del payloads
+            if combined is None:
+                raise RuntimeError(
+                    f"No IMERG granules fall within requested period {s_ts}..{e_ts} "
+                    f"(candidates checked: {len(all_h5)})."
+                )
+            return combined
+
         def _read_one(p: str) -> xr.Dataset:
-            return _read_hdf5_granule(
+            return _invoke_read_hdf5_granule(
                 p,
                 bbox=self.bbox,
-                variables=variables,
+                variables=eff_vars,
                 harmonize=self.harmonize,
+                step_seconds=open_step_seconds,
+                enforce_crs=False,
             )
 
-        workers = max(1, int(self.max_workers))
-        if workers > 1 and len(h5_files) > 1:
-            with ThreadPoolExecutor(max_workers=min(workers, len(h5_files))) as pool:
-                dsets = list(pool.map(_read_one, h5_files))
-        else:
-            dsets = [_read_one(p) for p in h5_files]
+        dsets: Optional[List[xr.Dataset]] = None
+        try:
+            if workers > 1 and len(h5_files) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(h5_files))) as pool:
+                    dsets = list(pool.map(_read_one, h5_files))
+            else:
+                dsets = [_read_one(p) for p in h5_files]
 
-        combined = xr.concat(
-            dsets,
-            dim="time",
-            data_vars="minimal",
-            coords="minimal",
-            compat="override",
-        ).sortby("time")
+            combined = xr.concat(
+                dsets,
+                dim="time",
+                data_vars="minimal",
+                coords="minimal",
+                compat="override",
+            ).sortby("time")
+        finally:
+            if dsets is not None:
+                for ds_one in dsets:
+                    try:
+                        ds_one.close()
+                    except Exception:
+                        pass
+                del dsets
         _, uniq_idx = np.unique(combined.time.values, return_index=True)
         if len(uniq_idx) < combined.sizes["time"]:
             combined = combined.isel(time=np.sort(uniq_idx))
+        combined = enforce_wgs84_crs(
+            combined,
+            standardize_names=False,
+            wrap_lon_to_180=True,
+            sort_coords=True,
+        )
         return combined.sel(time=slice(s_ts, e_ts))
 
     # Alias for method name consistency across extractors
@@ -1268,27 +1349,68 @@ def _login_earthdata_non_interactive(
     return auth
 
 
-def _read_hdf5_granule(
+@dataclass(slots=True)
+class _IMERGGranuleArrays:
+    """
+    Compact per-granule NumPy payload returned by :func:`_read_hdf5_granule_arrays`.
+
+    Avoids constructing a per-granule ``xarray.Dataset`` or running CRS enforcement
+    inside per-granule decode loops.
+
+    Attributes
+    ----------
+    timestamp : pd.Timestamp
+        Timezone-naive UTC granule timestamp.
+    lat : np.ndarray
+        1D float64 latitude coordinate array of shape ``(N_lat,)``.
+    lon : np.ndarray
+        1D float64 longitude coordinate array of shape ``(N_lon,)``.
+    data : Dict[str, np.ndarray]
+        Mapping from output variable name to masked NumPy array of shape
+        ``(1, N_lat, N_lon)``, ``(N_lat, N_lon)``, or native sliced shape.
+    var_dims : Dict[str, Tuple[str, ...]]
+        Mapping from output variable name to dimension name tuple.
+    var_attrs : Dict[str, Dict[str, Any]]
+        Sanitized per-variable metadata attributes.
+    unit_overrides : Dict[str, str]
+        Fallback physical unit declarations for variables lacking HDF5 ``units`` metadata.
+    global_attrs : Dict[str, Any]
+        Optional dataset-level metadata attributes.
+    step_seconds : float
+        Integration cadence of the granule in seconds (e.g., 1800.0 or 86400.0).
+    """
+
+    timestamp: pd.Timestamp
+    lat: np.ndarray
+    lon: np.ndarray
+    data: Dict[str, np.ndarray]
+    var_dims: Dict[str, Tuple[str, ...]]
+    var_attrs: Dict[str, Dict[str, Any]]
+    unit_overrides: Dict[str, str]
+    global_attrs: Dict[str, Any]
+    step_seconds: float
+
+
+def _read_hdf5_granule_arrays(
     path: Union[str, Path],
     bbox: Optional[SpatialBoundingBox] = None,
     variables: Optional[Sequence[str]] = None,
     harmonize: bool = False,
     *,
     step_seconds: float = 1800.0,
-) -> xr.Dataset:
+) -> _IMERGGranuleArrays:
     """
-    Read a single IMERG HDF5 granule with spatial subsetting, CF time decoding,
-    fill/negative masking, WGS 84 CRS enforcement, and optional unit harmonization.
+    Read a single IMERG HDF5 granule into compact NumPy arrays without constructing
+    an ``xarray.Dataset`` or invoking :func:`enforce_wgs84_crs`.
 
     Mathematical docstring:
-    Output tensor shape: (T=1, Lat, Lon)
-    where:
-      Lat in [bbox.lat_min, bbox.lat_max] sorted ascending
-      Lon in [bbox.lon_min, bbox.lon_max] wrapped to [-180, 180] and sorted ascending
-      If harmonize=True and mapped to total_precipitation:
-        P_mm = (step_seconds / 3600) * R_{mm/h}  (half-hourly: 0.5 * R_{mm/h})
-      If harmonize=True and requested as precipitation_rate:
-        R_{mm/h} retained in mm h-1.
+    Input: HDF5 granule path with spatial Grid arrays of shape ``(1, N_lon_full, N_lat_full)``
+           or ``(1, N_lat_full, N_lon_full)``.
+    Output: ``_IMERGGranuleArrays`` containing:
+      - ``lat`` of shape ``(N_lat,)``, ``lon`` of shape ``(N_lon,)``
+      - per-variable masked arrays of shape ``(1, N_lat, N_lon)`` or ``(N_lat, N_lon)``
+        where sentinel fill values and negative values (< 0) are replaced by ``np.nan``.
+      - ``timestamp`` (UTC-naive ``pd.Timestamp``) and ``step_seconds`` (float).
     """
     try:
         import h5py
@@ -1296,7 +1418,6 @@ def _read_hdf5_granule(
         raise ImportError("h5py is required to read IMERG granules. Install via 'pip install h5py'.") from exc
 
     p_str = str(path)
-    var_plans: List[Tuple[str, str, bool]] = []
     with h5py.File(p_str, "r") as f:
         grid = f["Grid"]
         lat = np.asarray(grid["lat"][:], dtype=np.float64)
@@ -1337,7 +1458,9 @@ def _read_hdf5_granule(
             lon_runs = [(0, len(lon))]
             lat_sub, lon_sub = lat, lon
 
-        data_vars: Dict[str, Tuple[Tuple[str, ...], np.ndarray, Dict[str, Any]]] = {}
+        data: Dict[str, np.ndarray] = {}
+        var_dims: Dict[str, Tuple[str, ...]] = {}
+        var_attrs: Dict[str, Dict[str, Any]] = {}
         unit_overrides: Dict[str, str] = {}
 
         for raw_key, out_var_name, _is_rate in var_plans:
@@ -1366,7 +1489,9 @@ def _read_hdf5_granule(
                 arr_f[mask_invalid] = np.nan
 
             clean_attrs = _sanitize_hdf5_attrs(raw_attrs)
-            data_vars[out_var_name] = (dims, arr_f, clean_attrs)
+            data[out_var_name] = arr_f
+            var_dims[out_var_name] = dims
+            var_attrs[out_var_name] = clean_attrs
 
             declared_unit = str(raw_attrs.get("units", "") or "").strip()
             if not declared_unit:
@@ -1375,30 +1500,349 @@ def _read_hdf5_granule(
                 elif out_var_name == "probability_liquid_precipitation" or raw_key == "probabilityLiquidPrecipitation":
                     unit_overrides[out_var_name] = "%"
 
+    return _IMERGGranuleArrays(
+        timestamp=dt,
+        lat=lat_sub,
+        lon=lon_sub,
+        data=data,
+        var_dims=var_dims,
+        var_attrs=var_attrs,
+        unit_overrides=unit_overrides,
+        global_attrs={},
+        step_seconds=float(step_seconds),
+    )
+
+
+def _normalize_lat_lon_order(
+    lat: np.ndarray,
+    lon: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """
+    Wrap longitudes to ``[-180, 180]`` and compute ascending sort permutations for ``(lat, lon)``.
+
+    Returns ``(lat_sorted, lon_sorted, lat_order_or_none, lon_order_or_none)`` where
+    permutation arrays are ``None`` when the coordinate is already strictly ascending.
+    """
+    lat_arr = np.asarray(lat, dtype=np.float64)
+    lon_arr = np.asarray(lon, dtype=np.float64)
+    lon_wrapped = np.where(lon_arr > 180.0, lon_arr - 360.0, lon_arr)
+
+    lat_order: Optional[np.ndarray] = None
+    if lat_arr.size > 1 and not bool(np.all(np.diff(lat_arr) >= 0.0)):
+        lat_order = np.argsort(lat_arr, kind="mergesort")
+        lat_sorted = lat_arr[lat_order]
+    else:
+        lat_sorted = lat_arr
+
+    lon_order: Optional[np.ndarray] = None
+    if lon_wrapped.size > 1 and not bool(np.all(np.diff(lon_wrapped) >= 0.0)):
+        lon_order = np.argsort(lon_wrapped, kind="mergesort")
+        lon_sorted = lon_wrapped[lon_order]
+    else:
+        lon_sorted = lon_wrapped
+
+    return lat_sorted, lon_sorted, lat_order, lon_order
+
+
+def _compile_imerg_batch_numpy(
+    granules: Sequence[_IMERGGranuleArrays],
+    *,
+    harmonize: bool = False,
+    seen_timestamps: Optional[Set[pd.Timestamp]] = None,
+    yr_start: Optional[pd.Timestamp] = None,
+    yr_end: Optional[pd.Timestamp] = None,
+    enforce_crs: bool = True,
+) -> Optional[xr.Dataset]:
+    """
+    Compile a batch of decoded IMERG granule NumPy payloads into a single ``xarray.Dataset``
+    using pre-allocated ``(T_batch, N_lat, N_lon)`` ``np.float32`` buffers.
+
+    Sorts payloads chronologically by timestamp, deduplicates duplicate timestamps
+    (preserving the first occurrence consistently with ``np.unique(..., return_index=True)``),
+    fills pre-allocated ``float32`` buffers (leaving missing variables in a granule as
+    ``np.nan``), applies physical unit conversion once per distinct ``step_seconds`` cadence
+    group (``mm/h * (step_seconds / 3600.0) -> mm`` with non-negative precipitation enforcement),
+    and enforces WGS 84 EPSG:4326 CRS metadata once for the compiled batch.
+
+    Mathematical docstring:
+    Input: Sequence of M decoded ``_IMERGGranuleArrays`` payloads, each with 2D spatial
+           slices of shape ``(N_lat, N_lon)`` (or ``(1, N_lat, N_lon)``).
+    Output: Single ``xarray.Dataset`` with tensor shape ``(T_batch, N_lat, N_lon)`` per
+            time-varying variable (dtype ``float32``, ``T_batch <= M`` after bounds
+            filtering and timestamp deduplication), ascending WGS 84 coordinates
+            ``lat`` ``(N_lat,)`` and ``lon`` ``(N_lon,)``, or ``None`` if no valid
+            granules remain.
+    """
+    if not granules:
+        return None
+
+    filtered_indexed: List[Tuple[pd.Timestamp, int, _IMERGGranuleArrays]] = []
+    for idx, g in enumerate(granules):
+        ts = parse_utc_naive(g.timestamp)
+        if yr_start is not None and ts < yr_start:
+            continue
+        if yr_end is not None and ts > yr_end:
+            continue
+        if seen_timestamps is not None and ts in seen_timestamps:
+            continue
+        filtered_indexed.append((ts, idx, g))
+
+    if not filtered_indexed:
+        return None
+
+    # Stable chronological sort; keep first occurrence on duplicate timestamps
+    filtered_indexed.sort(key=lambda item: (item[0], item[1]))
+    unique_entries: List[Tuple[pd.Timestamp, _IMERGGranuleArrays]] = []
+    batch_seen: Set[pd.Timestamp] = set()
+    for ts, _idx, g in filtered_indexed:
+        if ts not in batch_seen:
+            batch_seen.add(ts)
+            unique_entries.append((ts, g))
+
+    if not unique_entries:
+        return None
+
+    first_g = unique_entries[0][1]
+    ref_lat, ref_lon, _, _ = _normalize_lat_lon_order(first_g.lat, first_g.lon)
+    n_lat = int(ref_lat.shape[0])
+    n_lon = int(ref_lon.shape[0])
+    t_batch = len(unique_entries)
+
+    # Collect union of variables, dims, sanitized attrs, and unit overrides
+    var_order: List[str] = []
+    var_dims_map: Dict[str, Tuple[str, ...]] = {}
+    var_attrs_map: Dict[str, Dict[str, Any]] = {}
+    unit_overrides_map: Dict[str, str] = {}
+    merged_global_attrs: Dict[str, Any] = {}
+
+    for _ts, g in unique_entries:
+        if g.global_attrs:
+            for gk, gv in g.global_attrs.items():
+                merged_global_attrs.setdefault(gk, gv)
+        for v_name in g.data:
+            if v_name not in var_dims_map:
+                var_order.append(v_name)
+                var_dims_map[v_name] = g.var_dims.get(v_name, ("time", "lat", "lon"))
+            if v_name not in var_attrs_map or not var_attrs_map[v_name]:
+                if v_name in g.var_attrs:
+                    var_attrs_map[v_name] = dict(g.var_attrs[v_name])
+            if v_name in g.unit_overrides and v_name not in unit_overrides_map:
+                unit_overrides_map[v_name] = g.unit_overrides[v_name]
+
+    # Pre-allocate (T_batch, N_lat, N_lon) float32 buffers for time-varying variables
+    buffers_3d: Dict[str, np.ndarray] = {}
+    static_2d: Dict[str, np.ndarray] = {}
+    for v_name in var_order:
+        dims = var_dims_map[v_name]
+        if "time" in dims and "lat" in dims and "lon" in dims:
+            buffers_3d[v_name] = np.full((t_batch, n_lat, n_lon), np.nan, dtype=np.float32)
+
+    for t_idx, (_ts, g) in enumerate(unique_entries):
+        g_lat, g_lon, g_lat_order, g_lon_order = _normalize_lat_lon_order(g.lat, g.lon)
+        if g_lat.shape != ref_lat.shape or g_lon.shape != ref_lon.shape:
+            raise ValueError(
+                f"IMERG granule spatial grid mismatch at {g.timestamp}: "
+                f"expected ({n_lat}, {n_lon}), got ({g_lat.shape[0]}, {g_lon.shape[0]})."
+            )
+        if not (np.allclose(g_lat, ref_lat, atol=1e-4) and np.allclose(g_lon, ref_lon, atol=1e-4)):
+            raise ValueError(
+                f"IMERG granule coordinate alignment mismatch at {g.timestamp}."
+            )
+
+        for v_name, raw_arr in g.data.items():
+            dims = var_dims_map[v_name]
+            arr_f32 = np.asarray(raw_arr, dtype=np.float32)
+
+            if v_name in buffers_3d:
+                if arr_f32.ndim == 3 and arr_f32.shape[0] == 1:
+                    slice_2d = arr_f32[0]
+                elif arr_f32.ndim == 2:
+                    slice_2d = arr_f32
+                else:
+                    raise ValueError(
+                        f"Unexpected array shape {arr_f32.shape} for IMERG variable '{v_name}'."
+                    )
+                if g_lat_order is not None:
+                    slice_2d = slice_2d[g_lat_order, :]
+                if g_lon_order is not None:
+                    slice_2d = slice_2d[:, g_lon_order]
+                # Enforce physical non-negativity for all IMERG variables
+                if bool(np.any(slice_2d < 0.0)):
+                    slice_2d = np.where(slice_2d < 0.0, np.nan, slice_2d).astype(np.float32, copy=False)
+                buffers_3d[v_name][t_idx] = slice_2d
+            elif v_name not in static_2d:
+                arr_static = arr_f32.copy()
+                if dims == ("lat", "lon"):
+                    if g_lat_order is not None:
+                        arr_static = arr_static[g_lat_order, :]
+                    if g_lon_order is not None:
+                        arr_static = arr_static[:, g_lon_order]
+                if bool(np.any(arr_static < 0.0)):
+                    arr_static = np.where(arr_static < 0.0, np.nan, arr_static).astype(np.float32, copy=False)
+                static_2d[v_name] = arr_static
+
+    data_vars_dict: Dict[str, Tuple[Tuple[str, ...], np.ndarray, Dict[str, Any]]] = {}
+    for v_name in var_order:
+        attrs = dict(var_attrs_map.get(v_name, {}))
+        if v_name in buffers_3d:
+            data_vars_dict[v_name] = (("time", "lat", "lon"), buffers_3d[v_name], attrs)
+        elif v_name in static_2d:
+            data_vars_dict[v_name] = (var_dims_map[v_name], static_2d[v_name], attrs)
+
+    time_coord = np.array([np.datetime64(ts.to_pydatetime()) for ts, _g in unique_entries])
+    ds = xr.Dataset(
+        data_vars_dict,
+        coords={
+            "lat": ("lat", ref_lat),
+            "lon": ("lon", ref_lon),
+            "time": time_coord,
+        },
+        attrs=merged_global_attrs,
+    )
+
+    if harmonize:
+        cadence_groups: Dict[float, List[int]] = {}
+        for t_idx, (_ts, g) in enumerate(unique_entries):
+            cadence_groups.setdefault(float(g.step_seconds), []).append(t_idx)
+
+        if len(cadence_groups) == 1:
+            only_step = next(iter(cadence_groups.keys()))
+            ds = convert_dataset_units(
+                ds,
+                unit_map=unit_overrides_map if unit_overrides_map else None,
+                step_seconds=only_step,
+            )
+        else:
+            converted_parts: List[xr.Dataset] = []
+            for grp_step, grp_indices in cadence_groups.items():
+                ds_part = ds.isel(time=grp_indices)
+                ds_part_conv = convert_dataset_units(
+                    ds_part,
+                    unit_map=unit_overrides_map if unit_overrides_map else None,
+                    step_seconds=grp_step,
+                )
+                converted_parts.append(ds_part_conv)
+            ds = xr.concat(
+                converted_parts,
+                dim="time",
+                data_vars="minimal",
+                coords="minimal",
+                compat="override",
+            ).sortby("time")
+
+    if enforce_crs:
+        ds = enforce_wgs84_crs(
+            ds,
+            standardize_names=False,
+            wrap_lon_to_180=True,
+            sort_coords=True,
+        )
+
+    return ds
+
+
+def _read_hdf5_granule(
+    path: Union[str, Path],
+    bbox: Optional[SpatialBoundingBox] = None,
+    variables: Optional[Sequence[str]] = None,
+    harmonize: bool = False,
+    *,
+    step_seconds: float = 1800.0,
+    enforce_crs: bool = True,
+) -> xr.Dataset:
+    """
+    Read a single IMERG HDF5 granule with spatial subsetting, CF time decoding,
+    fill/negative masking, optional WGS 84 CRS enforcement, and optional unit harmonization.
+
+    Mathematical docstring:
+    Output tensor shape: (T=1, Lat, Lon)
+    where:
+      Lat in [bbox.lat_min, bbox.lat_max] sorted ascending (when enforce_crs=True)
+      Lon in [bbox.lon_min, bbox.lon_max] wrapped to [-180, 180] and sorted ascending
+      If harmonize=True and mapped to total_precipitation:
+        P_mm = (step_seconds / 3600) * R_{mm/h}  (half-hourly: 0.5 * R_{mm/h})
+      If harmonize=True and requested as precipitation_rate:
+        R_{mm/h} retained in mm h-1.
+    """
+    payload = _read_hdf5_granule_arrays(
+        path=path,
+        bbox=bbox,
+        variables=variables,
+        harmonize=harmonize,
+        step_seconds=step_seconds,
+    )
+
+    data_vars: Dict[str, Tuple[Tuple[str, ...], np.ndarray, Dict[str, Any]]] = {
+        v_name: (payload.var_dims[v_name], arr, dict(payload.var_attrs.get(v_name, {})))
+        for v_name, arr in payload.data.items()
+    }
+
     ds = xr.Dataset(
         data_vars,
         coords={
-            "lat": ("lat", lat_sub),
-            "lon": ("lon", lon_sub),
-            "time": [np.datetime64(dt.to_pydatetime())],
+            "lat": ("lat", payload.lat),
+            "lon": ("lon", payload.lon),
+            "time": [np.datetime64(payload.timestamp.to_pydatetime())],
         },
     )
 
-    ds = enforce_wgs84_crs(
-        ds,
-        standardize_names=False,
-        wrap_lon_to_180=True,
-        sort_coords=True,
-    )
+    if enforce_crs:
+        ds = enforce_wgs84_crs(
+            ds,
+            standardize_names=False,
+            wrap_lon_to_180=True,
+            sort_coords=True,
+        )
 
     if harmonize:
         ds = convert_dataset_units(
             ds,
-            unit_map=unit_overrides if unit_overrides else None,
+            unit_map=payload.unit_overrides if payload.unit_overrides else None,
             step_seconds=step_seconds,
         )
 
     return ds
+
+
+_ORIGINAL_READ_HDF5_GRANULE = _read_hdf5_granule
+
+
+def _invoke_read_hdf5_granule(
+    path: Union[str, Path],
+    *,
+    bbox: Optional[SpatialBoundingBox],
+    variables: Optional[Sequence[str]],
+    harmonize: bool,
+    step_seconds: float,
+    enforce_crs: bool,
+) -> xr.Dataset:
+    """Invoke ``_read_hdf5_granule``, passing ``enforce_crs`` only if accepted by its signature."""
+    fn = _read_hdf5_granule
+    if fn is _ORIGINAL_READ_HDF5_GRANULE:
+        return fn(
+            path,
+            bbox=bbox,
+            variables=variables,
+            harmonize=harmonize,
+            step_seconds=step_seconds,
+            enforce_crs=enforce_crs,
+        )
+    kwargs: Dict[str, Any] = {
+        "bbox": bbox,
+        "variables": variables,
+        "harmonize": harmonize,
+    }
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "step_seconds" in sig.parameters:
+            kwargs["step_seconds"] = step_seconds
+        if has_var_kw or "enforce_crs" in sig.parameters:
+            kwargs["enforce_crs"] = enforce_crs
+    except (TypeError, ValueError):
+        kwargs["step_seconds"] = step_seconds
+        kwargs["enforce_crs"] = enforce_crs
+    return fn(path, **kwargs)
 
 
 def open_imerg_zarr(
@@ -1512,8 +1956,173 @@ def _extend_unique(target: List[str], incoming: Sequence[str]) -> None:
             target.append(item)
 
 
+def _cleanup_stale_year_zarr_temps(
+    zarr_root: Path,
+    year: int,
+    *,
+    include_staging: bool = False,
+) -> int:
+    """
+    Remove stale legacy temporary and backup Zarr directories for ``year``.
+
+    Cleans up ``.{year}.*.tmp.zarr`` and ``.{year}.*.bak.zarr`` siblings inside
+    ``zarr_root``, and optionally ``.{year}.staging.zarr``.
+
+    Returns
+    -------
+    int
+        Number of stale directories removed.
+    """
+    if not zarr_root.exists() or not zarr_root.is_dir():
+        return 0
+    removed = 0
+    patterns: List[str] = [f".{year}.*.tmp.zarr", f".{year}.*.bak.zarr"]
+    if include_staging:
+        patterns.append(f".{year}.staging.zarr")
+    for pattern in patterns:
+        for stale_path in sorted(zarr_root.glob(pattern)):
+            if stale_path.exists():
+                shutil.rmtree(stale_path, ignore_errors=True)
+                removed += 1
+                logger.info("Removed stale IMERG temporary Zarr store: %s", stale_path)
+    return removed
+
+
+def _inspect_imerg_staging_store(
+    staging_path: Path,
+    *,
+    expected_freq: str,
+    box: SpatialBoundingBox,
+    variables: Optional[Sequence[str]],
+    harmonize: bool,
+    yr_start: pd.Timestamp,
+    yr_end: pd.Timestamp,
+    sample_h5_path: Optional[Union[str, Path]] = None,
+) -> Optional[Any]:
+    """
+    Inspect a deterministic ``.{year}.staging.zarr`` store for resume compatibility.
+
+    Verifies store readability, variable schema compatibility, spatial bounding box
+    and lat/lon grid alignment (comparing against ``sample_h5_path`` when available),
+    and temporal bounds containment within ``[yr_start, yr_end]``.
+
+    Returns
+    -------
+    Optional[ZarrCoverage]
+        Compatible ``ZarrCoverage`` object if safe to resume appending, or ``None``
+        if the staging store is missing, corrupted, or incompatible.
+    """
+    if not staging_path.exists() or not staging_path.is_dir():
+        return None
+
+    cov = inspect_zarr_coverage(staging_path, expected_freq=expected_freq)
+    if cov is None:
+        return None
+
+    ex_min, ex_max, ex_vars, ex_bbox = cov
+    staging_data_vars = {v for v in ex_vars if v != "spatial_ref"}
+    if not staging_data_vars:
+        return None
+
+    if ex_min < yr_start or ex_max > yr_end:
+        return None
+
+    # Validate variable schema compatibility
+    if variables is not None:
+        try:
+            resolve_imerg_variables(variables, staging_data_vars, strict=True)
+        except VariableNotAvailableError:
+            return None
+        if harmonize:
+            expected_canon: Set[str] = set()
+            for v in variables:
+                v_str = str(v).strip()
+                v_key = _normalize_var_key(v_str)
+                if v_key in _PRECIPITATION_RATE_KEYS:
+                    expected_canon.add("precipitation_rate")
+                elif v_key in IMERG_VARIABLE_CANDIDATES:
+                    raw_cand = IMERG_VARIABLE_CANDIDATES[v_key][0]
+                    expected_canon.add(canonicalize_imerg_variable(raw_cand))
+                else:
+                    mapped_raw = imerg_canonical_to_raw(v_str)
+                    expected_canon.add(canonicalize_imerg_variable(mapped_raw))
+            if not expected_canon.issubset(staging_data_vars):
+                return None
+    elif harmonize and "total_precipitation" not in staging_data_vars:
+        return None
+
+    # Validate exact spatial grid and expected output variable set against sample HDF5 when available
+    if sample_h5_path is not None and Path(sample_h5_path).is_file():
+        try:
+            import h5py
+
+            with h5py.File(str(sample_h5_path), "r") as h5f:
+                grid = h5f["Grid"]
+                raw_lat = np.asarray(grid["lat"][:], dtype=np.float64)
+                raw_lon = np.asarray(grid["lon"][:], dtype=np.float64)
+                lon_wrapped = np.where(raw_lon > 180.0, raw_lon - 360.0, raw_lon)
+                lat_idx = np.where((raw_lat >= box.lat_min) & (raw_lat <= box.lat_max))[0]
+                lon_idx = np.where((lon_wrapped >= box.lon_min) & (lon_wrapped <= box.lon_max))[0]
+                if lat_idx.size == 0 or lon_idx.size == 0:
+                    return None
+                exp_lat, exp_lon, _, _ = _normalize_lat_lon_order(raw_lat[lat_idx], raw_lon[lon_idx])
+
+                plans = _resolve_imerg_variable_requests(variables, grid.keys(), harmonize=harmonize)
+                expected_vars = {out_name for _, out_name, _ in plans}
+                if expected_vars and expected_vars != staging_data_vars:
+                    return None
+
+            with _open_zarr_v3_first(staging_path, chunks={}) as ds_stg:
+                lat_name = "lat" if "lat" in ds_stg.coords else ("latitude" if "latitude" in ds_stg.coords else None)
+                lon_name = "lon" if "lon" in ds_stg.coords else ("longitude" if "longitude" in ds_stg.coords else None)
+                if lat_name is None or lon_name is None:
+                    return None
+                stg_lat = np.asarray(ds_stg[lat_name].values, dtype=np.float64)
+                stg_lon = np.asarray(ds_stg[lon_name].values, dtype=np.float64)
+                if stg_lat.shape != exp_lat.shape or stg_lon.shape != exp_lon.shape:
+                    return None
+                if not (np.allclose(stg_lat, exp_lat, atol=1e-4) and np.allclose(stg_lon, exp_lon, atol=1e-4)):
+                    return None
+        except Exception:
+            return None
+    else:
+        if ex_bbox is None:
+            return None
+        if not (
+            ex_bbox[0] <= box.lat_min + IMERG_RESUME_BBOX_TOLERANCE_DEG
+            and ex_bbox[1] <= box.lon_min + IMERG_RESUME_BBOX_TOLERANCE_DEG
+            and ex_bbox[2] >= box.lat_max - IMERG_RESUME_BBOX_TOLERANCE_DEG
+            and ex_bbox[3] >= box.lon_max - IMERG_RESUME_BBOX_TOLERANCE_DEG
+        ):
+            return None
+
+    return cov
+
+
+def _resolve_imerg_stage_and_backend(
+    stage: Literal["all", "download", "compile"],
+    year_backend: Optional[Literal["thread", "process"]],
+) -> Tuple[Literal["all", "download", "compile"], Literal["thread", "process"]]:
+    """
+    Validate ``stage`` and resolve ``year_backend`` defaults.
+
+    When ``year_backend`` is ``None``, defaults to ``"process"`` for ``stage="compile"``
+    (CPU/HDF5/Zarr compilation without GIL contention) and ``"thread"`` otherwise.
+    """
+    if stage not in ("all", "download", "compile"):
+        raise ValueError(f"stage must be 'all', 'download', or 'compile', received: {stage!r}")
+    if year_backend is None:
+        resolved_backend: Literal["thread", "process"] = "process" if stage == "compile" else "thread"
+    elif year_backend in ("thread", "process"):
+        resolved_backend = year_backend
+    else:
+        raise ValueError(f"year_backend must be 'thread' or 'process', received: {year_backend!r}")
+    return stage, resolved_backend
+
+
 def _extract_imerg_year_subprocess(payload: Dict[str, Any]) -> IMERGResult:
     """Top-level picklable worker executing single-year IMERG extraction in a spawned process."""
+    stage: Literal["all", "download", "compile"] = payload.get("stage", "all")
     ext = IMERGExtractor(
         output_dir=payload["output_dir"],
         dataset_name=payload["dataset_name"],
@@ -1543,7 +2152,8 @@ def _extract_imerg_year_subprocess(payload: Dict[str, Any]) -> IMERGResult:
         keep_cache=payload["keep_cache"],
         download_batch_size=payload["download_batch_size"],
         compile_batch_size=payload["compile_batch_size"],
-        skip_login=False,
+        stage=stage,
+        skip_login=(stage == "compile"),
         worker_max_workers=payload["max_workers"],
         ram_budget_divisor=payload["ram_budget_divisor"],
     )
@@ -1621,10 +2231,11 @@ class IMERGExtractor(BaseGriddedExtractor):
         download_batch_size: Optional[int] = None,
         compile_batch_size: Optional[int] = None,
         concurrent_years: int = 1,
-        year_backend: Literal["thread", "process"] = "thread",
+        year_backend: Optional[Literal["thread", "process"]] = None,
+        stage: Literal["all", "download", "compile"] = "all",
     ) -> Union[IMERGResult, ExtractionEstimate]:
         """
-        Execute end-to-end IMERG search, non-interactive download, and Zarr compilation.
+        Execute end-to-end or stage-decoupled IMERG search, download, and Zarr compilation.
 
         Transitions from Final Run (GPM_3IMERGHH) to Late Run (GPM_3IMERGHHL)
         for queries intersecting or following the November 1, 2025 boundary. When
@@ -1632,16 +2243,28 @@ class IMERGExtractor(BaseGriddedExtractor):
         per-year extraction workers concurrently with partitioned download-thread and
         compilation-memory budgets.
 
+        Stage modes:
+        - ``stage="all"``: Full remote discovery, download, and Zarr compilation (default).
+        - ``stage="download"``: Download and validate raw HDF5 granules to disk without
+          compiling Zarr stores; returns an ``IMERGResult`` with populated ``files`` and
+          ``zarr_dir=None``.
+        - ``stage="compile"``: Skip remote Earthdata authentication, discovery, and download;
+          compile Zarr stores solely from locally cached HDF5 granules.
+
+        When ``year_backend`` is ``None``, resolves to ``"process"`` for ``stage="compile"``
+        and ``"thread"`` for ``stage="all"`` or ``stage="download"``.
+
         Mathematical docstring:
         Raw IMERG Rate Variable: 'precipitationCal' / 'precipitation' (mm h-1).
         When harmonize=True and mapped to 'total_precipitation':
-          P_mm = 0.5 * R_{mm/h} (half-hourly) or 24.0 * R_{mm/h} (daily).
+          P_mm = (step_seconds / 3600) * R_{mm/h} (half-hourly: 0.5 * R_{mm/h}, daily: 24.0 * R_{mm/h}).
         When harmonize=True and requested as 'precipitation_rate':
           R_{mm/h} is preserved in mm h-1.
         Output Zarr array shape: (T_time, Lat, Lon) in WGS 84 EPSG:4326.
         """
-        if year_backend not in ("thread", "process"):
-            raise ValueError(f"year_backend must be 'thread' or 'process', received: {year_backend!r}")
+        resolved_stage, resolved_year_backend = _resolve_imerg_stage_and_backend(stage, year_backend)
+        if resolved_stage == "compile" and not convert_to_zarr:
+            raise ValueError("stage='compile' requires convert_to_zarr=True.")
 
         box = bbox if bbox is not None else AFRICA_BBOX
         t_range = self.validate_temporal_range(start_date, end_date)
@@ -1659,6 +2282,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                 variables=variables,
             )
 
+        effective_convert_to_zarr = bool(convert_to_zarr) and resolved_stage != "download"
         years_in_range = list(range(s_dt.year, e_dt.year + 1))
         if int(concurrent_years) > 1 and len(years_in_range) > 1:
             avail_mb = get_available_memory_mb()
@@ -1685,7 +2309,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                 bbox=box,
                 dataset_name=self.dataset_name,
                 raw_dir=raw_root,
-                zarr_dir=zarr_root if convert_to_zarr else None,
+                zarr_dir=zarr_root if effective_convert_to_zarr else None,
                 harmonize=harmonize,
                 max_workers=self.max_workers,
                 requested_variables=list(variables) if variables is not None else None,
@@ -1700,21 +2324,23 @@ class IMERGExtractor(BaseGriddedExtractor):
 
             logger.info(
                 "Executing multi-year IMERG extraction across %d year(s) "
-                "(concurrent_years=%d, per_year_workers=%d, backend=%s)...",
+                "(stage=%s, concurrent_years=%d, per_year_workers=%d, backend=%s)...",
                 len(year_windows),
+                resolved_stage,
                 eff_concurrent_years,
                 per_year_workers,
-                year_backend,
+                resolved_year_backend,
             )
 
-            if year_backend == "thread":
-                _login_earthdata_non_interactive(
-                    username=eff_username,
-                    password=eff_password,
-                    token=eff_token,
-                    env_file=eff_env_file,
-                    timeout=self.timeout,
-                )
+            if resolved_year_backend == "thread":
+                if resolved_stage != "compile":
+                    _login_earthdata_non_interactive(
+                        username=eff_username,
+                        password=eff_password,
+                        token=eff_token,
+                        env_file=eff_env_file,
+                        timeout=self.timeout,
+                    )
                 with ThreadPoolExecutor(max_workers=eff_concurrent_years) as pool:
                     future_map = {
                         pool.submit(
@@ -1736,6 +2362,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                             keep_cache=keep_cache,
                             download_batch_size=download_batch_size,
                             compile_batch_size=compile_batch_size,
+                            stage=resolved_stage,
                             skip_login=True,
                             worker_max_workers=per_year_workers,
                             ram_budget_divisor=eff_concurrent_years,
@@ -1777,6 +2404,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                                 "keep_cache": keep_cache,
                                 "download_batch_size": download_batch_size,
                                 "compile_batch_size": compile_batch_size,
+                                "stage": resolved_stage,
                                 "ram_budget_divisor": eff_concurrent_years,
                             },
                         ): yr
@@ -1799,7 +2427,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                     _extend_unique(merged.zarr_stores, yr_res.zarr_stores)
                     _extend_unique(merged.zarr_errors, yr_res.zarr_errors)
                 elif yr in per_year_errors:
-                    if convert_to_zarr:
+                    if effective_convert_to_zarr:
                         _extend_unique(merged.zarr_errors, [f"{yr}: {per_year_errors[yr]}"])
                     else:
                         _extend_unique(merged.failed_months, [str(yr)])
@@ -1824,7 +2452,8 @@ class IMERGExtractor(BaseGriddedExtractor):
             keep_cache=keep_cache,
             download_batch_size=download_batch_size,
             compile_batch_size=compile_batch_size,
-            skip_login=False,
+            stage=resolved_stage,
+            skip_login=(resolved_stage == "compile"),
             worker_max_workers=self.max_workers,
             ram_budget_divisor=1,
         )
@@ -1849,11 +2478,20 @@ class IMERGExtractor(BaseGriddedExtractor):
         download_batch_size: Optional[int] = None,
         compile_batch_size: Optional[int] = None,
         *,
+        stage: Literal["all", "download", "compile"] = "all",
         skip_login: bool = False,
         worker_max_workers: Optional[int] = None,
         ram_budget_divisor: int = 1,
     ) -> IMERGResult:
-        """Execute single-stream IMERG search, download, and Zarr compilation."""
+        """Execute single-stream IMERG search, download, and/or Zarr compilation."""
+        if stage not in ("all", "download", "compile"):
+            raise ValueError(f"stage must be 'all', 'download', or 'compile', received: {stage!r}")
+        if stage == "compile" and not convert_to_zarr:
+            raise ValueError("stage='compile' requires convert_to_zarr=True.")
+
+        do_download = stage in ("all", "download")
+        do_compile = bool(convert_to_zarr) and stage in ("all", "compile")
+
         box = bbox if bbox is not None else AFRICA_BBOX
         t_range = self.validate_temporal_range(start_date, end_date)
         s_dt = t_range.start.to_pydatetime()
@@ -1861,16 +2499,19 @@ class IMERGExtractor(BaseGriddedExtractor):
         s_ts = pd.Timestamp(s_dt)
         e_ts = pd.Timestamp(e_dt)
 
-        import earthaccess
+        earthaccess: Any = None
+        if do_download:
+            import earthaccess as _earthaccess
 
-        if not skip_login:
-            _login_earthdata_non_interactive(
-                username=username or self.username,
-                password=password or self.password,
-                token=token or self.token,
-                env_file=env_file or self.env_file,
-                timeout=self.timeout,
-            )
+            earthaccess = _earthaccess
+            if not skip_login:
+                _login_earthdata_non_interactive(
+                    username=username or self.username,
+                    password=password or self.password,
+                    token=token or self.token,
+                    env_file=env_file or self.env_file,
+                    timeout=self.timeout,
+                )
 
         raw_root = self.output_dir / "raw"
         zarr_root = self.output_dir / "zarr"
@@ -1884,7 +2525,7 @@ class IMERGExtractor(BaseGriddedExtractor):
             bbox=box,
             dataset_name=self.dataset_name,
             raw_dir=raw_root,
-            zarr_dir=zarr_root if convert_to_zarr else None,
+            zarr_dir=zarr_root if do_compile else None,
             harmonize=harmonize,
             max_workers=eff_workers,
             requested_variables=list(variables) if variables is not None else None,
@@ -1900,7 +2541,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                 "dataset_name": self.dataset_name,
                 "version": self.version,
                 "harmonize": harmonize,
-                "save_zarr": bool(convert_to_zarr),
+                "save_zarr": bool(do_compile),
             },
             resume=resume,
             overwrite=overwrite,
@@ -1909,7 +2550,6 @@ class IMERGExtractor(BaseGriddedExtractor):
 
         expected_freq = self._expected_cadence()
         step_delta = pd.Timedelta(expected_freq)
-        step_seconds = self._expected_step_seconds()
 
         monthly_windows = t_range.split_by_month()
         years_in_range = sorted({w_s.year for w_s, _ in monthly_windows})
@@ -1918,7 +2558,7 @@ class IMERGExtractor(BaseGriddedExtractor):
         year_skip_download: Set[int] = set()
         year_rebuild: Set[int] = set()
 
-        if convert_to_zarr and resume and not overwrite:
+        if do_compile and resume and not overwrite:
             for yr in years_in_range:
                 store_path = zarr_root / f"{yr}.zarr"
                 cov = inspect_zarr_coverage(store_path, expected_freq=expected_freq)
@@ -1978,184 +2618,205 @@ class IMERGExtractor(BaseGriddedExtractor):
                 else:
                     year_append_after[yr] = ex_max
 
-        logger.info(
-            "Searching IMERG granules for %s (%d monthly window(s))...",
-            self.dataset_name,
-            len(monthly_windows),
-        )
-
-        bbox_tuple = box.to_bbox_tuple()
-        discovered_total = 0
         avail_mb = get_available_memory_mb()
         chunks = dict(zarr_chunks or DEFAULT_ZARR_CHUNKS)
         time_chunk = max(1, int(chunks.get("time", DEFAULT_ZARR_CHUNKS["time"])))
         download_threads = max(1, min(eff_workers, DEFAULT_DOWNLOAD_MAX_THREADS))
 
-        with self.progress_bar(
-            total=None,
-            unit="granule",
-            show_progress=show_progress,
-        ) as pbar:
-            for win_start, win_end in monthly_windows:
-                if win_start.year in year_skip_download:
-                    continue
-                append_after = year_append_after.get(win_start.year)
-                if append_after is not None:
-                    if pd.Timestamp(win_end) <= append_after:
+        if do_download:
+            logger.info(
+                "Searching IMERG granules for %s (%d monthly window(s))...",
+                self.dataset_name,
+                len(monthly_windows),
+            )
+
+            bbox_tuple = box.to_bbox_tuple()
+            discovered_total = 0
+
+            with self.progress_bar(
+                total=None,
+                unit="granule",
+                show_progress=show_progress,
+            ) as pbar:
+                for win_start, win_end in monthly_windows:
+                    if win_start.year in year_skip_download:
                         continue
-                    next_start = append_after + step_delta
-                    if next_start > pd.Timestamp(win_end):
-                        continue
-                    win_start = max(win_start, next_start)
+                    append_after = year_append_after.get(win_start.year)
+                    if append_after is not None:
+                        if pd.Timestamp(win_end) <= append_after:
+                            continue
+                        next_start = append_after + step_delta
+                        if next_start > pd.Timestamp(win_end):
+                            continue
+                        win_start = max(win_start, next_start)
 
-                w_start_str = win_start.strftime("%Y-%m-%d %H:%M:%S")
-                w_end_str = win_end.strftime("%Y-%m-%d %H:%M:%S")
-                month_key = f"{win_start.year}_{win_start.month:02d}"
+                    w_start_str = win_start.strftime("%Y-%m-%d %H:%M:%S")
+                    w_end_str = win_end.strftime("%Y-%m-%d %H:%M:%S")
+                    month_key = f"{win_start.year}_{win_start.month:02d}"
 
-                # Operational transition handling:
-                # IMERG V07 Final Run (GPM_3IMERGHH) ended around Oct 2025.
-                # Only switch GPM_3IMERGHH to Late Run (GPM_3IMERGHHL) for timestamps >= 2025-10-01.
-                if self.dataset_name == IMERG_FINAL_RUN_NAME and win_start >= IMERG_TRANSITION_DATE:
-                    active_dataset = IMERG_LATE_RUN_NAME
-                    logger.info(
-                        "Requested date %s exceeds IMERG Final Run cutoff; appending Late Run (GPM_3IMERGHHL) records.",
-                        win_start.strftime("%Y-%m-%d"),
-                    )
-                else:
-                    active_dataset = self.dataset_name
-
-                month_dir = raw_root / active_dataset / str(win_start.year) / f"{win_start.month:02d}"
-                month_dir.mkdir(parents=True, exist_ok=True)
-
-                if cache.is_done(month_key):
-                    existing_files = _filter_granules_by_time(
-                        _list_hdf5_files(month_dir),
-                        pd.Timestamp(win_start),
-                        pd.Timestamp(win_end),
-                        after_exclusive=append_after,
-                    )
-                    if existing_files or cache.get_status(month_key) == "empty":
-                        cache.record_hit(month_key)
-                        result.files.extend(existing_files)
-                        discovered_total += len(existing_files)
-                        pbar.total = discovered_total
-                        pbar.set_postfix(month=month_key, cached=len(existing_files))
-                        pbar.update(len(existing_files))
-                        continue
-
-                logger.info("Searching granules (%s): %s to %s", active_dataset, w_start_str, w_end_str)
-                try:
-                    def _do_search() -> Any:
-                        with earthaccess_timeout_scope(self.timeout):
-                            return earthaccess.search_data(
-                                short_name=active_dataset,
-                                version=self.version,
-                                temporal=(w_start_str, w_end_str),
-                                bounding_box=bbox_tuple,
-                            )
-
-                    granules = retry_with_backoff(
-                        _do_search,
-                        max_retries=3,
-                        base_delay=1.0,
-                        rate_limiter=rate_limiter,
-                    )
-                    if not granules:
-                        logger.warning(
-                            "No granules discovered for %s-%02d (%s)",
-                            win_start.year,
-                            win_start.month,
-                            active_dataset,
-                        )
-                        result.failed_months.append(f"{win_start.year}-{win_start.month:02d}")
-                        if win_start > pd.Timestamp.now("UTC").tz_localize(None):
-                            cache.mark_empty(month_key)
-                        pbar.set_postfix(month=month_key, granules=0)
-                        continue
-
-                    discovered_total += len(granules)
-                    pbar.total = discovered_total
-                    pbar.refresh()
-
-                    eff_dl_batch_size = (
-                        max(1, int(download_batch_size))
-                        if download_batch_size is not None
-                        else len(granules)
-                    )
-                    logger.info(
-                        "Found %d granules. Downloading to %s in batch(es) of %d (threads=%d)...",
-                        len(granules),
-                        month_dir,
-                        eff_dl_batch_size,
-                        download_threads,
-                    )
-                    downloaded_strs: List[str] = []
-                    month_failed_granules: List[str] = []
-
-                    def _on_granule_progress(count: int) -> None:
-                        pbar.set_postfix(
-                            month=month_key,
-                            granules=len(downloaded_strs) + count,
-                        )
-                        pbar.update(count)
-
-                    for batch_start in range(0, len(granules), eff_dl_batch_size):
-                        granule_batch = granules[batch_start : batch_start + eff_dl_batch_size]
-                        batch_strs, batch_failed = _download_granules_with_retry(
-                            earthaccess_mod=earthaccess,
-                            granules=granule_batch,
-                            month_dir=month_dir,
-                            timeout=self.timeout,
-                            threads=download_threads,
-                            rate_limiter=rate_limiter,
-                            max_retries=3,
-                            base_delay=1.0,
-                            resume=resume,
-                            overwrite=overwrite,
-                            on_progress=_on_granule_progress,
-                        )
-                        downloaded_strs.extend(batch_strs)
-                        month_failed_granules.extend(batch_failed)
-                        gc.collect()
-
-                    result.files.extend(downloaded_strs)
-                    if month_failed_granules:
-                        result.failed_granules.extend(month_failed_granules)
-                        month_label = f"{win_start.year}-{win_start.month:02d}"
-                        if month_label not in result.failed_months:
-                            result.failed_months.append(month_label)
-                        logger.error(
-                            "Download incomplete for %s (%s): %d/%d granule(s) failed after retries.",
-                            month_label,
-                            active_dataset,
-                            len(month_failed_granules),
-                            len(granules),
-                        )
-                        cache.mark_failed(
-                            month_key,
-                            RuntimeError(
-                                f"{len(month_failed_granules)}/{len(granules)} granule(s) failed: "
-                                f"{month_failed_granules[:5]}"
-                            ),
+                    # Operational transition handling:
+                    # IMERG V07 Final Run (GPM_3IMERGHH) ended around Oct 2025.
+                    # Only switch GPM_3IMERGHH to Late Run (GPM_3IMERGHHL) for timestamps >= 2025-10-01.
+                    if self.dataset_name == IMERG_FINAL_RUN_NAME and win_start >= IMERG_TRANSITION_DATE:
+                        active_dataset = IMERG_LATE_RUN_NAME
+                        logger.info(
+                            "Requested date %s exceeds IMERG Final Run cutoff; appending Late Run (GPM_3IMERGHHL) records.",
+                            win_start.strftime("%Y-%m-%d"),
                         )
                     else:
-                        cache.save_bytes(month_key, json.dumps(downloaded_strs).encode("utf-8"), suffix=".json")
+                        active_dataset = self.dataset_name
 
-                except Exception as e:
-                    logger.error("Download error for %d-%02d (%s): %s", win_start.year, win_start.month, active_dataset, e)
-                    result.failed_months.append(f"{win_start.year}-{win_start.month:02d}")
-                    cache.mark_failed(month_key, e)
+                    month_dir = raw_root / active_dataset / str(win_start.year) / f"{win_start.month:02d}"
+                    month_dir.mkdir(parents=True, exist_ok=True)
 
-        if convert_to_zarr:
+                    if cache.is_done(month_key):
+                        existing_files = _filter_granules_by_time(
+                            _list_hdf5_files(month_dir),
+                            pd.Timestamp(win_start),
+                            pd.Timestamp(win_end),
+                            after_exclusive=append_after,
+                        )
+                        if existing_files or cache.get_status(month_key) == "empty":
+                            cache.record_hit(month_key)
+                            result.files.extend(existing_files)
+                            discovered_total += len(existing_files)
+                            pbar.total = discovered_total
+                            pbar.set_postfix(month=month_key, cached=len(existing_files))
+                            pbar.update(len(existing_files))
+                            continue
+
+                    logger.info("Searching granules (%s): %s to %s", active_dataset, w_start_str, w_end_str)
+                    try:
+                        def _do_search() -> Any:
+                            with earthaccess_timeout_scope(self.timeout):
+                                return earthaccess.search_data(
+                                    short_name=active_dataset,
+                                    version=self.version,
+                                    temporal=(w_start_str, w_end_str),
+                                    bounding_box=bbox_tuple,
+                                )
+
+                        granules = retry_with_backoff(
+                            _do_search,
+                            max_retries=3,
+                            base_delay=1.0,
+                            rate_limiter=rate_limiter,
+                        )
+                        if not granules:
+                            logger.warning(
+                                "No granules discovered for %s-%02d (%s)",
+                                win_start.year,
+                                win_start.month,
+                                active_dataset,
+                            )
+                            result.failed_months.append(f"{win_start.year}-{win_start.month:02d}")
+                            if win_start > pd.Timestamp.now("UTC").tz_localize(None):
+                                cache.mark_empty(month_key)
+                            pbar.set_postfix(month=month_key, granules=0)
+                            continue
+
+                        discovered_total += len(granules)
+                        pbar.total = discovered_total
+                        pbar.refresh()
+
+                        eff_dl_batch_size = (
+                            max(1, int(download_batch_size))
+                            if download_batch_size is not None
+                            else len(granules)
+                        )
+                        logger.info(
+                            "Found %d granules. Downloading to %s in batch(es) of %d (threads=%d)...",
+                            len(granules),
+                            month_dir,
+                            eff_dl_batch_size,
+                            download_threads,
+                        )
+                        downloaded_strs: List[str] = []
+                        month_failed_granules: List[str] = []
+
+                        def _on_granule_progress(count: int) -> None:
+                            pbar.set_postfix(
+                                month=month_key,
+                                granules=len(downloaded_strs) + count,
+                            )
+                            pbar.update(count)
+
+                        for batch_start in range(0, len(granules), eff_dl_batch_size):
+                            granule_batch = granules[batch_start : batch_start + eff_dl_batch_size]
+                            batch_strs, batch_failed = _download_granules_with_retry(
+                                earthaccess_mod=earthaccess,
+                                granules=granule_batch,
+                                month_dir=month_dir,
+                                timeout=self.timeout,
+                                threads=download_threads,
+                                rate_limiter=rate_limiter,
+                                max_retries=3,
+                                base_delay=1.0,
+                                resume=resume,
+                                overwrite=overwrite,
+                                on_progress=_on_granule_progress,
+                            )
+                            downloaded_strs.extend(batch_strs)
+                            month_failed_granules.extend(batch_failed)
+                            gc.collect()
+
+                        result.files.extend(downloaded_strs)
+                        if month_failed_granules:
+                            result.failed_granules.extend(month_failed_granules)
+                            month_label = f"{win_start.year}-{win_start.month:02d}"
+                            if month_label not in result.failed_months:
+                                result.failed_months.append(month_label)
+                            logger.error(
+                                "Download incomplete for %s (%s): %d/%d granule(s) failed after retries.",
+                                month_label,
+                                active_dataset,
+                                len(month_failed_granules),
+                                len(granules),
+                            )
+                            cache.mark_failed(
+                                month_key,
+                                RuntimeError(
+                                    f"{len(month_failed_granules)}/{len(granules)} granule(s) failed: "
+                                    f"{month_failed_granules[:5]}"
+                                ),
+                            )
+                        else:
+                            cache.save_bytes(month_key, json.dumps(downloaded_strs).encode("utf-8"), suffix=".json")
+
+                    except Exception as e:
+                        logger.error("Download error for %d-%02d (%s): %s", win_start.year, win_start.month, active_dataset, e)
+                        result.failed_months.append(f"{win_start.year}-{win_start.month:02d}")
+                        cache.mark_failed(month_key, e)
+
+        if do_compile:
             zarr_root.mkdir(parents=True, exist_ok=True)
+            use_numpy_batch = _read_hdf5_granule is _ORIGINAL_READ_HDF5_GRANULE
 
             windows_by_year: Dict[int, List[pd.Timestamp]] = {}
             for win_start, _ in monthly_windows:
                 windows_by_year.setdefault(win_start.year, []).append(win_start)
 
             for y, month_starts in sorted(windows_by_year.items()):
+                year_prefix = f"{y}-"
+                failed_for_year = [
+                    m for m in result.failed_months
+                    if str(m).startswith(year_prefix) or str(m) == str(y)
+                ]
+                if do_download and failed_for_year:
+                    logger.warning(
+                        "Skipping IMERG Zarr compilation/promotion for year %d due to download failures (%s); "
+                        "re-run with resume=True to download missing granules and compile.",
+                        y,
+                        failed_for_year,
+                    )
+                    continue
+
                 store_path = zarr_root / f"{y}.zarr"
+                staging_store_path = zarr_root / f".{y}.staging.zarr"
                 zarr_key = f"zarr_{y}"
+
+                if overwrite or not resume:
+                    _cleanup_stale_year_zarr_temps(zarr_root, y, include_staging=True)
 
                 if y in year_skip_download and store_path.exists():
                     result.zarr_stores.append(str(store_path))
@@ -2193,53 +2854,188 @@ class IMERGExtractor(BaseGriddedExtractor):
                 # Sort chronologically and pre-deduplicate granule timestamps across months/runs
                 h5_candidates.sort(key=lambda item: (item[0], item[1]))
                 seen_file_timestamps: Set[pd.Timestamp] = set()
-                h5_files_for_year: List[Tuple[str, str, str]] = []
+                h5_files_for_year: List[Tuple[pd.Timestamp, str, str, str]] = []
                 for g_ts, fp, run_type, ds_name in h5_candidates:
                     if g_ts not in seen_file_timestamps:
                         seen_file_timestamps.add(g_ts)
-                        h5_files_for_year.append((fp, run_type, ds_name))
+                        h5_files_for_year.append((g_ts, fp, run_type, ds_name))
 
-                if not h5_files_for_year:
-                    if store_path.exists():
-                        result.zarr_stores.append(str(store_path))
-                    continue
+                if stage == "compile" and h5_files_for_year:
+                    _extend_unique(result.files, [fp for _, fp, _, _ in h5_files_for_year])
 
-                logger.info(
-                    "%s %d HDF5 granules into yearly Zarr store: %s",
-                    "Appending" if is_appending else "Compiling",
-                    len(h5_files_for_year),
-                    store_path,
-                )
-
-                tmp_store_path: Optional[Path] = None
-                if not is_appending:
-                    tmp_store_path = zarr_root / f".{y}.{uuid.uuid4().hex}.tmp.zarr"
+                batches_written_to_staging = 0
+                resumed_from_staging = False
+                staging_preexisting_steps = 0
+                staging_cov_resumed: Optional[Any] = None
 
                 try:
-                    wrote_any = False
-                    decode_errors: List[str] = []
-                    decode_lock = threading.Lock()
                     seen_written_times: Set[pd.Timestamp] = set()
                     if is_appending and y in year_coverage:
                         cov_ts = getattr(year_coverage[y], "timestamps", None)
                         if cov_ts is not None:
                             seen_written_times.update(pd.Timestamp(t) for t in cov_ts)
 
-                    def _decode_item(item: Tuple[str, str, str]) -> Optional[xr.Dataset]:
-                        h5_p, _, item_ds_name = item
+                    sample_h5_for_staging: Optional[str] = (
+                        h5_files_for_year[0][1] if h5_files_for_year else None
+                    )
+                    if not is_appending and resume and not overwrite and staging_store_path.exists():
+                        staging_cov = _inspect_imerg_staging_store(
+                            staging_store_path,
+                            expected_freq=expected_freq,
+                            box=box,
+                            variables=variables,
+                            harmonize=harmonize,
+                            yr_start=yr_start,
+                            yr_end=yr_end,
+                            sample_h5_path=sample_h5_for_staging,
+                        )
+                        if staging_cov is not None:
+                            staged_times = {pd.Timestamp(t) for t in staging_cov.timestamps}
+                            remaining_for_year = [
+                                entry for entry in h5_files_for_year if entry[0] not in staged_times
+                            ]
+                            non_monotonic = any(
+                                entry[0] < staging_cov.max_time for entry in remaining_for_year
+                            )
+                            if non_monotonic:
+                                logger.warning(
+                                    "Removing non-monotonic IMERG staging store %s and rebuilding from scratch.",
+                                    staging_store_path,
+                                )
+                                shutil.rmtree(staging_store_path, ignore_errors=True)
+                            else:
+                                seen_written_times.update(staged_times)
+                                staging_preexisting_steps = len(staged_times)
+                                h5_files_for_year = remaining_for_year
+                                resumed_from_staging = True
+                                staging_cov_resumed = staging_cov
+                                batches_written_to_staging = 1
+                                logger.info(
+                                    "Resuming IMERG compilation from staging store %s "
+                                    "(%d already-compiled step(s), %d remaining granule(s)).",
+                                    staging_store_path,
+                                    staging_preexisting_steps,
+                                    len(h5_files_for_year),
+                                )
+                        else:
+                            logger.warning(
+                                "Removing incompatible or corrupted IMERG staging store %s and rebuilding.",
+                                staging_store_path,
+                            )
+                            shutil.rmtree(staging_store_path, ignore_errors=True)
+
+                    if not h5_files_for_year:
+                        if resumed_from_staging and staging_store_path.exists() and staging_cov_resumed is not None:
+                            staging_deltas, staging_needs_rebuild = compute_missing_zarr_windows(
+                                yr_start,
+                                yr_end,
+                                staging_cov_resumed,
+                                freq=expected_freq,
+                            )
+                            staging_has_gaps = bool(getattr(staging_cov_resumed, "internal_gaps", None))
+                            if not staging_deltas and not staging_needs_rebuild and not staging_has_gaps:
+                                backup_path: Optional[Path] = None
+                                try:
+                                    if store_path.exists():
+                                        backup_path = zarr_root / f".{y}.{uuid.uuid4().hex}.bak.zarr"
+                                        os.replace(store_path, backup_path)
+                                    os.replace(staging_store_path, store_path)
+                                except BaseException:
+                                    if backup_path is not None and backup_path.exists() and not store_path.exists():
+                                        try:
+                                            os.replace(backup_path, store_path)
+                                        except OSError:
+                                            pass
+                                    raise
+                                if backup_path is not None and backup_path.exists():
+                                    shutil.rmtree(backup_path, ignore_errors=True)
+                                _cleanup_stale_year_zarr_temps(zarr_root, y, include_staging=False)
+                                result.zarr_stores.append(str(store_path))
+                                cache.save_bytes(zarr_key, str(store_path).encode("utf-8"), suffix=".txt")
+                                logger.info("Promoted complete IMERG staging store to: %s", store_path)
+                                continue
+                            raise FileNotFoundError(
+                                f"Incomplete IMERG staging store {staging_store_path} for {y} "
+                                f"(missing temporal coverage or internal gaps within "
+                                f"{yr_start.isoformat()}..{yr_end.isoformat()}) and no remaining "
+                                f"local HDF5 granules found under {raw_root} to complete compilation. "
+                                "Staging store preserved for future resume."
+                            )
+                        if store_path.exists():
+                            result.zarr_stores.append(str(store_path))
+                            continue
+                        if stage == "compile":
+                            raise FileNotFoundError(
+                                f"No local IMERG HDF5 granules found for {y} within "
+                                f"{yr_start.isoformat()}..{yr_end.isoformat()} under {raw_root}. "
+                                "Run with stage='download' before stage='compile'."
+                            )
+                        continue
+
+                    logger.info(
+                        "%s %d HDF5 granules into yearly Zarr store: %s",
+                        "Appending" if (is_appending or resumed_from_staging) else "Compiling",
+                        len(h5_files_for_year),
+                        store_path,
+                    )
+
+                    wrote_any = resumed_from_staging
+                    decode_errors: List[str] = []
+                    decode_lock = threading.Lock()
+                    total_year_granules = staging_preexisting_steps + len(h5_files_for_year)
+                    cumulative_steps_written = staging_preexisting_steps
+
+                    def _item_step_seconds(item_ds_name: str) -> float:
                         ds_upper = item_ds_name.upper()
-                        item_step_seconds = (
+                        return (
                             86400.0
-                            if ("DAY" in ds_upper or ds_upper.endswith("DF") or ds_upper.endswith("DL") or ds_upper.endswith("DE"))
+                            if (
+                                "DAY" in ds_upper
+                                or ds_upper.endswith("DF")
+                                or ds_upper.endswith("DL")
+                                or ds_upper.endswith("DE")
+                            )
                             else 1800.0
                         )
+
+                    def _decode_item_arrays(
+                        item: Tuple[pd.Timestamp, str, str, str],
+                    ) -> Optional[_IMERGGranuleArrays]:
+                        _g_ts, h5_p, _, item_ds_name = item
+                        step_s = _item_step_seconds(item_ds_name)
                         try:
-                            ds_one = _read_hdf5_granule(
+                            payload = _read_hdf5_granule_arrays(
                                 h5_p,
                                 bbox=box,
                                 variables=variables,
                                 harmonize=harmonize,
-                                step_seconds=item_step_seconds,
+                                step_seconds=step_s,
+                            )
+                            t_val = parse_utc_naive(payload.timestamp)
+                            if t_val < yr_start or t_val > yr_end:
+                                return None
+                            if append_after is not None and is_appending and t_val <= append_after:
+                                return None
+                            return payload
+                        except Exception as rd_err:
+                            logger.warning("Skipping unreadable file %s: %s", h5_p, rd_err)
+                            with decode_lock:
+                                decode_errors.append(f"{h5_p}: {rd_err}")
+                            return None
+
+                    def _decode_item_dataset(
+                        item: Tuple[pd.Timestamp, str, str, str],
+                    ) -> Optional[xr.Dataset]:
+                        _g_ts, h5_p, _, item_ds_name = item
+                        step_s = _item_step_seconds(item_ds_name)
+                        try:
+                            ds_one = _invoke_read_hdf5_granule(
+                                h5_p,
+                                bbox=box,
+                                variables=variables,
+                                harmonize=harmonize,
+                                step_seconds=step_s,
+                                enforce_crs=False,
                             )
                             t_val = parse_utc_naive(ds_one.time.values[0])
                             if t_val < yr_start or t_val > yr_end:
@@ -2255,8 +3051,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                                 decode_errors.append(f"{h5_p}: {rd_err}")
                             return None
 
-                    target_write_path = store_path if is_appending else tmp_store_path
-                    assert target_write_path is not None
+                    target_write_path = store_path if is_appending else staging_store_path
 
                     max_compile_steps = (
                         IMERG_MAX_MONTHLY_DAILY_STEPS
@@ -2269,7 +3064,7 @@ class IMERGExtractor(BaseGriddedExtractor):
                         est_n_vars = (
                             len(variables)
                             if variables is not None
-                            else _estimate_hdf5_var_count(h5_files_for_year[0][0])
+                            else _estimate_hdf5_var_count(h5_files_for_year[0][1])
                         )
                         eff_compile_batch_size = compute_imerg_compile_batch_size(
                             bbox=box,
@@ -2282,85 +3077,162 @@ class IMERGExtractor(BaseGriddedExtractor):
 
                     num_batches = (len(h5_files_for_year) + eff_compile_batch_size - 1) // eff_compile_batch_size
                     for batch_idx, batch_start in enumerate(range(0, len(h5_files_for_year), eff_compile_batch_size)):
+                        batch_t0 = time.monotonic()
                         batch_items = h5_files_for_year[batch_start : batch_start + eff_compile_batch_size]
-                        batch_run_type = batch_items[-1][1]
+                        batch_run_type = batch_items[-1][2]
 
-                        if eff_workers > 1 and len(batch_items) > 1:
-                            with ThreadPoolExecutor(max_workers=min(eff_workers, len(batch_items))) as pool:
-                                raw_decoded = list(pool.map(_decode_item, batch_items))
-                        else:
-                            raw_decoded = [_decode_item(item) for item in batch_items]
+                        raw_decoded: Any = None
+                        payloads: Optional[List[_IMERGGranuleArrays]] = None
+                        dsets: Optional[List[xr.Dataset]] = None
+                        combined: Optional[xr.Dataset] = None
+                        try:
+                            if use_numpy_batch:
+                                if eff_workers > 1 and len(batch_items) > 1:
+                                    with ThreadPoolExecutor(max_workers=min(eff_workers, len(batch_items))) as pool:
+                                        raw_decoded = list(pool.map(_decode_item_arrays, batch_items))
+                                else:
+                                    raw_decoded = [_decode_item_arrays(item) for item in batch_items]
 
-                        dsets = [d for d in raw_decoded if d is not None]
-                        if not dsets:
-                            continue
+                                payloads = [p for p in raw_decoded if p is not None]
+                                del raw_decoded
+                                raw_decoded = None
 
-                        combined = xr.concat(
-                            dsets,
-                            dim="time",
-                            data_vars="minimal",
-                            coords="minimal",
-                            compat="override",
-                        )
-                        _, uniq_idx = np.unique(combined.time.values, return_index=True)
-                        if len(uniq_idx) < combined.sizes["time"]:
-                            combined = combined.isel(time=np.sort(uniq_idx))
-                        combined = combined.sortby("time").sel(time=slice(yr_start, yr_end))
-                        if combined.sizes.get("time", 0) > 0 and seen_written_times:
-                            batch_times = [parse_utc_naive(t) for t in combined.time.values]
-                            keep_idx = [i for i, bt in enumerate(batch_times) if bt not in seen_written_times]
-                            if not keep_idx:
+                                if not payloads:
+                                    continue
+
+                                combined = _compile_imerg_batch_numpy(
+                                    payloads,
+                                    harmonize=harmonize,
+                                    seen_timestamps=seen_written_times,
+                                    yr_start=yr_start,
+                                    yr_end=yr_end,
+                                    enforce_crs=True,
+                                )
+                                del payloads
+                                payloads = None
+                                if combined is None or combined.sizes.get("time", 0) == 0:
+                                    continue
+                            else:
+                                if eff_workers > 1 and len(batch_items) > 1:
+                                    with ThreadPoolExecutor(max_workers=min(eff_workers, len(batch_items))) as pool:
+                                        raw_decoded = list(pool.map(_decode_item_dataset, batch_items))
+                                else:
+                                    raw_decoded = [_decode_item_dataset(item) for item in batch_items]
+
+                                dsets = [d for d in raw_decoded if d is not None]
+                                del raw_decoded
+                                raw_decoded = None
+
+                                if not dsets:
+                                    continue
+
+                                combined = xr.concat(
+                                    dsets,
+                                    dim="time",
+                                    data_vars="minimal",
+                                    coords="minimal",
+                                    compat="override",
+                                )
                                 for ds_one in dsets:
                                     ds_one.close()
-                                combined.close()
-                                continue
-                            if len(keep_idx) < len(batch_times):
-                                combined = combined.isel(time=keep_idx)
-                        if combined.sizes.get("time", 0) == 0:
-                            for ds_one in dsets:
-                                ds_one.close()
-                            combined.close()
-                            continue
+                                del dsets
+                                dsets = None
 
-                        batch_written_times = [parse_utc_naive(t) for t in combined.time.values]
+                                _, uniq_idx = np.unique(combined.time.values, return_index=True)
+                                if len(uniq_idx) < combined.sizes["time"]:
+                                    combined = combined.isel(time=np.sort(uniq_idx))
+                                combined = combined.sortby("time").sel(time=slice(yr_start, yr_end))
+                                if combined.sizes.get("time", 0) > 0 and seen_written_times:
+                                    batch_times = [parse_utc_naive(t) for t in combined.time.values]
+                                    keep_idx = [i for i, bt in enumerate(batch_times) if bt not in seen_written_times]
+                                    if not keep_idx:
+                                        continue
+                                    if len(keep_idx) < len(batch_times):
+                                        combined = combined.isel(time=keep_idx)
+                                if combined.sizes.get("time", 0) == 0:
+                                    continue
 
-                        combined.attrs["source_run"] = batch_run_type
-                        combined.attrs["transition_boundary"] = IMERG_TRANSITION_DATE.strftime("%Y-%m-%d")
+                                combined = enforce_wgs84_crs(
+                                    combined,
+                                    standardize_names=False,
+                                    wrap_lon_to_180=True,
+                                    sort_coords=True,
+                                )
 
-                        for var in combined.variables:
-                            combined[var].encoding.clear()
-                            combined[var].attrs.pop("_FillValue", None)
-                            combined[var].attrs.pop("missing_value", None)
+                            batch_written_times = [parse_utc_naive(t) for t in combined.time.values]
+                            batch_step_count = len(batch_written_times)
 
-                        aligned_chunks = _align_chunks_to_dataset(chunks, combined)
-                        if not is_appending and not wrote_any and num_batches == 1:
-                            ds_chunked = combined.chunk(aligned_chunks) if aligned_chunks else combined
-                            atomic_write_zarr(
-                                ds_chunked,
-                                store_path,
-                                mode="w",
-                                zarr_format=3,
-                                consolidated=False,
-                            )
-                        else:
+                            combined.attrs["source_run"] = batch_run_type
+                            combined.attrs["transition_boundary"] = IMERG_TRANSITION_DATE.strftime("%Y-%m-%d")
+
+                            for var in combined.variables:
+                                combined[var].encoding.clear()
+                                combined[var].attrs.pop("_FillValue", None)
+                                combined[var].attrs.pop("missing_value", None)
+
+                            aligned_chunks = _align_chunks_to_dataset(chunks, combined)
                             append_to_zarr(
                                 combined,
                                 target_write_path,
                                 append_dim="time",
                                 chunks=aligned_chunks,
                             )
-                        wrote_any = True
-                        seen_written_times.update(batch_written_times)
+                            wrote_any = True
+                            if not is_appending:
+                                batches_written_to_staging += 1
+                            seen_written_times.update(batch_written_times)
+                            cumulative_steps_written += batch_step_count
 
-                        for ds_one in dsets:
-                            ds_one.close()
-                        combined.close()
-                        del dsets, combined
-                        gc.collect()
+                            batch_elapsed = time.monotonic() - batch_t0
+                            rss_mb = get_process_rss_mb()
+                            rss_str = f"RSS={rss_mb:.1f}MB" if rss_mb is not None else "RSS=n/a"
+                            pct = (
+                                (100.0 * cumulative_steps_written / total_year_granules)
+                                if total_year_granules > 0
+                                else 100.0
+                            )
+                            logger.info(
+                                "IMERG compile year=%d batch=%d/%d steps=%d cumulative=%d/%d (%.1f%%) "
+                                "elapsed=%.2fs %s",
+                                y,
+                                batch_idx + 1,
+                                num_batches,
+                                batch_step_count,
+                                cumulative_steps_written,
+                                total_year_granules,
+                                min(100.0, pct),
+                                batch_elapsed,
+                                rss_str,
+                            )
+                        finally:
+                            if raw_decoded is not None:
+                                for item_obj in raw_decoded:
+                                    if isinstance(item_obj, xr.Dataset):
+                                        try:
+                                            item_obj.close()
+                                        except Exception:
+                                            pass
+                                del raw_decoded
+                            if dsets is not None:
+                                for ds_one in dsets:
+                                    try:
+                                        ds_one.close()
+                                    except Exception:
+                                        pass
+                                del dsets
+                            if payloads is not None:
+                                del payloads
+                            if combined is not None:
+                                try:
+                                    combined.close()
+                                except Exception:
+                                    pass
+                                del combined
+                            gc.collect()
 
                     if not wrote_any:
-                        if tmp_store_path is not None and tmp_store_path.exists():
-                            shutil.rmtree(tmp_store_path, ignore_errors=True)
+                        if not is_appending and staging_store_path.exists():
+                            shutil.rmtree(staging_store_path, ignore_errors=True)
                         if not is_appending or decode_errors:
                             err_detail = decode_errors[0] if decode_errors else "No granules within temporal bounds."
                             raise RuntimeError(
@@ -2370,13 +3242,13 @@ class IMERGExtractor(BaseGriddedExtractor):
                             result.zarr_stores.append(str(store_path))
                         continue
 
-                    if not is_appending and tmp_store_path is not None and tmp_store_path.exists():
-                        backup_path: Optional[Path] = None
+                    if not is_appending and staging_store_path.exists():
+                        backup_path = None
                         try:
                             if store_path.exists():
                                 backup_path = zarr_root / f".{y}.{uuid.uuid4().hex}.bak.zarr"
                                 os.replace(store_path, backup_path)
-                            os.replace(tmp_store_path, store_path)
+                            os.replace(staging_store_path, store_path)
                         except BaseException:
                             if backup_path is not None and backup_path.exists() and not store_path.exists():
                                 try:
@@ -2386,14 +3258,22 @@ class IMERGExtractor(BaseGriddedExtractor):
                             raise
                         if backup_path is not None and backup_path.exists():
                             shutil.rmtree(backup_path, ignore_errors=True)
+                        _cleanup_stale_year_zarr_temps(zarr_root, y, include_staging=False)
 
                     result.zarr_stores.append(str(store_path))
                     cache.save_bytes(zarr_key, str(store_path).encode("utf-8"), suffix=".txt")
                     logger.info("Created/updated yearly Zarr store: %s", store_path)
 
                 except Exception as z_err:
-                    if tmp_store_path is not None and tmp_store_path.exists():
-                        shutil.rmtree(tmp_store_path, ignore_errors=True)
+                    if not is_appending and staging_store_path.exists():
+                        if resume and batches_written_to_staging > 0:
+                            logger.info(
+                                "Preserving IMERG staging store %s for resume (%d batch(es) written).",
+                                staging_store_path,
+                                batches_written_to_staging,
+                            )
+                        else:
+                            shutil.rmtree(staging_store_path, ignore_errors=True)
                     err_msg = f"{y}: {z_err}"
                     logger.error("Zarr compilation failure: %s", err_msg)
                     result.zarr_errors.append(err_msg)

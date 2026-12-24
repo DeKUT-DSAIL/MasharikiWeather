@@ -15,7 +15,7 @@ import sys
 import warnings
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
 
 import pandas as pd
 import xarray as xr
@@ -510,6 +510,8 @@ def extract_gridded(
     keep_cache: bool = False,
     dry_run: bool = False,
     concurrent_years: int = 1,
+    stage: Literal["all", "download", "compile"] = "all",
+    checkpoint_days: Optional[int] = 30,
     **kwargs: Any,
 ) -> Union[xr.Dataset, Path, List[Path], ExtractionEstimate]:
     """
@@ -520,11 +522,20 @@ def extract_gridded(
         concurrent_years: Number of calendar years to extract concurrently for
             multi-year IMERG requests (default ``1``; capped internally by
             ``DEFAULT_MAX_CONCURRENT_YEARS``).
+        stage: Execution stage for IMERG extraction: ``'all'`` (download and compile),
+            ``'download'`` (download HDF5 granules only), or ``'compile'`` (compile
+            existing HDF5 granules to Zarr). Ignored for non-IMERG sources.
+        checkpoint_days: Chunk-aligned checkpoint window size in whole days for
+            ERA5 Google ARCO and CDS ARCO Zarr writes (default ``30``; ``None``
+            disables checkpointing). Ignored for non-ERA5 sources.
 
     Returns:
         ``xr.Dataset`` if ``save_zarr=False``, ``Path`` (or ``List[Path]`` for multi-year
         stores) if ``save_zarr=True``, or ``ExtractionEstimate`` if ``dry_run=True``.
     """
+    if stage not in ("all", "download", "compile"):
+        raise ValueError(f"stage must be one of 'all', 'download', or 'compile', received: {stage!r}")
+
     s_box: SpatialBoundingBox = AFRICA_BBOX
     if bbox is not None:
         parsed = parse_spatial_bbox(bbox)
@@ -612,6 +623,11 @@ def extract_gridded(
             **init_kwargs,
         )
         extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
+        extract_checkpoint = _filter_supported_kwargs(
+            extractor.extract,
+            {"checkpoint_days": checkpoint_days},
+            include_var_keyword=True,
+        )
         extract_kwargs = _filter_supported_kwargs(
             extractor.extract,
             kwargs,
@@ -634,6 +650,8 @@ def extract_gridded(
                 "cds_key",
                 "cds_url",
                 "cds_arco_url",
+                "checkpoint_days",
+                "stage",
             },
         )
         res = extractor.extract(
@@ -655,6 +673,7 @@ def extract_gridded(
             cds_key=cds_key,
             cds_url=cds_url,
             cds_arco_url=cds_arco_url,
+            **extract_checkpoint,
             **extract_resilience,
             **extract_kwargs,
         )
@@ -677,6 +696,11 @@ def extract_gridded(
             **init_kwargs,
         )
         extract_resilience = _filter_supported_kwargs(extractor.extract, resilience_kwargs)
+        extract_stage = _filter_supported_kwargs(
+            extractor.extract,
+            {"stage": stage},
+            include_var_keyword=True,
+        )
         extract_kwargs = _filter_supported_kwargs(
             extractor.extract,
             kwargs,
@@ -689,6 +713,8 @@ def extract_gridded(
                 "username",
                 "password",
                 "concurrent_years",
+                "stage",
+                "checkpoint_days",
             },
         )
         res = extractor.extract(
@@ -700,6 +726,7 @@ def extract_gridded(
             username=username,
             password=password,
             concurrent_years=concurrent_years,
+            **extract_stage,
             **extract_resilience,
             **extract_kwargs,
         )
@@ -718,6 +745,8 @@ def extract_gridded(
                 return [Path(p) for p in stores]
             if len(stores) == 1:
                 return Path(stores[0])
+            if stage == "download":
+                return Path(getattr(res, "raw_dir", None) or getattr(res, "zarr_dir", None) or out_dir)
             return Path(res.zarr_dir or out_dir)
         return res.open(variables=variables)
 

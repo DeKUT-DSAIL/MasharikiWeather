@@ -207,6 +207,8 @@ def test_default_data_format_netcdf4_and_optional_guards(
 
     # 7. psutil optional guard in resilience.get_available_memory_mb
     monkeypatch.setitem(sys.modules, "psutil", None)
+    monkeypatch.setattr(resilience, "_get_cgroup_available_memory_mb", lambda: None)
+    monkeypatch.setattr(resilience, "_get_slurm_available_memory_mb", lambda: None)
     orig_is_file = Path.is_file
 
     def _fake_is_file(self: Path) -> bool:
