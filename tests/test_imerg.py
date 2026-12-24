@@ -336,8 +336,8 @@ def test_imerg_submonth_clipping_in_open_and_zarr(tmp_path: Path) -> None:
 
 
 def test_imerg_resume_bbox_tolerance_and_coord_order(tmp_path: Path) -> None:
-    """Verify tightened 0.04 deg resume bbox tolerance, descending/0-360 coord normalization, and CRS."""
-    assert IMERG_RESUME_BBOX_TOLERANCE_DEG == pytest.approx(0.04)
+    """Verify 0.06 deg resume bbox tolerance, descending/0-360 coord normalization, and CRS."""
+    assert IMERG_RESUME_BBOX_TOLERANCE_DEG == pytest.approx(0.06)
 
     # Descending latitudes and [0, 360) longitudes crossing prime meridian (West Africa)
     lat_desc = np.array([15.0, 10.0, 5.0, 0.0, -5.0], dtype=np.float64)
@@ -367,7 +367,7 @@ def test_imerg_resume_bbox_tolerance_and_coord_order(tmp_path: Path) -> None:
     ds.close()
 
     # Resume bbox tolerance: store covers [0.0, 1.0] x [36.0, 37.0]
-    # Request [ -0.08, 1.0 ] x [ 36.0, 37.0 ] exceeds 0.04 deg tolerance -> must rebuild (not skip)
+    # Request [-0.08, 1.08] x [36.0, 37.0] exceeds 0.06 deg tolerance -> must rebuild (not skip)
     zarr_dir = tmp_path / "zarr"
     zarr_dir.mkdir(parents=True, exist_ok=True)
     times = pd.date_range("2023-02-01 00:00", periods=48, freq="30min")
@@ -384,7 +384,7 @@ def test_imerg_resume_bbox_tolerance_and_coord_order(tmp_path: Path) -> None:
         mock_login.return_value.authenticated = True
         mock_search.side_effect = lambda **kw: searched_calls.append(kw) or []
 
-        # Within 0.04 deg (0.02 deg wider) -> skipped download!
+        # Within 0.06 deg (0.02 deg wider) -> skipped download!
         ext.extract(
             start_date="2023-02-01",
             end_date="2023-02-01",
@@ -394,7 +394,7 @@ def test_imerg_resume_bbox_tolerance_and_coord_order(tmp_path: Path) -> None:
         )
         assert len(searched_calls) == 0
 
-        # Beyond 0.04 deg (0.08 deg wider) -> triggers rebuild and search!
+        # Beyond 0.06 deg (0.08 deg wider) -> triggers rebuild and search!
         ext.extract(
             start_date="2023-02-01",
             end_date="2023-02-01",
@@ -1218,3 +1218,138 @@ def test_imerg_concurrent_years_invalid_backend_and_subprocess_picklable(tmp_pat
 
     pickled = pickle.dumps(_extract_imerg_year_subprocess)
     assert pickle.loads(pickled) is _extract_imerg_year_subprocess
+
+
+def test_imerg_resume_half_cell_center_bbox_tail_append_no_data_loss(tmp_path: Path) -> None:
+    """Verify 0.1 deg float32 IMERG cell centers resume and tail-append without overwriting prior data."""
+    bbox = SpatialBoundingBox(lat_min=-20.0, lat_max=22.0, lon_min=14.0, lon_max=56.0)
+    # Native 0.1 deg cell centers inside integer bbox edges, stored as float32
+    # (offsets of ~0.050001 to 0.050003 deg from the requested bbox edges).
+    lat_centers = np.array([-19.95, 0.05, 21.95], dtype=np.float32)
+    lon_centers = np.array([14.05, 35.05, 55.95], dtype=np.float32)
+
+    assert abs(float(lat_centers[0]) - bbox.lat_min) > 0.04
+    assert abs(float(lat_centers[-1]) - bbox.lat_max) > 0.04
+    assert abs(float(lon_centers[0]) - bbox.lon_min) > 0.04
+    assert abs(float(lon_centers[-1]) - bbox.lon_max) > 0.04
+
+    zarr_dir = tmp_path / "zarr"
+    zarr_dir.mkdir(parents=True, exist_ok=True)
+    day1_times = pd.date_range("2026-01-01 00:00", periods=48, freq="30min")
+    ds_existing = xr.Dataset(
+        {
+            "precipitation": (
+                ("time", "lat", "lon"),
+                np.ones((len(day1_times), len(lat_centers), len(lon_centers)), dtype=np.float32),
+            )
+        },
+        coords={"time": day1_times, "lat": lat_centers, "lon": lon_centers},
+    )
+    store_path = zarr_dir / "2026.zarr"
+    atomic_write_zarr(ds_existing, store_path)
+
+    day2_times = pd.date_range("2026-01-02 00:00", periods=48, freq="30min")
+    day3_times = pd.date_range("2026-01-03 00:00", periods=3, freq="30min")
+    epoch = pd.Timestamp("1980-01-06 00:00:00")
+
+    def _granule_name(ts: pd.Timestamp) -> str:
+        end_ts = ts + pd.Timedelta(minutes=29, seconds=59)
+        minute_of_day = ts.hour * 60 + ts.minute
+        return (
+            f"3B-HHR-L.MS.MRG.3IMERG.{ts.strftime('%Y%m%d')}-"
+            f"S{ts.strftime('%H%M%S')}-E{end_ts.strftime('%H%M%S')}."
+            f"{minute_of_day:04d}.V07B.HDF5"
+        )
+
+    def _make_search(
+        available_times: pd.DatetimeIndex,
+        recorded_temporals: List[Tuple[str, str]],
+    ) -> Any:
+        def _search(short_name: str, temporal: Tuple[str, str], **kw: Any) -> List[_FakeDataGranule]:
+            recorded_temporals.append(temporal)
+            t_start = pd.Timestamp(temporal[0])
+            t_end = pd.Timestamp(temporal[1])
+            return [
+                _FakeDataGranule(_granule_name(ts))
+                for ts in available_times
+                if t_start <= ts <= t_end
+            ]
+
+        return _search
+
+    def _download(batch: Sequence[_FakeDataGranule], local_path: str, **kw: Any) -> List[str]:
+        out: List[str] = []
+        for g in batch:
+            parts = g.filename.split(".")
+            ymd = parts[4].split("-")[0]
+            hms = parts[4].split("-")[1][1:]
+            ts = pd.Timestamp(f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:8]} {hms[:2]}:{hms[2:4]}:{hms[4:6]}")
+            secs = (ts - epoch).total_seconds()
+            data = np.full((1, len(lon_centers), len(lat_centers)), 2.5, dtype=np.float32)
+            fp = _write_synthetic_imerg_hdf5(
+                Path(local_path) / g.filename,
+                time_value=secs,
+                lat=lat_centers,
+                lon=lon_centers,
+                var_name="precipitation",
+                data=data,
+                lon_first=True,
+            )
+            out.append(str(fp))
+        return out
+
+    ext = IMERGExtractor(output_dir=tmp_path, username="u", password="p")
+
+    # Case A: Full-range request (2026-01-01..2026-01-02) must only query the tail window
+    # starting at 2026-01-02 00:00:00 and append cleanly without rebuilding 2026-01-01.
+    case_a_temporals: List[Tuple[str, str]] = []
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", side_effect=_make_search(day2_times, case_a_temporals)), \
+         patch("earthaccess.download", side_effect=_download):
+        mock_login.return_value.authenticated = True
+        res_a = ext.extract(
+            start_date="2026-01-01",
+            end_date="2026-01-02",
+            bbox=bbox,
+            harmonize=False,
+            resume=True,
+            convert_to_zarr=True,
+            show_progress=False,
+        )
+
+    assert res_a.ok
+    assert len(case_a_temporals) == 1
+    assert pd.Timestamp(case_a_temporals[0][0]) == pd.Timestamp("2026-01-02 00:00:00")
+
+    with xr.open_zarr(store_path, consolidated=False) as ds_a:
+        times_a = pd.DatetimeIndex(ds_a.time.values)
+        expected_a = day1_times.append(day2_times)
+        assert len(times_a) == len(expected_a)
+        assert (times_a == expected_a).all()
+
+    # Case B: Tail-only request (2026-01-03) against existing 2026.zarr must append
+    # and preserve all prior records from 2026-01-01 through 2026-01-02.
+    case_b_temporals: List[Tuple[str, str]] = []
+    with patch("earthaccess.login") as mock_login, \
+         patch("earthaccess.search_data", side_effect=_make_search(day3_times, case_b_temporals)), \
+         patch("earthaccess.download", side_effect=_download):
+        mock_login.return_value.authenticated = True
+        res_b = ext.extract(
+            start_date="2026-01-03",
+            end_date="2026-01-03",
+            bbox=bbox,
+            harmonize=False,
+            resume=True,
+            convert_to_zarr=True,
+            show_progress=False,
+        )
+
+    assert res_b.ok
+    assert len(case_b_temporals) == 1
+    assert pd.Timestamp(case_b_temporals[0][0]) == pd.Timestamp("2026-01-03 00:00:00")
+
+    with xr.open_zarr(store_path, consolidated=False) as ds_b:
+        times_b = pd.DatetimeIndex(ds_b.time.values)
+        expected_b = day1_times.append(day2_times).append(day3_times)
+        assert len(times_b) == len(expected_b)
+        assert (times_b == expected_b).all()
